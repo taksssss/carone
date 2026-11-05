@@ -1,0 +1,2049 @@
+package com.taksss.carlinkmonitor;
+
+import androidx.media3.common.C;
+import androidx.media3.exoplayer.LoadControl;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * PC 端自测：只编译不依赖 Android 的类，验证从主工程抽出来这一份逻辑<b>没有抽坏</b>。
+ *
+ * <p>跑法：{@code bash build-test.sh}
+ */
+public final class SelfTest {
+
+    private static int pass;
+    private static int fail;
+
+    public static void main(String[] args) {
+        System.out.println("== 车联小屏 · 纯逻辑自测 ==");
+
+        System.out.println("[1] 帧封装（8B / 12B 两种头）");
+        testFrameEightByte();
+        testFrameTwelveByte();
+        testFrameToBytes();
+        testFrameRejectOversize();
+
+        System.out.println("[2] 通道常量");
+        testChannels();
+
+        System.out.println("[3] 握手报文");
+        testHello();
+        testMdInfoAck();
+        testCapability();
+        testVideoFormat();
+        testParseVideoFormat();
+        testEncodeSize();
+
+        System.out.println("[4] 视频 ACK 压/放（新逻辑）");
+        testVideoAckHold();
+
+        System.out.println("[5] H.264 拼帧");
+        testAvcStreamFrameSplit();
+        testAvcStreamChunkIndependent();
+        testAvcStreamNormalize();
+        testSpsParse();
+
+        System.out.println("[6] 触摸");
+        testTouchMap();
+        testCarlifeTouch();
+
+        System.out.println("[7] 密钥");
+        testAesKey();
+
+        System.out.println("[8] 解码器选择（media3 策略）");
+        testCodecScore();
+
+        System.out.println("[9] 音频参数（MEDIA 0x30001）");
+        testAudioConfig();
+
+        System.out.println("[10] LoadControl 覆盖完整性（接口 default 会抛异常）");
+        testLoadControlCoverage();
+
+        System.out.println("[11] PTS 时间轴（停顿要抹平，否则永久晚一截）");
+        testPtsFirstFrame();
+        testPtsSteady();
+        testPtsStallCut();
+        testPtsMonotonic();
+
+        System.out.println("[12] 速度追赶（改 PTS 会被当过期帧丢掉，只能改播放速度）");
+        testSpeedIdle();
+        testSpeedCatchUp();
+        testSpeedHysteresis();
+        testSpeedCaps();
+        testSpeedSettles();
+
+        System.out.println("[13] PCM 体检（有数据没声音时，先分清静音 / 正常 / 密文）");
+        testPcmSilence();
+        testPcmSine();
+        testPcmCipher();
+        testPcmOddLength();
+        testPcmAccumulator();
+
+        System.out.println("[14] 关键帧闸门（换解码器之后只放行 IDR，别的字节不许进硬解）");
+        testStartsWithIdr();
+        testNalTypes();
+        testAwaitKeyGate();
+        testKeyCacheHygiene();
+
+        System.out.println("[15] 叫醒解码器的关键帧必须自带 SPS/PPS（日志里唯一的成败差别）");
+        testPrependParams();
+
+        System.out.println("[16] 每一张 IDR 都得自带参数集（两条通路共用的上游，只补一次）");
+        testEveryIdrCarriesParams();
+
+        System.out.println("[17] 首帧看门狗的门禁（流还没开始就不许换引擎 —— 「还没连就切 M3」）");
+        testWatchGate();
+
+        System.out.println("[18] 帧读到一半停住 = 解析错位（「TTS 字节在涨、导航没声音」里唯一的证据）");
+        testFrameStall();
+
+        System.out.println("[19] TTS 载荷取证（定长/变长、有没有帧头 —— 别再靠听感猜格式）");
+        testTtsStat();
+
+        System.out.println("[20] 播报重采样（16k 单声道 → 48k 双声道，两条轨同采样率）");
+        testResample();
+
+        System.out.println("[21] 播报混进主轨（只留一条 AudioTrack —— 系统再没有第二条流可折腾）");
+        testNavMix();
+
+        System.out.println("[22] 混音不许破音（软限幅 / 静音不压音乐 / 结束平滑回满 / 帧对齐）");
+        testNavNoBreak();
+
+        System.out.println("[23] 播报期间音乐不许抖（静音块也要保持让路 —— 「断断续续」）");
+        testNavHold();
+
+        System.out.println("[24] 日志打包（导出的 zip 解不开 = 现场全丢，比没有日志更糟）");
+        testLogPack();
+
+        System.out.println("[25] 98311 只发前三个字段（第 9 位默认关：打开它会让触控整块失效）");
+        testEncoderInit();
+
+        System.out.println("[26] 0x10026 模块表解析（只读不发，结构必须解对）");
+        testModuleControl();
+
+        System.out.println("[27] 对端自有档位：记住它 → 报它 → 重新试探时回屏幕尺寸");
+        testPeerProfile();
+
+        System.out.println("[28] 帧率提示：检测到不足 60 帧才弹，60 帧/没报都不弹");
+        testFpsHint();
+
+        System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
+        if (fail > 0) {
+            System.exit(1);
+        }
+    }
+
+    // ------------------------------------------------------------ 帧
+
+    private static void testFrameEightByte() {
+        byte[] body = {0x08, 0x04, 0x10, 0x00};
+        CarlifeFrame f = CarlifeFrame.of(CarlifeChannel.CMD, 0x18001, body);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            f.write(out, 0);
+        } catch (IOException e) {
+            check("8B 头写入不抛异常", false);
+            return;
+        }
+        byte[] raw = out.toByteArray();
+        check("8B 头总长 = 8 + body", raw.length == 8 + body.length);
+        check("8B 头长度字段是大端 u16", CarlifeFrame.u16(raw, 0) == body.length);
+        check("8B 头消息号是 u32（0x18001 不能读成 u16）",
+                CarlifeFrame.u32(raw, 4) == 0x18001L);
+
+        try {
+            CarlifeFrame back = CarlifeFrame.read(new ByteArrayInputStream(raw), CarlifeChannel.CMD);
+            check("8B 头读回消息号", back != null && back.messageId == 0x18001);
+            check("8B 头读回 body", back != null && hex(back.body).equals(hex(body)));
+        } catch (IOException e) {
+            check("8B 头读回不抛异常（" + e + "）", false);
+        }
+    }
+
+    private static void testFrameTwelveByte() {
+        byte[] body = new byte[64];
+        for (int i = 0; i < body.length; i++) {
+            body[i] = (byte) i;
+        }
+        CarlifeFrame f = new CarlifeFrame(CarlifeChannel.VIDEO, 0x20001, 1792480110L, 0, body);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            f.write(out, 0);
+        } catch (IOException e) {
+            check("12B 头写入不抛异常", false);
+            return;
+        }
+        byte[] raw = out.toByteArray();
+        check("12B 头总长 = 12 + body", raw.length == 12 + body.length);
+        check("12B 头带时间戳", CarlifeFrame.u32(raw, 4) == 1792480110L);
+
+        try {
+            CarlifeFrame back = CarlifeFrame.read(new ByteArrayInputStream(raw), CarlifeChannel.VIDEO);
+            check("12B 头读回消息号", back != null && back.messageId == 0x20001);
+            check("12B 头读回时间戳", back != null && back.timestamp == 1792480110L);
+            check("12B 头读回 body", back != null && back.body.length == body.length);
+        } catch (IOException e) {
+            check("12B 头读回不抛异常（" + e + "）", false);
+        }
+    }
+
+    private static void testFrameToBytes() {
+        // 改造后「编码」和「写 socket」分开了：主线程只能拿 toBytes()，写由发送线程做。
+        // 所以这里必须钉住「toBytes 和原来的 write 产出完全一致」，否则线上的帧格式就变了。
+        byte[] body = {0x01, 0x02, 0x03, 0x04, 0x05};
+        for (CarlifeChannel ch : new CarlifeChannel[]{
+                CarlifeChannel.CMD, CarlifeChannel.TOUCH, CarlifeChannel.VIDEO}) {
+            CarlifeFrame f = CarlifeFrame.of(ch, 0x1234, body);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] direct;
+            try {
+                f.write(out, 0);
+                direct = f.toBytes(0);
+            } catch (IOException e) {
+                check("toBytes 不抛异常（" + ch + "）", false);
+                continue;
+            }
+            check("toBytes 与原 write 逐字节一致（" + ch + "）",
+                    hex(out.toByteArray()).equals(hex(direct)));
+            check("toBytes 长度 = 头 + body（" + ch + "）",
+                    direct.length == ch.headerSize + body.length);
+        }
+        boolean threw = false;
+        try {
+            // 8 字节头的长度字段是 u16，塞不下 0x10000
+            CarlifeFrame.of(CarlifeChannel.CMD, 1, new byte[0x10000]).toBytes(0);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check("body 超过 u16 时 toBytes 抛 IllegalArgumentException", threw);
+    }
+
+    private static void testCodecScore() {
+        int hwC2Vendor = CodecPicker.score(true, false, "c2.qti.avc.decoder");
+        int hwOmxVendor = CodecPicker.score(true, false, "OMX.qcom.video.decoder.avc");
+        int swGoogle = CodecPicker.score(false, true, "OMX.google.h264.decoder");
+        check("硬件 Codec2 厂商解码器分数最高 " + hwC2Vendor,
+                hwC2Vendor > hwOmxVendor && hwOmxVendor > swGoogle);
+        check("软件解码器分数为负 " + swGoogle, swGoogle < 0);
+        check("c2. 前缀识别为 Codec2", CodecPicker.isCodec2("c2.qti.avc.decoder"));
+        check("OMX. 前缀不是 Codec2", !CodecPicker.isCodec2("OMX.qcom.video.decoder.avc"));
+        check("qti 是厂商解码器", CodecPicker.isVendor("c2.qti.avc.decoder"));
+        check("google 不是厂商解码器", !CodecPicker.isVendor("OMX.google.h264.decoder"));
+        check("isCodec2(null) 不抛异常", !CodecPicker.isCodec2(null));
+    }
+
+    private static void testAudioConfig() {
+        // 19:26 实机抓到的 0x30001，AES 解出来的原文：08 c4 d8 02 10 02 18 10
+        int[] a = CarlifeAudio.parseConfig(new byte[]{
+                0x08, (byte) 0xc4, (byte) 0xd8, 0x02, 0x10, 0x02, 0x18, 0x10});
+        check("音频参数 44100/2/16 → " + str(a),
+                a != null && a[0] == 44100 && a[1] == 2 && a[2] == 16);
+        check("空 body 返回 null", CarlifeAudio.parseConfig(new byte[0]) == null);
+        // 未知的 length-delimited 字段必须整段跳过，不能把后面的 1 号字段读成别的
+        int[] b = CarlifeAudio.parseConfig(new byte[]{
+                0x2a, 0x03, 1, 2, 3, 0x08, (byte) 0x80, 0x7d});
+        check("跳过未知字段后仍能读出 16000 → " + str(b), b != null && b[0] == 16000);
+        check("human(176400) → " + CarlifeAudio.human(176400), "172KB".equals(CarlifeAudio.human(176400)));
+    }
+
+    private static void testFrameRejectOversize() {
+        // CMD 的 maxBody 是 0x7fff，这里直接造一个 0x8000 的长度头
+        byte[] raw = new byte[8];
+        CarlifeFrame.putU16(raw, 0, 0x8000);
+        CarlifeFrame.putU32(raw, 4, 0x18001);
+        boolean threw = false;
+        try {
+            CarlifeFrame.read(new ByteArrayInputStream(raw), CarlifeChannel.CMD);
+        } catch (IOException e) {
+            threw = true;
+        }
+        check("长度越界一律拒绝（避免被异常流吃光内存）", threw);
+    }
+
+    // ------------------------------------------------------------ 通道
+
+    private static void testChannels() {
+        check("CMD  = 7240 / 8B 头",
+                CarlifeChannel.CMD.port == 7240 && CarlifeChannel.CMD.headerSize == 8);
+        check("VIDEO= 8240 / 12B 头",
+                CarlifeChannel.VIDEO.port == 8240 && CarlifeChannel.VIDEO.headerSize == 12);
+        check("TOUCH= 9340 / 8B 头",
+                CarlifeChannel.TOUCH.port == 9340 && CarlifeChannel.TOUCH.headerSize == 8);
+        check("七条通道齐全", CarlifeChannel.values().length == 7);
+        check("按端口能反查", CarlifeChannel.ofPort(9440) == CarlifeChannel.DATA);
+        check("未知端口返回 null", CarlifeChannel.ofPort(1234) == null);
+    }
+
+    // ------------------------------------------------------------ 报文
+
+    private static void testHello() {
+        check("0x18001 = 08 04 10 00（4B）",
+                hex(Pb.hello()).equals("08041000"));
+    }
+
+    private static void testMdInfoAck() {
+        String v = Pb.newMdVersion();
+        check("nonce 形如 2.0;<32hex>（" + v + "）",
+                v.matches("2\\.0;[0-9a-f]{32}"));
+        check("0x18048 整包必须是 38B（实测值，空包会让对端卡住）",
+                Pb.mdInfoAck(v).length == 38);
+    }
+
+    private static void testCapability() {
+        check("0x18052 CONTENT_ENCRYPTION=1（单条）→ 26B", Pb.capability(1).length == 26);
+        check("0x18052 首字段是条目数 1",
+                (Pb.capability(1)[0] & 0xff) == 0x08 && (Pb.capability(1)[1] & 0xff) == 1);
+
+        // 握手用的特征配置必须包含 DISABLE_RESOLUTION_OPTION（否则引擎把宽压回 1920）
+        byte[] feat = Pb.featureConfig(1);
+        String s = new String(feat, java.nio.charset.StandardCharsets.ISO_8859_1);
+        check("特征配置含 DISABLE_RESOLUTION_OPTION", s.contains("DISABLE_RESOLUTION_OPTION"));
+        check("特征配置含 CONTENT_ENCRYPTION", s.contains("CONTENT_ENCRYPTION"));
+        check("特征配置首字段是条目数 2",
+                (feat[0] & 0xff) == 0x08 && (feat[1] & 0xff) == 2);
+        check("特征配置比单条版本长（" + feat.length + "B > 26B）", feat.length > 26);
+    }
+
+    private static void testVideoFormat() {
+        // 08 <w> 10 <h> 18 <fps>；1920 / 1080 各占两字节 varint，所以整包 8B
+        byte[] b = Pb.videoFormat(1920, 1080, 30);
+        check("0x18007 视频格式 8B（w/h 各两字节 varint）", b.length == 8);
+        check("宽 1920 → 80 0f", hex(b, 1, 2).equals("800f"));
+        check("高 1080 → b8 08", hex(b, 4, 2).equals("b808"));
+        check("帧率 30 → 1e", (b[7] & 0xff) == 30);
+    }
+
+    /**
+     * 0x18007 的编码分辨率：**屏幕原生尺寸，方向由调用方决定，对齐到偶数**。
+     *
+     * 走过的弯路（都别再走回去）：吸附到 1920 两档 → 原样透传但漏掉对齐 → 原生 + 16 对齐
+     * → 「宽超 1920 就整档回落」改成 1920 内等比。
+     *
+     * 「1920 是上限」这个前提是错的：真正的闸门是 0x18052 里的
+     * `DISABLE_RESOLUTION_OPTION`。参考实现 CarPToCarL 打开它之后，98311 报 2760×1256
+     * （两个数都不是 16 的倍数）被原样采纳 —— 顺带证明 16 对齐从来不是协议要求。
+     *
+     * 对齐粒度取 **2**：8 对齐会白丢最多 6 个像素，而唯一有规范依据的下限是
+     * YUV 4:2:0 的色度偶数对齐。「8 才不缺列」只是推断，没有独立证据。
+     *
+     * 断言盯：横竖都不被翻转、对齐到偶数、一个像素都不白丢、比例误差 <1%、兜底值不变。
+     */
+    private static void testEncodeSize() {
+        int[] s;
+
+        s = EncodeSize.snap(2772, 1272);   // 现场这台手机，横屏方向
+        check("2772×1272 → 2772×1272（本来就是偶数，一个像素不丢）（"
+                + s[0] + "x" + s[1] + "）", s[0] == 2772 && s[1] == 1272);
+        check("宽高都是偶数", s[0] % 2 == 0 && s[1] % 2 == 0);
+        check("不再封顶 1920", s[0] > 1920);
+        check("比例与屏幕一致（误差 <1%）", Math.abs(s[0] / (double) s[1] - 2772 / 1272.0) < 0.01);
+
+        s = EncodeSize.snap(1272, 2772);   // 竖屏方向必须竖着报，不许翻回横屏
+        check("1272×2772 → 1272×2772（竖屏宽仍是 1272，一个像素不丢）",
+                s[0] == 1272 && s[1] == 2772);
+        check("竖屏尺寸判为 portrait", !EncodeSize.isLandscape(s[0], s[1]));
+
+        s = EncodeSize.snap(2773, 1273);   // 奇数向下收 1
+        check("2773×1273 → 2772×1272（向下取偶数）", s[0] == 2772 && s[1] == 1272);
+
+        s = EncodeSize.snap(2760, 1256);   // CarPToCarL 现场那台（正好都是 8 的倍数）
+        check("2760×1256 原样保留", s[0] == 2760 && s[1] == 1256);
+
+        s = EncodeSize.snap(1920, 1080);
+        check("1920×1080 原样保留（标准档不凑成 1088）", s[0] == 1920 && s[1] == 1080);
+
+        s = EncodeSize.snap(1080, 1920);
+        check("1080×1920 原样保留（竖屏标准档）", s[0] == 1080 && s[1] == 1920);
+
+        s = EncodeSize.snap(0, 0);
+        check("拿不到屏幕 → 退回 CarLife 默认 1920×1080",
+                s[0] == 1920 && s[1] == 1080);
+
+        // 偶数对齐：向下取整，最多丢 1 像素
+        check("对齐粒度是 2（偶数）", EncodeSize.ALIGN == 2);
+        check("偶数对齐：2773 → 2772", EncodeSize.fit(2773, 1273)[0] == 2772);
+        check("偶数对齐不动偶数：1080 → 1080", EncodeSize.fit(1920, 1080)[1] == 1080);
+        check("偶数对齐不动 8 的倍数：2760 → 2760", EncodeSize.fit(2760, 1256)[0] == 2760);
+
+        s = EncodeSize.fit(8000, 4000);
+        check("异常超大按比例缩到 4096 内（" + s[0] + "x" + s[1] + "）",
+                s[0] == 4096 && s[1] == 2048);
+
+        s = EncodeSize.fit(1, 1);
+        check("异常小值抬到下限 320×240", s[0] == 320 && s[1] == 240);
+    }
+
+    private static void testParseVideoFormat() {
+        // 0x10008 的 body：08 <w> 10 <h> 18 <fps>
+        byte[] body = {0x08, (byte) 0x80, 0x0f, 0x10, (byte) 0xb8, 0x08, 0x18, 0x1e};
+        int[] f = CarlifePlusLink.parseVideoFormat(body);
+        check("0x10008 解出 1920x1080@30 → " + (f == null ? "null" : f[0] + "x" + f[1] + "@" + f[2]),
+                f != null && f[0] == 1920 && f[1] == 1080 && f[2] == 30);
+        check("空 body 返回 null", CarlifePlusLink.parseVideoFormat(new byte[0]) == null);
+        check("缺宽高返回 null", CarlifePlusLink.parseVideoFormat(new byte[]{0x08, 0x10}) == null);
+    }
+
+    /**
+     * 98311（=0x18007）的载荷。
+     *
+     * 载荷可以是「3 个字段 16 字节」或「4 个字段 18 字节」，多出来的
+     * `field 9 needAdapterScreen=1`（tag `0x48`）就是「比例不匹配时等比适配而不是
+     * 拉伸/裁切」那一位。少发它，现场看到的是「画面显示不全 + 过渡画面被拉伸」。
+     *
+     * 这里盯的是**字节本身**：字段号/tag 写错一个 bit，对端就当未知字段丢掉，
+     * 运行时完全看不出异常（视频照样出，只是比例不对）。
+     */
+    private static void testEncoderInit() {
+        // 默认只发前三个字段（第 9 位一开就废触控）：8 字节
+        byte[] a = Pb.videoEncoderInit(1920, 1080, 30);
+        check("1920x1080@30 默认 → 8 字节（只有 3 个字段）", a.length == 8);
+        byte[] want = {0x08, (byte) 0x80, 0x0f, 0x10, (byte) 0xb8, 0x08, 0x18, 0x1e};
+        check("字节逐个对得上", java.util.Arrays.equals(a, want));
+        check("默认不写 field9（没有 48 01 尾巴）",
+                a[a.length - 2] != 0x48 || a[a.length - 1] != 0x01);
+
+        // 显式打开第 9 位：只多两字节，前面 8 字节不动
+        byte[] on = Pb.videoEncoderInit(1920, 1080, 30, true);
+        check("needAdapterScreen=true → 10 字节", on.length == 10);
+        check("末尾两字节是 48 01", on[8] == 0x48 && on[9] == 0x01);
+        byte[] head = java.util.Arrays.copyOfRange(on, 0, 8);
+        check("打开第 9 位不影响前三个字段", java.util.Arrays.equals(head, a));
+
+        // 现场尺寸：2772 本身就是偶数（只对齐到偶数），一个像素不丢
+        int[] s = EncodeSize.snap(2772, 1272);
+        byte[] b = Pb.videoEncoderInit(s[0], s[1], 30);
+        check("2772x1272@30 默认 → 8 字节（宽占两字节 varint）", b.length == 8);
+        check("以 field1 开头、field3 收尾",
+                b[0] == 0x08 && b[6] == 0x18 && b[7] == 0x1e);
+
+        // 3 字段的老包必须仍能被本端解析（回包 0x10008 就是这种）
+        byte[] old = Pb.videoFormat(1920, 1080, 30);
+        check("老的 3 字段包仍是 8 字节", old.length == 8);
+        int[] f = CarlifePlusLink.parseVideoFormat(old);
+        check("3 字段包自解析正常", f != null && f[0] == 1920 && f[1] == 1080 && f[2] == 30);
+    }
+
+    /**
+     * 0x18028（模块控制）与 0x10026（模块状态）**同一套字段结构**。
+     *
+     * 现场日志里 0x10026 长这样：`0807 1204 0801 1000 …`（7 条，status 全 0）。
+     * 参考实现在这种时候会把整张表按「全部置 1」回过去；不回，对端就认为这些模块
+     * 没开。这一组同时验证「编出来的能被自己解回去」，否则回过去的是错包也无从发现。
+     */
+    private static void testModuleControl() {
+        // 1) 先按现场那条 0x10026 的形态造一张表：2 条，status 都是 0
+        byte[] status = {
+                0x08, 0x02,
+                0x12, 0x04, 0x08, 0x01, 0x10, 0x00,
+                0x12, 0x04, 0x08, 0x02, 0x10, 0x00
+        };
+        java.util.List<int[]> mods = CarlifePlusLink.parseMdModules(status);
+        check("解出 2 个模块", mods.size() == 2);
+        check("模块号 1 / 2", mods.size() == 2 && mods.get(0)[0] == 1 && mods.get(1)[0] == 2);
+        check("两个 status 都是 0（= 需要回 0x18028）",
+                mods.size() == 2 && mods.get(0)[1] == 0 && mods.get(1)[1] == 0);
+
+        // 2) 回包：全部置 1，再用同一个解析器读回来
+        java.util.List<Integer> ids = new java.util.ArrayList<>();
+        ids.add(1);
+        ids.add(2);
+        byte[] ctl = Pb.moduleControl(ids, 1);
+        check("回包以「条数=2」开头", ctl.length > 2 && ctl[0] == 0x08 && ctl[1] == 0x02);
+        java.util.List<int[]> back = CarlifePlusLink.parseMdModules(ctl);
+        check("回包自解析出 2 条", back.size() == 2);
+        check("回包 status 全是 1",
+                back.size() == 2 && back.get(0)[1] == 1 && back.get(1)[1] == 1);
+
+        // 3) 边界：空包 / 截断包不许抛（这条曾经把 onCmdFrame 整条链路带崩过）
+        check("空包解出 0 条", CarlifePlusLink.parseMdModules(new byte[0]).isEmpty());
+        check("null 解出 0 条", CarlifePlusLink.parseMdModules(null).isEmpty());
+        check("截断包不抛异常",
+                CarlifePlusLink.parseMdModules(new byte[]{0x08, 0x07, 0x12}).isEmpty());
+    }
+
+    /**
+     * 对端自有档位的三条路径：**学到 → 报它 → 忘了再试探**。
+     *
+     * 现场背景：
+     * ```
+     *   Car+ 用默认档位 → 它听车机的，采纳 0x18007 里报的屏幕分辨率
+     *   Car+ 用手动档位 → 它坚持自己那个，并在车机上弹「需要确认修改分辨率」
+     * ```
+     * 手里这个按钮点不动那个框，所以只能「下次直接报它要的尺寸」。
+     * 这一组盯的就是 `encodeSize` 在这三种状态下的取值。
+     */
+    private static void testPeerProfile() {
+        CarlifePlusLink lk = new CarlifePlusLink();
+        lk.setCarScreen(2772, 1272);
+        int[] e = lk.encodeSize();
+        check("默认：报屏幕原生（偶数对齐 2772x1272）", e[0] == 2772 && e[1] == 1272);
+
+        lk.setPeerProfile(1920, 1080);
+        e = lk.encodeSize();
+        check("记下对端档位后：改报 1920x1080", e[0] == 1920 && e[1] == 1080);
+
+        lk.relearnSize();
+        e = lk.encodeSize();
+        check("重新试探（对端点连接）：回到屏幕原生", e[0] == 2772 && e[1] == 1272);
+
+        lk.setPeerProfile(0, 0);
+        e = lk.encodeSize();
+        check("w=0 当忘掉处理，不会把尺寸报成 0", e[0] == 2772 && e[1] == 1272);
+
+        // 第一次 setPeerProfile 之前 screenSize 还没有：不许把 encodeSize 弄成 0
+        CarlifePlusLink fresh = new CarlifePlusLink();
+        fresh.setPeerProfile(1600, 720);
+        e = fresh.encodeSize();
+        check("屏幕还不知道时报对端档位，尺寸仍是 1600x720",
+                e[0] == 1600 && e[1] == 720);
+
+        // 方向不一致时**仍然**跟对端：Car+ 在手动档位下不采纳我们的
+        // 请求，不弹框确认它一帧都不发 —— 「跟着它走」必须压过「所选屏幕方向」，
+        // 否则竖屏档 + 横向手动档位就变成死锁。换方向时由 pickOrientation 调
+        // relearnSize() 重新试探，那一步才是按方向谈。
+        CarlifePlusLink rotated = new CarlifePlusLink();
+        rotated.setCarScreen(2772, 1272);
+        rotated.setPeerProfile(1080, 1920);          // 记的是竖的档位，现在设置是横屏
+        rotated.setCarScreen(2772, 1272);
+        e = rotated.encodeSize();
+        check("对端档位优先于方向档（不跟它谈就是黑屏 + 点不动的确认框）",
+                e[0] == 1080 && e[1] == 1920);
+
+        rotated.relearnSize();                       // 换方向时走的就是这一步
+        e = rotated.encodeSize();
+        check("换方向 → 重新试探，回到屏幕原生", e[0] == 2772 && e[1] == 1272);
+
+        // 首页「手机屏幕」那一行点开的下拉框靠 peerProfile() 判断「哪一项是当前值」。
+        // 它必须给副本 —— 界面层拿去随便改，不能把 link 里记着的档位改掉。
+        CarlifePlusLink ro = new CarlifePlusLink();
+        ro.setCarScreen(2772, 1272);
+        e = ro.peerProfile();
+        check("没学到档位时 peerProfile 是 0x0", e[0] == 0 && e[1] == 0);
+
+        ro.setPeerProfile(1920, 1080);
+        e = ro.peerProfile();
+        check("学到档位后 peerProfile 念出来的是它", e[0] == 1920 && e[1] == 1080);
+
+        e[0] = 1;                                    // 篡改返回值
+        e[1] = 1;
+        int[] again = ro.peerProfile();
+        check("peerProfile 给的是副本（改它不影响记着的档位）",
+                again[0] == 1920 && again[1] == 1080);
+
+        ro.relearnSize();                            // = 下拉框里选「按屏幕尺寸协商」
+        e = ro.peerProfile();
+        check("选「按屏幕尺寸协商」后 peerProfile 清空", e[0] == 0 && e[1] == 0);
+        e = ro.encodeSize();
+        check("选「按屏幕尺寸协商」后报的是屏幕尺寸", e[0] == 2772 && e[1] == 1272);
+
+        // 选回去。若 relearnSize 连持久化的 w/h 一起清，下拉框就会永远写着
+        // 「跟随车联设定（还没学到）」；现在 w/h 留着，界面层重新 setPeerProfile 一次就回来。
+        ro.setPeerProfile(1920, 1080);
+        e = ro.peerProfile();
+        check("选回「跟随车联设定」后 peerProfile 又是 1920x1080",
+                e[0] == 1920 && e[1] == 1080);
+        e = ro.encodeSize();
+        check("选回之后 0x18007 报的也是 1920x1080", e[0] == 1920 && e[1] == 1080);
+    }
+
+    // ------------------------------------------------------------ 帧率提示判据
+
+    /**
+     * [28] 帧率提示的判据（{@link FpsHint}）。
+     *
+     * 难点全在「什么才算检测到」，下面四种口径都留下过反例：
+     * ```
+     *   f in 1..59     → parseVideoFormat() 的 max(1, out[3]) 把「对端没报」兜成 1，
+     *                    于是弹「投屏只有 1 帧」
+     *   无条件弹一次    → 60 帧的对端每次连上都挨一次劝
+     *   只认协商帧率    → 协商报 30、画面明明很顺也照弹（太苛刻）
+     *   实测峰值优先    → 现在的做法，本例就在盯这一条
+     * ```
+     * 现在的规矩：「出画面一小段时间内，只要有超过 30 帧的画面，就认为已经设置为 60 帧」——
+     * 峰值一旦高过 30，协商值说什么都不再提示；峰值不高才回头看协商值。
+     */
+    private static void testFpsHint() {
+        final int NONE = 0;      // 一帧都没测到
+        final int P_25 = 25;
+        final int P_45 = 45;
+
+        check("协商 60 帧 → 不提示",
+                FpsHint.decision(60, NONE) == FpsHint.SKIP_ENOUGH);
+        check("协商 120 帧 → 不提示",
+                FpsHint.decision(120, NONE) == FpsHint.SKIP_ENOUGH);
+        check("对端没报帧率（max(1,…) 兜成 1）→ 不提示",
+                FpsHint.decision(1, NONE) == FpsHint.SKIP_UNKNOWN);
+        check("还没协商（0）→ 不提示", FpsHint.decision(0, NONE) == FpsHint.SKIP_UNKNOWN);
+        check("负数不当数值看 → 不提示", FpsHint.decision(-1, NONE) == FpsHint.SKIP_UNKNOWN);
+        check("协商 30 帧 → 提示", FpsHint.decision(30, NONE) == FpsHint.WARN);
+        check("协商 20 帧 → 提示", FpsHint.decision(20, NONE) == FpsHint.WARN);
+        check("协商 59 帧也算不足 → 提示", FpsHint.decision(59, NONE) == FpsHint.WARN);
+
+        // ---- V79：实测峰值高过 30 帧就认定对端配的是 60 帧档
+        check("协商 30 帧但实测峰 45 帧 → 不提示（放宽判据的核心）",
+                FpsHint.decision(30, P_45) == FpsHint.SKIP_MEASURED);
+        check("协商 20 帧但实测峰 45 帧 → 不提示",
+                FpsHint.decision(20, P_45) == FpsHint.SKIP_MEASURED);
+        check("协商没报（1）但实测峰 45 帧 → 不提示",
+                FpsHint.decision(1, P_45) == FpsHint.SKIP_MEASURED);
+        check("协商 30 帧、实测峰刚好 30 → 仍然提示（要「超过」30）",
+                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH) == FpsHint.WARN);
+        check("协商 30 帧、实测峰 31 → 不提示（边界再上一格）",
+                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH + 1) == FpsHint.SKIP_MEASURED);
+        check("实测峰低于协商值不反向判（25 < 30 只是没测满，不等于卡）",
+                FpsHint.decision(30, P_25) == FpsHint.WARN);
+        check("实测峰 0（静止画面一帧没测到）按不知道处理，看协商值",
+                FpsHint.decision(60, NONE) == FpsHint.SKIP_ENOUGH);
+
+        check("四种结论都有说明文案",
+                FpsHint.describe(FpsHint.SKIP_UNKNOWN).length() > 0
+                        && FpsHint.describe(FpsHint.SKIP_ENOUGH).length() > 0
+                        && FpsHint.describe(FpsHint.SKIP_MEASURED).length() > 0
+                        && FpsHint.describe(FpsHint.WARN).length() > 0);
+
+        // ---- V80：提示里那个数字要说清是 20 还是 30 帧（Car+ 有三档）
+        check("协商 20 + 实测峰 20 → 20 帧档",
+                FpsHint.tier(20, 20) == FpsHint.TIER_20);
+        check("协商 30 + 实测峰 30 → 30 帧档",
+                FpsHint.tier(30, 30) == FpsHint.TIER_30);
+        check("协商 30 + 实测峰 18 → 按实测算 20 帧档（协商值可能虚报）",
+                FpsHint.tier(30, 18) == FpsHint.TIER_20);
+        check("协商 20 + 实测峰 28 → 按实测算 30 帧档",
+                FpsHint.tier(20, 28) == FpsHint.TIER_30);
+        check("实测峰正好 24 算 20 帧档（分界在「超过 24」）",
+                FpsHint.tier(30, 24) == FpsHint.TIER_20);
+        check("实测峰 25 算 30 帧档",
+                FpsHint.tier(30, 25) == FpsHint.TIER_30);
+        check("实测峰 45 → 60 帧档",
+                FpsHint.tier(30, 45) == FpsHint.TIER_60);
+        check("一帧没测到时退回协商值：60 → 60 档",
+                FpsHint.tier(60, NONE) == FpsHint.TIER_60);
+        check("一帧没测到时退回协商值：30 → 30 档",
+                FpsHint.tier(30, NONE) == FpsHint.TIER_30);
+        check("一帧没测到时退回协商值：20 → 20 档",
+                FpsHint.tier(20, NONE) == FpsHint.TIER_20);
+        check("既没测到也没报 → 不冒充任何档位",
+                FpsHint.tier(1, NONE) == FpsHint.TIER_UNKNOWN
+                        && FpsHint.tier(0, 0) == FpsHint.TIER_UNKNOWN);
+    }
+
+    // ------------------------------------------------------------ 新逻辑：视频 ACK 压/放
+
+    /**
+     * 这一组是独立版新增的：{@code 0x18009} 是编码器的点火开关，
+     * 画面没就绪时必须压住。这里只验证「没有待发 ACK 时不会被误发」这条边界 ——
+     * 真发出去要靠 socket，桌面测不了。
+     */
+    private static void testVideoAckHold() {
+        CarlifePlusLink link = new CarlifePlusLink();
+        check("初始没有待发的 0x18009", !link.videoAckHeld());
+        check("没握到手时不算已点火", !link.videoStarted());
+        check("没有待发包时 flush 是空操作", !link.flushVideoInit("自测"));
+        check("协商格式未收到时为 null", link.videoFormat() == null);
+        link.setHoldVideoAck(true);
+        check("压住状态可以设置（无副作用）", !link.videoAckHeld());
+        link.setHoldVideoAck(false);
+        check("放开也不会凭空发东西", !link.videoStarted());
+    }
+
+    // ------------------------------------------------------------ H.264
+
+    /**
+     * 日志证据：一帧被切成三块发过来，三块的 ts 完全相同（秒级）。
+     * 所以分帧只能靠 slice 头的 first_mb_in_slice（0 = 新图的第一块）。
+     */
+    private static void testAvcStreamFrameSplit() {
+        final List<byte[]> aus = new ArrayList<>();
+        final List<Integer> counts = new ArrayList<>();
+        AvcStream s = new AvcStream((au, ts, chunks) -> {
+            aus.add(au);
+            counts.add(chunks);
+        });
+
+        ByteArrayOutputStream c1 = new ByteArrayOutputStream();
+        c1.write(nal(7, 6), 0, 4 + 6);
+        c1.write(nal(8, 3), 0, 4 + 3);
+        c1.write(sliceNal(5, 0, 8), 0, 4 + 1 + 8);
+        s.feed(c1.toByteArray(), 1792480110L);
+        check("首块（含 SPS/PPS/IDR）不立刻收口", aus.isEmpty());
+
+        s.feed(sliceNal(5, 20, 8), 1792480110L);
+        s.feed(sliceNal(5, 40, 8), 1792480110L);
+        check("同一秒的三块不会被 ts 拆开", aus.isEmpty());
+
+        s.feed(sliceNal(1, 0, 8), 1792480111L);
+        check("first_mb_in_slice=0 触发收口 aus=" + aus.size(), aus.size() == 1);
+        check("收口帧由 3 块拼成（got " + counts.get(0) + "）", counts.get(0) == 3);
+        check("收口帧是 Annex-B", AvcStream.startsWithStartCode(aus.get(0), 0));
+        check("收口帧里带 SPS", AvcStream.findNal(aus.get(0), 7) != null);
+
+        s.flush();
+        check("flush 收口最后一帧", aus.size() == 2 && counts.get(1) == 1);
+        check("总帧数 = " + s.units(), s.units() == 2);
+        check("SPS 已缓存", s.sps() != null);
+    }
+
+    /**
+     * <b>块边界不决定帧边界</b>。
+     *
+     * <p>旧实现只在「这一块的第一个 VCL 恰好是 first_mb=0」时收口。真机上见过两种翻车方式：
+     * <pre>
+     *   一块里塞了两张图      → 只收口一张，另一张被留在缓冲里等下一块
+     *   一块 = 上一张的尾巴 + 下一张的头 → 永远不收口，攒出 203KB 的「一帧」
+     * </pre>
+     * 结果都一样：帧边界错位，硬解<b>不报错、只是再也不吐帧</b>（切引擎后定住就是这么来的）。
+     * 现在的实现是在缓冲区里找图起点，和块怎么切无关 —— 这三条用例钉的就是它。
+     */
+    private static void testAvcStreamChunkIndependent() {
+        // A. 一块里塞两张图：第一张必须当场吐出来，且不带第二张的字节
+        List<byte[]> aus = new ArrayList<>();
+        AvcStream a = new AvcStream((au, ts, n) -> aus.add(au));
+        a.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8), sliceNal(5, 20, 8),
+                sliceNal(1, 0, 8), sliceNal(1, 5, 8)), 1L);
+        check("一块两张图：先吐第一张（got " + aus.size() + "）", aus.size() == 1);
+        check("第一张正好 2 个 VCL（没把第二张带进来）",
+                aus.size() == 1 && vclCount(aus.get(0)) == 2);
+        check("第一张含 SPS", aus.size() == 1 && AvcStream.findNal(aus.get(0), 7) != null);
+        a.flush();
+        check("flush 后第二张也出来了", aus.size() == 2 && vclCount(aus.get(1)) == 2);
+
+        // B. 一块 = 上一张的尾巴（后继 slice）+ 下一张的头：以前这种块永远不收口
+        aus.clear();
+        AvcStream b = new AvcStream((au, ts, n) -> aus.add(au));
+        b.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        check("只有图1 的头：先不收口", aus.isEmpty());
+        b.feed(cat(sliceNal(5, 20, 8), sliceNal(1, 0, 8)), 1L);
+        check("图1 的尾巴一进来就收口（got " + aus.size() + "）", aus.size() == 1);
+        check("图1 不含图2 的字节（2 个 VCL）",
+                aus.size() == 1 && vclCount(aus.get(0)) == 2);
+        b.feed(sliceNal(1, 8, 8), 1L);
+        b.flush();
+        check("图2 单独成帧", aus.size() == 2 && vclCount(aus.get(1)) == 2);
+
+        // C. 换 Surface 后 requestResync：半张图必须丢掉，不能喂给新解码器
+        aus.clear();
+        AvcStream c = new AvcStream((au, ts, n) -> aus.add(au));
+        c.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        c.requestResync();
+        c.feed(sliceNal(5, 20, 8), 1L);
+        check("清掉尾巴后，半张图不会被当成一帧", aus.isEmpty());
+        c.feed(sliceNal(1, 0, 8), 1L);
+        c.flush();
+        check("从下一个图起点重新开始（1 个 VCL）",
+                aus.size() == 1 && vclCount(aus.get(0)) == 1);
+        check("参数集没被清掉（切后台不换流，不会再收到 SPS）",
+                c.sps() != null && c.pps() != null);
+    }
+
+    /**
+     * <b>「以关键帧开头」和「里面含关键帧」不是一回事</b>。
+     *
+     * <p>真机日志里每次重建解码器都在重放一段 192KB 的「关键帧」，然后硬解一帧都不吐。
+     * 原因就是旧代码用 {@code isIdr()}（扫到 IDR 就算）缓存，把「P 图的尾巴 + 下一张 IDR」
+     * 也存了进去 —— 拿它叫醒新解码器，解码器最先收到的是一张<b>没有参考帧的 P 图</b>。
+     */
+    private static void testStartsWithIdr() {
+        check("SPS+PPS+IDR：以关键帧开头",
+                AvcStream.startsWithIdr(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8))));
+        check("裸 IDR 切片：以关键帧开头", AvcStream.startsWithIdr(sliceNal(5, 0, 8)));
+        check("先 P 后 IDR：不算（旧 isIdr 会误判成是）",
+                !AvcStream.startsWithIdr(cat(sliceNal(1, 0, 8), sliceNal(5, 0, 8))));
+        check("旧判据 isIdr 确实会误判，所以不能再用它缓存",
+                AvcStream.isIdr(cat(sliceNal(1, 0, 8), sliceNal(5, 0, 8))));
+        check("只有参数集：不算", !AvcStream.startsWithIdr(cat(nal(7, 6), nal(8, 3))));
+        check("只有 P 切片：不算", !AvcStream.startsWithIdr(sliceNal(1, 0, 8)));
+        check("null / 太短：不算",
+                !AvcStream.startsWithIdr(null) && !AvcStream.startsWithIdr(new byte[]{0, 0, 1}));
+    }
+
+    /** 日志要能一眼看出「一段里塞了几张图」，不用去数起始码。 */
+    private static void testNalTypes() {
+        String one = AvcStream.nalTypes(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)));
+        check("一张图：3 个 NAL／1 张图（got " + one + "）", one.contains("3 NALs / 1 picture"));
+        String three = AvcStream.nalTypes(cat(nal(7, 6), sliceNal(5, 0, 8),
+                sliceNal(1, 0, 8), sliceNal(1, 0, 8)));
+        check("三张图要被数出来（got " + three + "）", three.contains("4 NALs / 3 pictures"));
+        check("类型顺序可读（got " + one + "）", one.startsWith("7,8,5"));
+    }
+
+    /**
+     * 闸门：换解码器之后只放行关键帧。
+     *
+     * <p>不这么做的后果真机上见过 —— 新解码器先吃到 P 帧，从此安静地一帧都不吐，
+     * 换解码器、换 media3、换 SurfaceView 全都救不回来。
+     */
+    private static void testAwaitKeyGate() {
+        List<byte[]> aus = new ArrayList<>();
+        AvcStream s = new AvcStream((au, ts, n) -> aus.add(au));
+        s.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        s.feed(sliceNal(1, 0, 8), 1L);
+        check("默认不拦（正常起播时 P 帧照常喂）aus=" + aus.size(), aus.size() == 1);
+
+        // 闸门关：接下来丢掉那张被缓冲的 P 图，再丢两张新来的 P 图
+        aus.clear();
+        s.awaitKeyframe();
+        check("闸门已关", s.awaitingKey());
+        s.feed(sliceNal(1, 0, 8), 1L);
+        s.feed(sliceNal(1, 0, 8), 1L);
+        check("闸门关着：P 帧一帧都不放行（got " + aus.size() + "）", aus.isEmpty());
+        check("丢弃数被记下来了（got " + s.keysWaited() + "）", s.keysWaited() >= 2);
+
+        // 关键帧进来后，要等「下一张图」把它顶出来（收口永远是差一块的，这是设计）
+        s.feed(sliceNal(5, 0, 8), 1L);
+        s.feed(sliceNal(1, 0, 8), 1L);
+        check("等到 IDR 就放行（got " + aus.size() + "）", aus.size() == 1);
+        check("放行的是那张 IDR", aus.size() == 1 && AvcStream.startsWithIdr(aus.get(0)));
+        check("放行之后闸门自己开", !s.awaitingKey());
+        s.flush();
+        check("之后 P 帧照常进（got " + aus.size() + "）", aus.size() == 2);
+    }
+
+    /** 缓存的关键帧必须能单独拿去喂新解码器：自带参数集、可从 null 清掉。 */
+    private static void testKeyCacheHygiene() {
+        AvcStream s = new AvcStream((au, ts, n) -> {
+        });
+        s.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        s.feed(sliceNal(1, 0, 8), 1L);
+        byte[] idr = s.lastIdr();
+        check("关键帧已缓存", idr != null && AvcStream.startsWithIdr(idr));
+        check("缓存带 SPS/PPS（换引擎后另一套 csd 靠不住）",
+                idr != null && AvcStream.findNal(idr, 7) != null
+                        && AvcStream.findNal(idr, 8) != null);
+
+        // 只有 P 帧流过时，缓存不能被覆盖掉
+        byte[] before = s.lastIdr();
+        s.feed(sliceNal(1, 0, 8), 1L);
+        s.feed(sliceNal(1, 0, 8), 1L);
+        check("P 帧不会覆盖关键帧缓存", s.lastIdr() == before);
+
+        s.clearIdr();
+        check("clearIdr 之后没有可重放的旧帧（否则会一直重放同一段坏字节）",
+                s.lastIdr() == null);
+    }
+
+    private static byte[] cat(byte[]... parts) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        for (byte[] p : parts) {
+            o.write(p, 0, p.length);
+        }
+        return o.toByteArray();
+    }
+
+    private static int vclCount(byte[] au) {
+        int n = 0;
+        for (int[] r : AvcStream.nals(au)) {
+            int t = au[r[0]] & 0x1f;
+            if (t == 1 || t == 5) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void testAvcStreamNormalize() {        byte[] annexb = sliceNal(1, 0, 4);
+        check("原生 Annex-B 不改", AvcStream.kindOf(annexb) == 0);
+
+        byte[] junk = new byte[annexb.length + 3];
+        junk[0] = 0x12;
+        junk[1] = 0x34;
+        junk[2] = 0x56;
+        System.arraycopy(annexb, 0, junk, 3, annexb.length);
+        check("前导字节被裁", AvcStream.kindOf(junk) == 1);
+        check("裁完从起始码开始",
+                AvcStream.startsWithStartCode(AvcStream.normalize(junk), 0));
+
+        byte[] payload = {0x41, 1, 2, 3, 4};
+        byte[] avcc = new byte[4 + payload.length];
+        avcc[3] = (byte) payload.length;
+        System.arraycopy(payload, 0, avcc, 4, payload.length);
+        check("AVCC 认出来并转换", AvcStream.kindOf(avcc) == 2);
+        byte[] back = AvcStream.normalize(avcc);
+        check("AVCC→Annex-B", AvcStream.startsWithStartCode(back, 0)
+                && back.length == payload.length + 4);
+    }
+
+    private static void testSpsParse() {
+        int[] a = H264Sps.parse(sps(66, 1280, 720, false));
+        check("SPS baseline 1280x720 → " + str(a), a != null && a[0] == 1280 && a[1] == 720);
+
+        int[] b = H264Sps.parse(sps(100, 1256, 2620, true));
+        check("SPS high 1256x2620（带裁剪）→ " + str(b),
+                b != null && b[0] == 1256 && b[1] == 2620);
+
+        byte[] one = sps(66, 640, 480, false);
+        byte[] annexb = new byte[4 + one.length];
+        annexb[3] = 1;
+        System.arraycopy(one, 0, annexb, 4, one.length);
+        int[] c = H264Sps.findInAnnexB(annexb);
+        check("从 Annex-B 里找 SPS → " + str(c), c != null && c[0] == 640 && c[1] == 480);
+
+        check("不是 SPS 返回 null",
+                H264Sps.parse(new byte[]{0x41, 1, 2, 3, 4, 5, 6, 7, 8}) == null);
+    }
+
+    // ------------------------------------------------------------ 触摸
+
+    private static void testTouchMap() {
+        int[] fit = TouchMap.layerSize(2400, 1080, 1256, 2620, TouchMap.MODE_FIT);
+        check("适应：高度占满 1080", fit[1] == 1080);
+        check("适应：宽度等比 " + fit[0],
+                Math.abs(fit[0] - Math.round(1256 * (1080.0 / 2620))) <= 1);
+
+        int left = (2400 - fit[0]) / 2;
+        int top = (1080 - fit[1]) / 2;
+
+        int[] mid = TouchMap.toVideo(left + fit[0] / 2f, top + fit[1] / 2f,
+                left, top, fit[0], fit[1], 1256, 2620);
+        check("中心点 ≈ (628,1310) → " + mid[0] + "," + mid[1],
+                Math.abs(mid[0] - 628) <= 1 && Math.abs(mid[1] - 1310) <= 1);
+
+        int[] tl = TouchMap.toVideo(left, top, left, top, fit[0], fit[1], 1256, 2620);
+        check("左上角 = 0,0", tl[0] == 0 && tl[1] == 0);
+
+        int[] br = TouchMap.toVideo(left + fit[0], top + fit[1],
+                left, top, fit[0], fit[1], 1256, 2620);
+        check("右下角钳到 1255,2619 → " + br[0] + "," + br[1], br[0] == 1255 && br[1] == 2619);
+
+        // 拉伸：层就是父容器，横竖各自拉满（不变形才怪，但这是期望的效果）
+        int[] stretch = TouchMap.layerSize(2400, 1080, 1256, 2620, TouchMap.MODE_STRETCH);
+        check("拉伸：等于父容器", stretch[0] == 2400 && stretch[1] == 1080);
+        int[] smid = TouchMap.toVideo(1200, 540, 0, 0, 2400, 1080, 1256, 2620);
+        check("拉伸：屏幕中心 = 画面中心 → " + smid[0] + "," + smid[1],
+                Math.abs(smid[0] - 628) <= 1 && Math.abs(smid[1] - 1310) <= 1);
+        int[] sbr = TouchMap.toVideo(2399, 1079, 0, 0, 2400, 1080, 1256, 2620);
+        check("拉伸：右下角只差最后一行（1079/1080）→ " + sbr[0] + "," + sbr[1],
+                sbr[0] == 1255 && sbr[1] == 2618);
+        int[] sbr0 = TouchMap.toVideo(2400, 1080, 0, 0, 2400, 1080, 1256, 2620);
+        check("拉伸：贴边钳到 1255,2619 → " + sbr0[0] + "," + sbr0[1],
+                sbr0[0] == 1255 && sbr0[1] == 2619);
+        // 尺寸未知时两种模式都不许返回 0 尺寸（会除以 0）
+        int[] unknown = TouchMap.layerSize(1000, 500, 0, 0, TouchMap.MODE_FIT);
+        check("尺寸未知：退回父容器", unknown[0] == 1000 && unknown[1] == 500);
+        check("父容器为 0：返回 1x1", TouchMap.layerSize(0, 0, 100, 100,
+                TouchMap.MODE_FIT)[0] == 1);
+
+        check("黑边不算画面", !TouchMap.inside(0, 0, 100, 0, 50, 50));
+        check("画面内算画面", TouchMap.inside(120, 20, 100, 0, 50, 50));
+    }
+
+    private static void testCarlifeTouch() {
+        check("DOWN = 0x68002", CarlifeTouch.msgId(0) == 0x68002);
+        check("MOVE = 0x68004", CarlifeTouch.msgId(1) == 0x68004);
+        check("UP   = 0x68003", CarlifeTouch.msgId(2) == 0x68003);
+        check("touch body " + hex(CarlifeTouch.body(0x1234, 0x0abc)),
+                hex(CarlifeTouch.body(0x1234, 0x0abc)).equals("08b42410bc15"));
+        check("尺寸上限 0x2000", CarlifeTouch.validSize(8192, 8192)
+                && !CarlifeTouch.validSize(8193, 100) && !CarlifeTouch.validSize(0, 100));
+
+        // 硬按键：Car+ 的模态提示挡触摸时的另一条路（0x68008，body {1: keycode}）
+        check("HARD_KEY = 0x68008", CarlifeTouch.MSG_HARD_KEY == 0x68008);
+        check("硬按键 BACK body = 0804", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_BACK))
+                .equals("0804"));
+        check("硬按键 HOME body = 0803", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_HOME))
+                .equals("0803"));
+    }
+
+    private static void testAesKey() {
+        check("16B 直接用", Aes.normalizeKey(new byte[16]).length == 16);
+        check("32B 直接用", Aes.normalizeKey(new byte[32]).length == 32);
+        check("非标准长度取前 16B", Aes.normalizeKey(new byte[40]).length == 16);
+        check("null 返回 null", Aes.normalizeKey(null) == null);
+    }
+
+    // ------------------------------------------------------------ 工具
+
+    private static String str(int[] a) {
+        return a == null ? "null" : a[0] + "x" + a[1];
+    }
+
+    /** Annex-B 帧：4 字节起始码 + NAL 头 + body。 */
+    /** 去掉起始码的裸 NAL（SPS/PPS 字段就是这么存的）。 */
+    private static byte[] raw(int type, int bodyLen) {
+        byte[] full = nal(type, bodyLen);
+        return java.util.Arrays.copyOfRange(full, 4, full.length);
+    }
+
+    private static void testEveryIdrCarriesParams() {
+        List<byte[]> aus = new ArrayList<>();
+        AvcStream s = new AvcStream((au, ts, n) -> aus.add(au));
+
+        // 拼帧是「下一张图起头时才收口上一张」，所以每喂一张，上一张才会吐出来。
+        // 图 1：参数集就在流里（对端只有这一帧会这么做）
+        s.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        // 图 2：裸 IDR —— 这才是实机 99% 的情况（日志里全是 5）
+        s.feed(sliceNal(5, 0, 8), 1L);
+        check("图 1 照旧是 7,8,5（不重复塞）（got " + AvcStream.nalTypes(aus.get(0)) + "）",
+                AvcStream.nalTypes(aus.get(0)).equals("7,8,5 (3 NALs / 1 picture)"));
+
+        aus.clear();
+        s.feed(sliceNal(1, 0, 8), 1L);
+        byte[] bareIdr = sliceNal(5, 0, 8);
+        check("裸 IDR 出闸时已补成 7,8,5（got " + AvcStream.nalTypes(aus.get(0)) + "）",
+                AvcStream.nalTypes(aus.get(0)).startsWith("7,8,5"));
+        check("补完还是 1 张图（got " + AvcStream.nalTypes(aus.get(0)) + "）",
+                AvcStream.nalTypes(aus.get(0)).contains("/ 1 picture"));
+        check("补完仍是「以关键帧开头」", AvcStream.startsWithIdr(aus.get(0)));
+        int extra = (s.sps() == null ? 0 : s.sps().length + 4)
+                + (s.pps() == null ? 0 : s.pps().length + 4);
+        check("长度 = 裸的 + 参数集（+" + extra + "B）",
+                aus.get(0).length == bareIdr.length + extra && extra > 0);
+
+        // P 帧一个字节都不许多
+        aus.clear();
+        s.feed(sliceNal(1, 0, 8), 1L);
+        check("P 图不补参数集（got " + AvcStream.nalTypes(aus.get(0)) + "）",
+                AvcStream.nalTypes(aus.get(0)).startsWith("1 ("));
+
+        // 重放用的那份和真正喂下去的那份，必须是同一种字节
+        byte[] k = s.keyWithParams();
+        check("缓存的关键帧与喂下去的一致（都带参数集）",
+                k != null && AvcStream.nalTypes(k).startsWith("7,8,5"));
+    }
+
+    // ------------------------------------------------------------ TTS 取证
+
+    private static byte[] pcm(int len, int first2, int seed) {
+        byte[] b = new byte[len];
+        b[0] = (byte) ((first2 >> 8) & 0xff);
+        b[1] = (byte) (first2 & 0xff);
+        for (int i = 2; i < len; i++) {
+            b[i] = (byte) ((i * 37 + seed) & 0xff);
+        }
+        return b;
+    }
+
+    /**
+     * 取证统计的判定必须「只靠长度/间隔/首字节」就能分开三种载荷 ——
+     * 这正是敢把「猜格式」换成「看证据」的前提。
+     */
+    private static void testTtsStat() {
+        long t = 100000;
+
+        // ① 定长 1024B、首 2 字节每块都变、间隔 32ms → 裸 PCM 分包（32KB/s ≈ 16k 单声道）
+        TtsStat a = new TtsStat();
+        for (int i = 0; i < 100; i++) {
+            a.add(1024, pcm(1024, 0x0100 + i, i), 3000, t);
+            t += 32;
+        }
+        String va = a.verdict();
+        check("定长 1024B 判成定长：" + va, va.contains("fixed length 1024B"));
+        check("首 2 字节每块都变 → 判成裸 PCM", va.contains("raw PCM packets"));
+        check("不算「有帧头」", !va.contains("header has to be stripped"));
+        double k = a.kbPerSec();
+        check("字节速率算得对（" + Math.round(k) + "KB/s ≈ 31）", k > 29 && k < 34);
+        check("间隔算得对（" + Math.round(a.gapMs()) + "ms ≈ 32）",
+                Math.abs(a.gapMs() - 32) < 0.6);
+
+        // ② 定长 + 首 2 字节恒定 → 有帧头（magic），要剥
+        TtsStat b = new TtsStat();
+        for (int i = 0; i < 40; i++) {
+            b.add(1024, pcm(1024, 0x5a5a, i), 3000, t + i * 32L);
+        }
+        check("首 2 字节恒定 → 判成有帧头：" + b.verdict(), b.verdict().contains("header has to be stripped"));
+        check("帧头值写进结论", b.verdict().contains("0x5a5a"));
+        check("headStable()", b.headStable());
+
+        // ③ 变长 → 容器/编码流，压根不该按 PCM 播
+        TtsStat c = new TtsStat();
+        int[] lens = {300, 512, 180, 700, 420, 260};
+        for (int i = 0; i < 60; i++) {
+            c.add(lens[i % lens.length], pcm(lens[i % lens.length], 0x1234 + i, i), 4000, t + i * 20L);
+        }
+        check("变长 → 判成容器/编码流：" + c.verdict(),
+                c.verdict().contains("variable length") && c.verdict().contains("not raw PCM"));
+
+        // ④ 样本太少不下结论（1~3 块就下结论只会误导）
+        TtsStat d = new TtsStat();
+        d.add(1024, pcm(1024, 1, 1), 3000, t);
+        d.add(1024, pcm(1024, 2, 2), 3000, t + 32);
+        check("2 块不下结论", d.verdict().contains("too few samples"));
+
+        // ⑤ 没数据 / reset
+        TtsStat e = new TtsStat();
+        check("没数据时明确说没数据", e.verdict().contains("no data yet"));
+        e.add(100, pcm(100, 1, 1), 1000, t);
+        e.reset();
+        check("reset 后块数归零", e.blocks() == 0 && e.verdict().contains("no data yet"));
+
+        // ⑥ 定长判定阈值：8 块里 7 块相同（0.875）算定长，3/4（0.75）不算
+        TtsStat f = new TtsStat();
+        for (int i = 0; i < 7; i++) {
+            f.add(1024, pcm(1024, i, i), 2000, t + i * 32L);
+        }
+        f.add(900, pcm(900, 9, 9), 2000, t + 8 * 32L);
+        check("7/8 同长度 → 定长（" + f.verdict() + "）", f.verdict().contains("fixed length"));
+        TtsStat g = new TtsStat();
+        for (int i = 0; i < 3; i++) {
+            g.add(1024, pcm(1024, i, i), 2000, t + i * 32L);
+        }
+        g.add(700, pcm(700, 9, 9), 2000, t + 4 * 32L);
+        check("3/4 同长度 → 不算定长（" + g.verdict() + "）", !g.verdict().contains("fixed length"));
+
+        // ⑦ 短包（<4 块）的 headStable 不能误报「有帧头」
+        TtsStat h = new TtsStat();
+        h.add(2048, pcm(2048, 0x0100, 1), 2000, t);
+        check("1 块不算「有帧头」", !h.headStable());
+    }
+
+    // ------------------------------------------------------------ 重采样
+
+    /** 造一段 16bit 交错 PCM：第 i 帧的值 = i * step（便于验算）。 */
+    private static byte[] pcmRamp(int frames, int ch, int step) {
+        byte[] b = new byte[frames * ch * 2];
+        int v = 0;
+        for (int i = 0; i < frames; i++) {
+            for (int c = 0; c < ch; c++) {
+                int off = (i * ch + c) * 2;
+                b[off] = (byte) (v & 0xff);
+                b[off + 1] = (byte) ((v >> 8) & 0xff);
+            }
+            v += step;
+        }
+        return b;
+    }
+
+    private static int sampleAt(byte[] b, int frame, int ch, int inCh) {
+        int off = (frame * inCh + ch) * 2;
+        return (short) (((b[off + 1] & 0xff) << 8) | (b[off] & 0xff));
+    }
+
+    /**
+     * 播报必须搬成和音乐一样的 48000/双声道，否则混音器要替一条流重采样 ——
+     * 那是「开始导航后音乐异常」的怀疑对象之一，必须能验。
+     */
+    private static void testResample() {
+        // ① 格式已一致 → 原样返回（不做拷贝，省得每块都分配）
+        byte[] src = pcmRamp(100, 2, 10);
+        byte[] same = Resample.convert(src, 48000, 2, 48000, 2);
+        check("格式一致时原样返回（不拷贝）", same == src);
+
+        // ② 16k 单声道 → 48k 双声道：长度 ×3 帧 ×2 声道
+        byte[] mono = pcmRamp(320, 1, 100);          // 320 帧 = 20ms @16k
+        byte[] out = Resample.convert(mono, 16000, 1, 48000, 2);
+        int outFrames = out.length / 4;
+        check("16k→48k 帧数 ×3（" + outFrames + "）", outFrames == 960);
+        check("左右声道内容相同（单→双复制）",
+                sampleAt(out, 5, 0, 2) == sampleAt(out, 5, 1, 2));
+        check("起始样本不变（" + sampleAt(out, 0, 0, 2) + "）", sampleAt(out, 0, 0, 2) == 0);
+        // 第 3 个输出帧对应当于第 1 个输入帧（比率正好 3:1）
+        check("3:1 整数倍处值对齐（" + sampleAt(out, 9, 0, 2) + " vs "
+                        + sampleAt(mono, 3, 0, 1) + "）",
+                Math.abs(sampleAt(out, 9, 0, 2) - sampleAt(mono, 3, 0, 1)) <= 1);
+
+        // ③ 双声道 → 单声道：取平均
+        byte[] st = new byte[8];
+        // 帧0：L=100, R=300
+        st[0] = 100;
+        st[2] = 44;
+        st[3] = 1;                                   // 300
+        byte[] monoOut = Resample.convert(st, 48000, 2, 48000, 1);
+        check("双→单取平均（" + sampleAt(monoOut, 0, 0, 1) + " ≈ 200）",
+                Math.abs(sampleAt(monoOut, 0, 0, 1) - 200) <= 1);
+
+        // ④ 静音进 = 静音出（别把静音放大成噪声）
+        byte[] silence = new byte[1024];
+        byte[] sil48 = Resample.convert(silence, 16000, 1, 48000, 2);
+        boolean allZero = true;
+        for (byte v : sil48) {
+            if (v != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        check("静音重采样后仍是全零", allZero);
+
+        // ⑤ 空输入不炸
+        check("空输入返回空", Resample.convert(new byte[0], 16000, 1, 48000, 2).length == 0);
+        check("null 输入原样返回", Resample.convert(null, 16000, 1, 48000, 2) == null);
+
+        // ⑥ 44.1k → 48k：帧数按比例
+        byte[] r441 = pcmRamp(441, 2, 5);
+        byte[] out48 = Resample.convert(r441, 44100, 2, 48000, 2);
+        check("44.1k→48k 帧数约 480（" + (out48.length / 4) + "）",
+                Math.abs(out48.length / 4 - 480) <= 1);
+    }
+
+    // ------------------------------------------------------------ 混合
+
+    /** 造一段固定值的 16bit PCM。 */
+    private static byte[] pcmFill(int bytes, int v) {
+        byte[] b = new byte[bytes - (bytes % 2)];
+        for (int i = 0; i + 1 < b.length; i += 2) {
+            b[i] = (byte) (v & 0xff);
+            b[i + 1] = (byte) ((v >> 8) & 0xff);
+        }
+        return b;
+    }
+
+    private static int pcmAt(byte[] b, int i) {
+        return (short) (((b[i * 2 + 1] & 0xff) << 8) | (b[i * 2] & 0xff));
+    }
+
+    /**
+     * 混音是「只留一条流」方案的唯一风险点：叠错就会削波、串位或者把音乐改坏。
+     */
+    private static void testNavMix() {
+        // ① 48k/2 等长：能混、队列能清、计数对
+        NavMix m = new NavMix();
+        m.push(pcmFill(8, 1000));
+        check("入队后 pending 正确（8）", m.pending() == 8);
+        byte[] media = pcmFill(8, 200);
+        int n = m.mixInto(media, 48000, 2);
+        check("48k/2 等长叠加：混入字节数 = 8", n == 8);
+        // 有 6ms 淡入：第一帧的增益还接近 0，所以「音乐 200 + 播报 1000」
+        // 不会一上来就变成 1200（那一跳就是「咔」的来源）。
+        check("淡入：第一帧几乎不动音乐（" + pcmAt(media, 0) + "）",
+                pcmAt(media, 0) >= 200 && pcmAt(media, 0) <= 215);
+        check("混完队列空", m.pending() == 0);
+        check("mixed 统计累加", m.mixed() == 8);
+
+        // ② 饱和：不许溢出回绕（回绕会「啪」一声）
+        NavMix sat = new NavMix();
+        sat.push(pcmFill(4000, 30000));
+        byte[] loud = pcmFill(4000, 30000);
+        sat.mixInto(loud, 48000, 2);
+        int maxLoud = 0;
+        for (int i = 0; i < 2000; i++) {
+            maxLoud = Math.max(maxLoud, Math.abs(pcmAt(loud, i)));
+        }
+        check("满幅叠加不越界（峰值 " + maxLoud + "）", maxLoud <= 32767);
+        check("满幅叠加不回绕（峰值必须为正且 > 20000）", maxLoud > 20000);
+
+        // ③ 没有播报时，主轨必须原样（一个字节都不许动）
+        NavMix empty = new NavMix();
+        byte[] keep = pcmFill(16, 777);
+        int r = empty.mixInto(keep, 48000, 2);
+        check("播报为空 → 返回 0", r == 0);
+        check("播报为空 → 音乐原样", pcmAt(keep, 0) == 777 && pcmAt(keep, 7) == 777);
+
+        // ④ 播报比这块短：只叠前面的部分，剩下的音乐不动
+        NavMix part = new NavMix();
+        part.push(pcmFill(4, 500));
+        byte[] half = pcmFill(16, 100);
+        part.mixInto(half, 48000, 2);
+        check("前半混入且仍是正向（" + pcmAt(half, 0) + "）",
+                pcmAt(half, 0) >= 100 && pcmAt(half, 0) <= 120);
+        check("后半保持音乐（" + pcmAt(half, 7) + "）", pcmAt(half, 7) == 100);
+
+        // ⑤ 主轨不是 48k/2 时：按「时长」取量并重采样，不能按字节硬取
+        NavMix other = new NavMix();
+        other.push(pcmFill(192 * 100, 300));            // 100ms 的 48k/2
+        byte[] m441 = pcmFill(44100 * 2 * 2 / 10, 0);    // 100ms 的 44.1k/2
+        other.mixInto(m441, 44100, 2);
+        check("44.1k 主轨也按 100ms 取量（剩余应接近 0，实际 "
+                + other.pending() + "）", other.pending() < 192 * 10);
+
+        // ⑥ 超容量丢最旧的（积压太久只会让播报延迟）
+        NavMix cap = new NavMix();
+        byte[] big = pcmFill(100 * 1024, 1);
+        for (int i = 0; i < 20; i++) {
+            cap.push(big);
+        }
+        check("积压不超过 400ms 上限（" + cap.pending() + "B）", cap.pending() <= 76800);
+        check("丢掉的字节被记账（" + cap.dropped() + "B）", cap.dropped() > 0);
+
+        // ⑦ clear
+        NavMix cl = new NavMix();
+        cl.push(pcmFill(64, 5));
+        cl.clear();
+        check("clear 后队列空", cl.pending() == 0);
+
+        // ⑧ 非法主轨格式：不混、不炸
+        NavMix bad = new NavMix();
+        bad.push(pcmFill(8, 100));
+        check("声道数非法时不混", bad.mixInto(pcmFill(8, 0), 48000, 3) == 0);
+        check("非法格式时数据仍在队列里（不丢）", bad.pending() == 8);
+    }
+
+    /**
+     * 「破音、杂声」专门回归：混音这一环再也不许把波形做坏。
+     *
+     * <p>三条不变量：<b>不削顶</b>（软限幅）、<b>静音播报不压音乐</b>
+     * （否则音乐每句话之间忽大忽小）、<b>播报结束音乐平滑回满</b>（否则 10dB 台阶 = 「咚」）。
+     */
+    private static void testNavNoBreak() {
+        // ① 静音播报块：主轨必须一个字节都不动（对端在两句之间也会送定长的加密静音块）
+        NavMix quiet = new NavMix();
+        quiet.push(pcmFill(4000, 0));
+        byte[] keep = pcmFill(4000, 8000);
+        int r = quiet.mixInto(keep, 48000, 2);
+        check("静音播报块 → 不混（返回 0）", r == 0);
+        check("静音播报块 → 音乐原样（" + pcmAt(keep, 0) + "）", pcmAt(keep, 0) == 8000);
+
+        // ② 满幅播报 + 满幅音乐：软限幅后不进负数（硬钳位回绕就会突变符号）
+        NavMix hot = new NavMix();
+        hot.push(pcmFill(20000, 32767));
+        byte[] mixer = pcmFill(20000, 32767);
+        hot.mixInto(mixer, 48000, 2);
+        int min = 32767;
+        for (int i = 0; i < 5000; i++) {
+            min = Math.min(min, pcmAt(mixer, i));
+        }
+        check("满幅叠加后没有回绕（最小样本 " + min + "）", min > 0);
+        check("软限幅真的动作了（" + hot.clipped() + " 样本）", hot.clipped() > 0);
+
+        // ③ 正常电平不该被限幅动过
+        NavMix normal = new NavMix();
+        normal.push(pcmFill(4000, 2000));
+        normal.mixInto(pcmFill(4000, 3000), 48000, 2);
+        check("正常电平不触发限幅（" + normal.clipped() + "）", normal.clipped() == 0);
+
+        // ④ 播报结束 → 音乐平滑回到原值（release 按 RELEASE_MS 把 duck 收回去）
+        NavMix rel = new NavMix();
+        // 播报用很小的电平（300，刚好过 audible 阈值）：这样输出≈「音乐×0.3 + 270」，
+        // 才能用数值直接判断「音乐是不是真的被压低了」，而不被播报本身的幅度搅乱。
+        rel.push(pcmFill(8000, 300));                  // 2000 帧 = 41ms
+        byte[] playing = pcmFill(8000, 10000);
+        rel.mixInto(playing, 48000, 2);
+        int ducked = pcmAt(playing, 1500);             // 稳态（淡入已完成）
+        check("播报期间音乐被压低（" + ducked + " 应≈3000）", ducked < 4000);
+        // 播报没了：一块 100ms 的静音混音，音量应该已经往回走但还没到满
+        byte[] after = pcmFill(48000 * 4 / 10, 10000);
+        rel.mixInto(after, 48000, 2);
+        int midRelease = pcmAt(after, 2000);
+        check("恢复是渐进的，不是一步跳回（" + midRelease + "）",
+                midRelease > ducked && midRelease < 10000);
+        // 继续放 500ms，必须完全回到满幅
+        for (int k = 0; k < 5; k++) {
+            rel.mixInto(pcmFill(48000 * 4 / 10, 10000), 48000, 2);
+        }
+        byte[] finalBuf = pcmFill(4800, 10000);
+        rel.mixInto(finalBuf, 48000, 2);
+        check("最终回到满幅（" + pcmAt(finalBuf, 20) + "）", pcmAt(finalBuf, 20) == 10000);
+
+        // ⑤ 取量必须帧对齐：主轨 44.1k 时也不能取走奇数字节（否则后续样本高低字节互换 = 噪声）
+        NavMix align = new NavMix();
+        align.push(pcmFill(40000, 500));
+        for (int k = 0; k < 10; k++) {
+            align.mixInto(pcmFill(3528, 0), 44100, 2);   // 20ms 的 44.1k/2
+        }
+        check("44.1k 主轨：混入字节数按 4 对齐（" + align.mixed() + "）", align.mixed() % 4 == 0);
+
+        // ⑥ 淡入不能让播报「消失」：连续喂 3 块之后，播报应该已经进到满增益
+        NavMix ramp = new NavMix();
+        ramp.push(pcmFill(4 * 288, 10000));            // 正好 6ms 的播报
+        byte[] first = pcmFill(4 * 288, 0);
+        ramp.mixInto(first, 48000, 2);
+        check("淡入完成后播报达到约 0.9 增益（" + pcmAt(first, 574) + "）",
+                pcmAt(first, 574) > 8000);
+        check("淡入起点几乎无声（" + pcmAt(first, 0) + "）", Math.abs(pcmAt(first, 0)) < 500);
+    }
+
+    /**
+     * 「播报时音乐断断续续」专门回归。
+     *
+     * <p>日志 `播报体检 静音 47%`：导航语音有近一半的块是静音。若遇到静音块就不混，
+     * 而「不混」= 音乐原样满音量写出去。于是音乐在 0.30 ↔ 1.00 之间每 32ms 跳一次。
+     *
+     * <p>不变量：<b>播报一旦开始，音乐就一直让路；只有连续静音超过 HOLD 才放回来。</b>
+     */
+    private static void testNavHold() {
+        final int fr = 1536;                        // 32ms @48k，和对端一块 PCM 一样长
+        final int bytes = fr * 4;                   // 48k/双声道/16bit
+        NavMix h = new NavMix();
+
+        // ① 播报开始：音乐让路
+        // 播报电平取 300（刚好越过 audible 阈值）：输出≈音乐×0.3 + 270，
+        // 数值上就能看出音乐到底有没有让路，不被播报自己的幅度带偏。
+        h.push(pcmFill(bytes, 300));
+        byte[] b1 = pcmFill(bytes, 10000);
+        h.mixInto(b1, 48000, 2);
+        int ducked = pcmAt(b1, bytes / 2 - 2);
+        check("播报开始后音乐让路（" + ducked + " 应≈3270）", ducked < 4000);
+
+        // ② 播报里的静音块：不混播报，但绝不能把音乐抬回满幅
+        int maxDuringSilence = 0;
+        for (int i = 0; i < 15; i++) {              // 15 × 32ms = 480ms < HOLD
+            h.push(pcmFill(bytes, 0));
+            byte[] b = pcmFill(bytes, 10000);
+            int r = h.mixInto(b, 48000, 2);
+            if (i == 0) {
+                check("静音块不往主轨加播报（返回 0）", r == 0);
+            }
+            maxDuringSilence = Math.max(maxDuringSilence, pcmAt(b, 200));
+        }
+        check("静音块期间音乐保持让路（最大 " + maxDuringSilence + "）", maxDuringSilence < 4000);
+
+        // ③ 连续静音超过 HOLD：音乐被放回来（而且是一步一步回，不是跳）
+        boolean restored = false;
+        int steps = 0;
+        for (int i = 0; i < 80 && !restored; i++) {
+            h.push(pcmFill(bytes, 0));
+            byte[] b = pcmFill(bytes, 10000);
+            h.mixInto(b, 48000, 2);
+            int v = pcmAt(b, bytes / 2 - 2);
+            if (v > 4000) {
+                steps++;
+            }
+            if (v >= 9990) {
+                restored = true;
+            }
+        }
+        check("连续静音超过 HOLD 后音乐回到满幅", restored);
+        check("恢复过程有好几块，不是一步跳（" + steps + " 块）", steps >= 2);
+
+        // ④ 播报数据「取完就空」不代表说完：还在说话时必须一直让路
+        NavMix keep = new NavMix();
+        keep.push(pcmFill(bytes, 8000));            // 只有一块，取完就空
+        keep.mixInto(pcmFill(bytes, 10000), 48000, 2);
+        // 下一块 music 没有播报数据可混（队列已被取空）—— 这时若按「空 = 说完了」处理，
+        // 音乐会在下一块直接跳回满幅，那正是第一次尝试就踩到的颤音。
+        byte[] next = pcmFill(bytes, 10000);
+        keep.mixInto(next, 48000, 2);
+        check("一块播报后的下一块不许突然满幅（" + pcmAt(next, 100) + "）",
+                pcmAt(next, 100) < 4000);
+    }
+
+    private static void testWatchGate() {
+        // 三种「不出画」根本不是一回事，判据必须分开 —— 全当成黑屏处理就会误判
+        check("有帧上屏 → RENDERED",
+                WatchGate.decide(1, 0, 0, 0) == WatchGate.Verdict.RENDERED);
+        check("VIDEO 一个块都没来 → WAIT_MORE（不换引擎）",
+                WatchGate.decide(0, 0, 0, 0) == WatchGate.Verdict.WAIT_MORE);
+        check("块来了但没有 IDR → WAIT_MORE（硬解只认 IDR 起步，换引擎也没用）",
+                WatchGate.decide(0, 455, 0, 3) == WatchGate.Verdict.WAIT_MORE);
+        check("有流、有 IDR、就是不出画 → ESCALATE（这才是真黑屏）",
+                WatchGate.decide(0, 455, 1606678406L, 0) == WatchGate.Verdict.ESCALATE);
+        check("流在跑的时候推迟计数不影响结论",
+                WatchGate.decide(0, 455, 1606678406L, WatchGate.DEFER_MAX) == WatchGate.Verdict.ESCALATE);
+        check("推迟到上限前的最后一轮仍然 WAIT_MORE",
+                WatchGate.decide(0, 0, 0, WatchGate.DEFER_MAX - 1) == WatchGate.Verdict.WAIT_MORE);
+        check("推迟 " + WatchGate.DEFER_MAX + " 次还是没流 → GIVE_UP（别再判了）",
+                WatchGate.decide(0, 0, 0, WatchGate.DEFER_MAX) == WatchGate.Verdict.GIVE_UP);
+        check("出画优先于所有门禁",
+                WatchGate.decide(3, 0, 0, WatchGate.DEFER_MAX) == WatchGate.Verdict.RENDERED);
+
+        check("why：没字节 → 「一字节没来」", WatchGate.why(0, 0).contains("not sent a single byte"));
+        check("why：没有 IDR → 点名 IDR", WatchGate.why(10, 0).contains("no IDR"));
+        check("why：流在跑 → 「一帧都没上屏」", WatchGate.why(10, 1234L).contains("nothing was rendered"));
+    }
+
+    private static void testFrameStall() {
+        // ① 通道只是安静：一帧都没开始读，超时必须原样抛出 SocketTimeoutException（调用方继续等）
+        java.io.InputStream idle = new java.io.InputStream() {
+            @Override
+            public int read() throws java.io.IOException {
+                throw new java.net.SocketTimeoutException("idle");
+            }
+        };
+        try {
+            CarlifeFrame.read(idle, CarlifeChannel.CMD);
+            check("空闲超时应当抛出异常", false);
+        } catch (java.net.SocketTimeoutException e) {
+            check("空闲超时原样抛出 SocketTimeoutException（这条通道只是没人说话）", true);
+        } catch (java.io.IOException e) {
+            check("空闲超时不该被当成帧残缺（got " + e + "）", false);
+        }
+
+        // ② 从帧头开始就没下文：同样原样抛出（帧还没开始，不能算错位）
+        java.io.InputStream headStall = new java.io.InputStream() {
+            @Override
+            public int read() throws java.io.IOException {
+                throw new java.net.SocketTimeoutException("idle");
+            }
+        };
+        try {
+            CarlifeFrame.read(headStall, CarlifeChannel.VIDEO);
+            check("帧头没来也必须抛异常", false);
+        } catch (java.net.SocketTimeoutException e) {
+            check("帧头没来 → SocketTimeoutException（不是残缺）", true);
+        } catch (java.io.IOException e) {
+            check("帧头没来不该判残缺（got " + e + "）", false);
+        }
+
+        // ③ 读到半个帧就没下文：必须是 StalledException —— 这条通道再读下去只会永远卡住
+        final int[] calls = {0};
+        java.io.InputStream partial = new java.io.InputStream() {
+            @Override
+            public int read() throws java.io.IOException {
+                if (calls[0]++ == 0) {
+                    return 0x00;                 // 帧头的第一个字节，之后永远没有下文
+                }
+                throw new java.net.SocketTimeoutException("stall");
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws java.io.IOException {
+                throw new java.net.SocketTimeoutException("stall");
+            }
+        };
+        long old = CarlifeFrame.stallMs;
+        CarlifeFrame.stallMs = 60;               // 自测里别真等 20 秒
+        try {
+            CarlifeFrame.read(partial, CarlifeChannel.CMD);
+            check("半个帧应当抛出 StalledException", false);
+        } catch (CarlifeFrame.StalledException e) {
+            check("半个帧 → StalledException（通道假活的唯一证据）", true);
+            check("异常里带上「收到几 / 共几」", e.getMessage().contains("/"));
+        } catch (java.io.IOException e) {
+            check("半个帧不该被当成普通 IO 异常（got " + e + "）", false);
+        } finally {
+            CarlifeFrame.stallMs = old;
+        }
+    }
+
+    private static void testPrependParams() {
+        byte[] sps = raw(7, 6);
+        byte[] pps = raw(8, 3);
+        check("sps 是裸 NAL（不带起始码）len=" + sps.length, (sps[0] & 0x1f) == 7 && sps.length == 7);
+
+        // 1. 裸 IDR：必须补成 7,8,5
+        byte[] bare = sliceNal(5, 0, 8);
+        byte[] fixed = AvcStream.prependParams(bare, sps, pps);
+        check("裸 IDR 补成了 7,8,5（got " + AvcStream.nalTypes(fixed) + "）",
+                AvcStream.nalTypes(fixed).startsWith("7,8,5"));
+        check("补完还是 1 张图（got " + AvcStream.nalTypes(fixed) + "）",
+                AvcStream.nalTypes(fixed).contains("/ 1 picture"));
+        check("补完长度变长 " + (fixed.length - bare.length) + "B",
+                fixed.length == bare.length + sps.length + 4 + pps.length + 4);
+        check("起始码正确 00 00 00 01 67",
+                fixed[0] == 0 && fixed[1] == 0 && fixed[2] == 0 && fixed[3] == 1
+                        && (fixed[4] & 0x1f) == 7);
+        check("补完仍然「以关键帧开头」", AvcStream.startsWithIdr(fixed));
+
+        // 2. 已经自带参数集：不许重复塞
+        byte[] withParams = cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8));
+        check("自带参数集的不动（同一对象）",
+                AvcStream.prependParams(withParams, sps, pps) == withParams);
+        check("自带参数集的不变长",
+                AvcStream.prependParams(withParams, sps, pps).length == withParams.length);
+
+        // 3. 参数集还没解析出来：原样返回，别造出半截 AU
+        check("sps/pps 为 null 时原样返回",
+                AvcStream.prependParams(bare, null, null) == bare);
+
+        // 4. 缺一半参数集：整对补在最前面，顺序必须是 SPS→PPS
+        byte[] spsOnly = cat(nal(7, 6), sliceNal(5, 0, 8));
+        byte[] fixPps = AvcStream.prependParams(spsOnly, sps, pps);
+        check("缺 PPS 时整对补上且顺序正确（got " + AvcStream.nalTypes(fixPps) + "）",
+                AvcStream.nalTypes(fixPps).startsWith("7,8,7,5"));
+
+        // 5. keyWithParams：缓存的关键帧即使当初没带参数集，取出来也要带
+        AvcStream s2 = new AvcStream((au, ts, n) -> {
+        });
+        s2.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
+        s2.feed(sliceNal(5, 0, 8), 1L);
+        byte[] k = s2.keyWithParams();
+        check("keyWithParams 带参数集（got " + AvcStream.nalTypes(k) + "）",
+                k != null && AvcStream.nalTypes(k).startsWith("7,8,5"));
+
+        // 6. P 帧永远不该被当成叫醒用的关键帧
+        check("P 图不满足 startsWithIdr", !AvcStream.startsWithIdr(sliceNal(1, 0, 8)));
+    }
+
+    private static byte[] nal(int type, int bodyLen) {
+        byte[] out = new byte[4 + 1 + bodyLen];
+        out[3] = 1;
+        out[4] = (byte) type;
+        for (int i = 0; i < bodyLen; i++) {
+            out[5 + i] = (byte) (0x30 + i);
+        }
+        return out;
+    }
+
+    /** 造一个 slice NAL：first_mb_in_slice 用指数哥伦布编码，后面补 padLen 字节。 */
+    private static byte[] sliceNal(int type, int firstMb, int padLen) {
+        StringBuilder sb = new StringBuilder();
+        int code = firstMb + 1;
+        int nb = 31 - Integer.numberOfLeadingZeros(code);
+        for (int i = 0; i < nb; i++) {
+            sb.append('0');
+        }
+        for (int i = nb; i >= 0; i--) {
+            sb.append(((code >> i) & 1) == 1 ? '1' : '0');
+        }
+        while (sb.length() % 8 != 0) {
+            sb.append('0');
+        }
+        int body = sb.length() / 8 + padLen;
+        byte[] out = new byte[4 + 1 + body];
+        out[3] = 1;
+        out[4] = (byte) type;
+        for (int i = 0; i < body; i++) {
+            int v = 0;
+            for (int j = 0; j < 8; j++) {
+                int idx = i * 8 + j;
+                v = (v << 1) | (idx < sb.length() && sb.charAt(idx) == '1' ? 1 : 0);
+            }
+            out[5 + i] = (byte) v;
+        }
+        return out;
+    }
+
+    /** 造一个能解析出 w×h 的 SPS（含 NAL 头，不含起始码）。 */
+    private static byte[] sps(int profile, int w, int h, boolean high) {
+        int mbsW = (w + 15) / 16;
+        int mbH = (h + 15) / 16;
+        int cropR = (mbsW * 16 - w) / 2;
+        int cropB = (mbH * 16 - h) / 2;
+        StringBuilder sb = new StringBuilder();
+        putBits(sb, 8, profile);
+        putBits(sb, 8, 0);
+        putBits(sb, 8, 30);
+        putUe(sb, 0);
+        if (high) {
+            putUe(sb, 1);
+            putUe(sb, 0);
+            putUe(sb, 0);
+            putBits(sb, 1, 0);
+            putBits(sb, 1, 0);
+        }
+        putUe(sb, 0);
+        putUe(sb, 2);
+        putUe(sb, 1);
+        putBits(sb, 1, 0);
+        putUe(sb, mbsW - 1);
+        putUe(sb, mbH - 1);
+        putBits(sb, 1, 1);
+        putBits(sb, 1, 1);
+        boolean crop = cropR > 0 || cropB > 0;
+        putBits(sb, 1, crop ? 1 : 0);
+        if (crop) {
+            putUe(sb, 0);
+            putUe(sb, cropR);
+            putUe(sb, 0);
+            putUe(sb, cropB);
+        }
+        sb.append('1');
+        while (sb.length() % 8 != 0) {
+            sb.append('0');
+        }
+        byte[] rbsp = new byte[sb.length() / 8];
+        for (int i = 0; i < rbsp.length; i++) {
+            int v = 0;
+            for (int j = 0; j < 8; j++) {
+                v = (v << 1) | (sb.charAt(i * 8 + j) == '1' ? 1 : 0);
+            }
+            rbsp[i] = (byte) v;
+        }
+        byte[] escaped = escape(rbsp);
+        byte[] out = new byte[escaped.length + 1];
+        out[0] = 0x67;
+        System.arraycopy(escaped, 0, out, 1, escaped.length);
+        return out;
+    }
+
+    private static void putBits(StringBuilder sb, int n, int v) {
+        for (int i = n - 1; i >= 0; i--) {
+            sb.append(((v >> i) & 1) == 1 ? '1' : '0');
+        }
+    }
+
+    private static void putUe(StringBuilder sb, int v) {
+        int code = v + 1;
+        int nb = 31 - Integer.numberOfLeadingZeros(code);
+        for (int i = 0; i < nb; i++) {
+            sb.append('0');
+        }
+        putBits(sb, nb + 1, code);
+    }
+
+    private static byte[] escape(byte[] rbsp) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int zeros = 0;
+        for (byte x : rbsp) {
+            int v = x & 0xff;
+            if (zeros >= 2 && v <= 3) {
+                out.write(3);
+                zeros = 0;
+            }
+            out.write(v);
+            zeros = v == 0 ? zeros + 1 : 0;
+        }
+        return out.toByteArray();
+    }
+
+    private static String hex(byte[] b) {
+        return hex(b, 0, b.length);
+    }
+
+    private static String hex(byte[] b, int off, int len) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = off; i < off + len && i < b.length; i++) {
+            sb.append(String.format("%02x", b[i] & 0xff));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * media3 1.5.1 的 {@link LoadControl} 里，default 实现不是「兜底值」，而是
+     * <b>直接抛 IllegalStateException</b>（{@code getBackBufferDurationUs not implemented}）。
+     *
+     * <p>于是「少实现一个重载」这种错误，javac 查不出来、d8 查不出来，
+     * 只会在真机上 {@code new ExoPlayer.Builder().build()} 那一行炸掉 —— 1.5-0101 就是这么翻车的。
+     * 这里把「接口声明的每一个方法都必须由 {@link LiveLoadControl} 自己实现」钉成断言，
+     * 以后换 media3 版本、接口新增方法，这条会第一个红。
+     */
+    private static void testLoadControlCoverage() {
+        List<String> missing = new ArrayList<>();
+        int total = 0;
+        for (Method m : LoadControl.class.getDeclaredMethods()) {
+            if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) {
+                continue;
+            }
+            // 判据不是「我们有没有实现」，而是「解析到最后落在谁身上」。
+            // 只要某个方法解析到 LoadControl 自己，那就是接口的 default ——
+            // 而这个接口的 default 几乎全是 throw IllegalStateException("xxx not implemented")。
+            //
+            // 上一版这里漏掉了 void 方法，理由是「生命周期钩子应该是空实现」，
+            // 结果 1.11.1 的 onTracksSelected（4 个重载，void）在出画瞬间抛异常：
+            //   IllegalStateException: onTracksSelected not implemented
+            //   at ExoPlayerImplInternal.updateLoadControlTrackSelection
+            // 所以现在不分有值/无值，一律要求「不是接口 default」。
+            total++;
+            try {
+                Method impl = LiveLoadControl.class.getMethod(m.getName(), m.getParameterTypes());
+                if (impl.getDeclaringClass().equals(LoadControl.class)) {
+                    missing.add(m.getName() + "(落到会抛异常的 default)");
+                }
+            } catch (NoSuchMethodException e) {
+                missing.add(m.getName() + "(未实现)");
+            }
+        }
+        check("LoadControl 的 " + total + " 个方法没有一个落到会抛异常的 default 上"
+                + (missing.isEmpty() ? "" : " → 漏：" + missing), missing.isEmpty());
+
+        LiveLoadControl lc = new LiveLoadControl(300, 0);
+        check("回溯缓冲恒为 0（否则过期样本会一直堆在队列里）", lc.getBackBufferDurationUs() == 0);
+        check("起播门槛 0：有 1us 数据就开播", lc.shouldStartPlayback(1, 1f, false, C.TIME_UNSET));
+        check("缓冲超上限就不再要数据", !lc.shouldContinueLoading(0, C.msToUs(400), 1f));
+        check("缓冲没到上限就继续要", lc.shouldContinueLoading(0, C.msToUs(100), 1f));
+    }
+
+    // ------------------------------------------------------------ PTS 时间轴
+
+    private static void testPtsFirstFrame() {
+        PtsClock c = new PtsClock();
+        check("第一帧 PTS 归零（staging 攒帧不会变成起播先黑几帧）", c.ptsUs(1000, 1000) == 0);
+    }
+
+    /**
+     * 画面在动的时候必须「按到达间隔走」：30fps 就是 33ms 一帧。
+     *
+     * <p>如果所有间距都被压成 8ms，画面会比实时跑得快，队列被抽干、反复停顿；
+     * 只有超大间距（= 中间停过）才该压。
+     */
+    private static void testPtsSteady() {
+        PtsClock c = new PtsClock();
+        long start = 5000;
+        long p0 = c.ptsUs(start, start);
+        long p1 = c.ptsUs(start + 33, start);
+        long p2 = c.ptsUs(start + 66, start);
+        check("30fps 时 PTS 间距 = 33ms（不压缩，保持实时节奏）",
+                p0 == 0 && p1 == 33_000 && p2 == 66_000);
+    }
+
+    /**
+     * 这一条就是「划一下等一秒」的回归测试。
+     *
+     * <p>画面静止 1.3 秒（对端不发帧）→ ExoPlayer 进 BUFFERING → 播放位置冻结；
+     * 若新帧的 PTS 仍是「墙钟 - 起点」= 1.3s，渲染器就要等满 1.3 秒，而且这个偏移
+     * 永久存在。抹平之后新帧紧接上一帧（{@link PtsClock#RESUME_STEP_US}），立刻出画。
+     */
+    private static void testPtsStallCut() {
+        PtsClock c = new PtsClock();
+        long start = 0;
+        c.ptsUs(start, start);
+        long last = c.ptsUs(start + 33, start);
+        long afterStall = c.ptsUs(start + 1333, start);       // 停了 1.3 秒
+        check("停 1.3s 后新帧只比上一帧晚 " + (PtsClock.RESUME_STEP_US / 1000) + "ms（不等待）",
+                afterStall - last == PtsClock.RESUME_STEP_US);
+        check("累计抹平量 = 停顿时长 - 提前量（约 1292ms）",
+                Math.abs(c.cutMs() - 1292) <= 2);
+        long next = c.ptsUs(start + 1366, start);
+        check("抹平之后继续按 33ms 走（不会二次漂移）",
+                next - afterStall == 33_000);
+    }
+
+    private static void testPtsMonotonic() {
+        PtsClock c = new PtsClock();
+        long start = 0;
+        long prev = c.ptsUs(start, start);
+        boolean mono = true;
+        for (int i = 0; i < 200; i++) {
+            // 同一毫秒来好几帧，也要严格单调（SampleQueue 视相等为同一帧）
+            long p = c.ptsUs(start + (i / 3), start);
+            if (p <= prev) {
+                mono = false;
+            }
+            prev = p;
+        }
+        check("同一毫秒来多帧时 PTS 仍严格单调", mono);
+        check("PTS 永不为负", prev >= 0);
+    }
+
+    // ------------------------------------------------------------ 速度追赶
+
+    /**
+     * 没超的时候就该闭嘴：正常抖动不能动播放速度。
+     *
+     * <p>每次改速度都会让 media3 重算 codec 的 operating rate，抖来抖去比慢几十毫秒更难受。
+     */
+    private static void testSpeedIdle() {
+        SpeedTrim s = new SpeedTrim();
+        check("超出量很小 → 1.00x（不追）", s.update(20) == 1f);
+        check("不追的时候 trimming() 为 false", !s.trimming());
+        check("从没追过时 trims()=0", s.trims() == 0);
+    }
+
+    /**
+     * 超出量大的时候必须真的追，且速度随超出量上升 —— 但只到上限。
+     *
+     * <p>1.20x 是有意的天花板：再快眼睛就能看出「快进」，而车联最怕画面看着不对劲。
+     */
+    private static void testSpeedCatchUp() {
+        SpeedTrim s = new SpeedTrim();
+        float slow = s.update(SpeedTrim.DEADBAND_MS + 20);      // 稍微超一点
+        check("超出死区 → 开始追（> 1.0x）", slow > 1.001f);
+        check("追的时候 trimming() 为 true", s.trimming());
+
+        SpeedTrim s2 = new SpeedTrim();
+        float fast = s2.update(400);                            // 超很多
+        check("超出越多，追得越快", fast > slow);
+        s2 = null;
+    }
+
+    /**
+     * 滞回：落在「已经追了一点、但又不算明显超」的区间时，速度必须原地不动。
+     *
+     * <p>否则 over 在 70ms 上下抖一下，速度就会在 1.00 和 1.20 之间反复跳 ——
+     * 每次都动 codec 参数，画面会一顿一顿的。
+     */
+    private static void testSpeedHysteresis() {
+        SpeedTrim s = new SpeedTrim();
+        s.update(300);                                          // 先追起来
+        float at = s.speed();
+        check("追起来之后速度 > 1", at > 1.001f);
+        float again = s.update(SpeedTrim.DEADBAND_MS / 2);      // 落进死区（35ms）
+        check("落进死区速度保持不变（不来回跳）", again == at);
+        float drop = s.update(SpeedTrim.STOP_MS);               // 落回停止线以下
+        check("回到停止线以内 → 立刻恢复 1.00x", drop == 1f);
+        check("恢复后 trimming() 变回 false", !s.trimming());
+    }
+
+    /** 上限与下限：速度永远在 [1.0, MAX_SPEED]，永远不会慢放。 */
+    private static void testSpeedCaps() {
+        SpeedTrim s = new SpeedTrim();
+        float max = 0;
+        for (int over = 0; over <= 3000; over += 50) {
+            float v = s.update(over);
+            if (v > max) {
+                max = v;
+            }
+            if (v < 1f) {
+                check("速度永远不小于 1.0（绝不慢放，慢放等于加延迟）", false);
+                return;
+            }
+        }
+        check("速度不超过上限 " + SpeedTrim.MAX_SPEED + "x（再快就看得出快进）",
+                max <= SpeedTrim.MAX_SPEED + 1e-6);
+        check("超出量极大时确实追到上限", Math.abs(max - SpeedTrim.MAX_SPEED) < 0.02f);
+    }
+
+    /**
+     * 收敛性：积压被吃掉之后必须自己松油门 —— 否则会一直 1.2x 快放下去，
+     * 画面越来越超前，最后撞到「过期帧」被丢。
+     */
+    private static void testSpeedSettles() {
+        SpeedTrim s = new SpeedTrim();
+        float running = s.update(250);
+        check("有积压时在追", running > 1.001f);
+        int steps = 0;
+        // 模拟闭环：每秒积压按速度差衰减，直到落回停止线以内
+        long over = 250;
+        while (over > 0 && steps < 40) {
+            float v = s.update(over);
+            over -= Math.max(1, (long) ((v - 1f) * 1000));
+            if (over < 0) {
+                over = 0;
+            }
+            steps++;
+        }
+        check("积压能在有限步内被吃掉（不会永远追不上）", over <= SpeedTrim.STOP_MS);
+        check("吃掉积压后速度回到 1.00x", s.update(over) == 1f || s.update(0) == 1f);
+    }
+
+    // ------------------------------------------------------------ [13] PCM 体检
+
+    /** 全 0 就是「对端发的是静音」—— 这时再怎么调播放器都没用。 */
+    private static void testPcmSilence() {
+        byte[] zero = new byte[4096];
+        PcmProbe.Stats s = PcmProbe.scan(zero, zero.length);
+        check("全 0 的块：零值占比 = 1", s.zeroRatio() == 1.0);
+        check("全 0 的块：峰值 = 0、rms = 0", s.peak == 0 && s.rms == 0);
+        check("全 0 的块判成「全静音」", s.verdict().contains("all silent"));
+        check("全 0 的块不算有声", !s.audible());
+    }
+
+    /** 正弦是「真音频」的代表：rms = 幅度/√2，峰值 = 幅度。 */
+    private static void testPcmSine() {
+        int samples = 2048;
+        byte[] pcm = new byte[samples * 2];
+        double amp = 8000;
+        for (int i = 0; i < samples; i++) {
+            int v = (int) Math.round(amp * Math.sin(2 * Math.PI * 1000 * i / 44100.0));
+            pcm[i * 2] = (byte) (v & 0xff);
+            pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xff);
+        }
+        PcmProbe.Stats s = PcmProbe.scan(pcm, pcm.length);
+        check("正弦：峰值≈幅度（" + s.peak + " vs 8000）", Math.abs(s.peak - 8000) <= 1);
+        check("正弦：rms≈幅度/√2（" + Math.round(s.rms) + " vs 5657）",
+                Math.abs(s.rms - 5657) <= 240);
+        check("正弦判成「正常」", "normal".equals(s.verdict()));
+        check("正弦算有声", s.audible());
+    }
+
+    /**
+     * 密文的特征：每个字节均匀分布 → rms 稳定在 18918 附近（均匀分布的方差）。
+     *
+     * <p>这条判据比「峰值接近满量程」可靠得多 —— 压得再狠的音乐，rms 也很难过 10000。
+     */
+    private static void testPcmCipher() {
+        byte[] rnd = new byte[4096];
+        new java.util.Random(7).nextBytes(rnd);
+        PcmProbe.Stats s = PcmProbe.scan(rnd, rnd.length);
+        check("随机字节：rms 接近 18918（实测 " + Math.round(s.rms) + "）",
+                s.rms > 16000 && s.rms < 21000);
+        check("随机字节判成「疑似密文」", s.verdict().contains("encrypted"));
+        check("随机字节不算有声", !s.audible());
+    }
+
+    /** 对端分块偶尔切在采样中间：半个采样必须被丢掉，而不是算出一个错值。 */
+    private static void testPcmOddLength() {
+        byte[] pcm = {0x01, 0x02, 0x03};
+        PcmProbe.Stats s = PcmProbe.scan(pcm, pcm.length);
+        check("奇数长度只算完整的采样（3B → 1 个）", s.samples == 1);
+        check("奇数长度：参与统计的字节数是 2", s.bytes == 2);
+        check("空指针/零长不抛异常", PcmProbe.scan(null, 0).samples == 0);
+    }
+
+    /** 跨块累计：整场会话「到底有没有声音」靠它，不能只看最后一块。 */
+    private static void testPcmAccumulator() {
+        byte[] silent = new byte[4096];
+        int samples = 2048;
+        byte[] sine = new byte[samples * 2];
+        for (int i = 0; i < samples; i++) {
+            int v = (int) Math.round(3000 * Math.sin(2 * Math.PI * 440 * i / 44100.0));
+            sine[i * 2] = (byte) (v & 0xff);
+            sine[i * 2 + 1] = (byte) ((v >> 8) & 0xff);
+        }
+        PcmProbe.Accum ac = new PcmProbe.Accum();
+        ac.add(silent, silent.length);
+        ac.add(sine, sine.length);
+        check("累计 2 块", ac.blocks() == 2);
+        check("只有 1 块有声", ac.audibleBlocks() == 1);
+        check("只有 1 块全静音", ac.silentBlocks() == 1);
+        check("累计 rms 落在两者之间（" + Math.round(ac.rms()) + "）",
+                ac.rms() > 500 && ac.rms() < 5000);
+        check("累计结论不是「全静音」", !ac.summary().verdict().contains("all silent"));
+        ac.reset();
+        check("reset 后回到零", ac.blocks() == 0 && ac.peak() == 0 && ac.rms() == 0);
+    }
+
+    // ------------------------------------------------------------ 日志打包
+
+    /**
+     * 导出的 zip 是「只有一次机会」的东西：在车机上点一次导出，拿到的东西解不开，
+     * 现场就没了。所以这里真的压一遍、再解回来逐条核对。
+     */
+    private static void testLogPack() {
+        String name = LogPack.zipName(0L);
+        check("zip 名带时间戳 " + name, name.matches("carlinkmonitor-logs-\\d{8}-\\d{6}\\.zip"));
+        check("时间戳长度 15 " + LogPack.stamp(0L), LogPack.stamp(0L).length() == 15);
+        check("条序号两位、越新越大 " + LogPack.historyName(3, "session-20261029-153001.log"),
+                "session-03-20261029-153001.log".equals(
+                        LogPack.historyName(3, "session-20261029-153001.log")));
+        check("序号 12 不再补零", "session-12-20261029-153001.log".equals(
+                LogPack.historyName(12, "session-20261029-153001.log")));
+
+        // 中文 / 空格 / 斜杠都必须变成安全字符，否则 PC 上解出一堆乱码目录
+        String bad = LogPack.safe("日志 run/2026-10-29 backup.log");
+        boolean clean = bad.length() > 0;
+        for (int i = 0; i < bad.length(); i++) {
+            char c = bad.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                clean = false;
+            }
+        }
+        check("条目名只留 ASCII 安全字符 -> " + bad, clean);
+        check("斜杠不会留在条目名里（会被当成目录）", bad.indexOf('/') < 0);
+
+        java.util.Set<String> used = new java.util.HashSet<>();
+        check("首个重名保持原名", "a.log".equals(LogPack.unique("a.log", used)));
+        check("第二个重名加后缀", "a-2.log".equals(LogPack.unique("a.log", used)));
+        check("第三个重名继续加", "a-3.log".equals(LogPack.unique("a.log", used)));
+
+        List<LogPack.Item> items = new ArrayList<>();
+        items.add(new LogPack.Item("info.txt", "包说明\n中文也要能读".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        items.add(new LogPack.Item("run-full.log", "12:00:01 I/DBG: hello\n".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        // 同名两条：现实的撞名场景（同一毫秒建的两个会话文件），压的时候不许抛
+        items.add(new LogPack.Item("dup.log", "one".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        items.add(new LogPack.Item("dup.log", "two".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        boolean zipped = true;
+        try {
+            LogPack.zip(bos, items);
+        } catch (Throwable e) {
+            check("打包不抛异常（" + e + "）", false);
+            zipped = false;
+        }
+        check("打包不抛异常", zipped);
+        byte[] zip = bos.toByteArray();
+        check("zip 有 magic 头 PK\\003\\004", zip.length > 4 && zip[0] == 'P' && zip[1] == 'K');
+
+        int entries = 0;
+        boolean namesOk = true;
+        boolean contentOk = false;
+        boolean dupHandled = false;
+        try {
+            java.util.zip.ZipInputStream zin =
+                    new java.util.zip.ZipInputStream(new ByteArrayInputStream(zip));
+            java.util.zip.ZipEntry e;
+            while ((e = zin.getNextEntry()) != null) {
+                entries++;
+                String n = e.getName();
+                if (n.indexOf('/') >= 0 || n.indexOf('\\') >= 0) {
+                    namesOk = false;
+                }
+                ByteArrayOutputStream ob = new ByteArrayOutputStream();
+                byte[] buf = new byte[512];
+                int read;
+                while ((read = zin.read(buf)) > 0) {
+                    ob.write(buf, 0, read);
+                }
+                String text = new String(ob.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                if ("info.txt".equals(n) && text.indexOf("中文也要能读") >= 0) {
+                    contentOk = true;
+                }
+                if ("dup-2.log".equals(n) && "two".equals(text)) {
+                    dupHandled = true;
+                }
+            }
+        } catch (Throwable e) {
+            check("解回 zip 不抛异常（" + e + "）", false);
+        }
+        check("条目一个不少（4 条）", entries == 4);
+        check("条目名里没有目录分隔符", namesOk);
+        check("UTF-8 内容原样回来", contentOk);
+        check("重名自动变 dup-2.log 且内容不串", dupHandled);
+    }
+
+    private static void check(String name, boolean ok) {        if (ok) {
+            pass++;
+            System.out.println("  [OK]   " + name);
+        } else {
+            fail++;
+            System.out.println("  [FAIL] " + name);
+        }
+    }
+}

@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.taksss.carlinkmonitor">
+
+    <!--
+        targetSdk 36（Android 16）/ minSdk 33（Android 13）。
+
+        为什么 target 36 而不是「不升」：36 才是 Android 16 的默认行为集 ——
+        强制 edge-to-edge（窗口不再自动内缩）、预测式返回不可关闭、16KB 页大小对齐。
+        不升到 36 的话这些新特性一律拿不到，系统还会一直按旧兼容模式跑。
+        为什么 min 33：33 起才有 OnBackInvokedDispatcher 这类返回回调接口，
+        再往下的版本要写两套返回逻辑。
+    -->
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+
+    <!--
+        只需要联网：七条通道全在 127.0.0.1 上，回环 TCP 属于普通 INTERNET 权限。
+        没有蓝牙、没有定位、没有存储 —— 这个 APK 的权限表短到可以一眼看完。
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!--
+        状态栏保活：投屏会话活着时跑一个前台服务，
+        常驻通知显示连接状态、带「重连 / 退出」两个按钮。
+        类型选 mediaPlayback —— 后台持续解码播放视频，语义对得上；
+        dataSync 在 Android 15+ 有每日 6 小时累计上限，超时服务会被挂起。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Android 13+ 不给 POST_NOTIFICATIONS 的话常驻通知不显示（服务照跑） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+        包可见性（Android 11+）：不声明就 getPackageInfo() 一律抛 NameNotFoundException，
+        于是 com.oplus.ocar 明明装着也被报成「未安装」。QUERY_ALL_PACKAGES 是最稳的兜底
+        （侧载自用），下面 queries 再显式列出两个目标包。
+    -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <queries>
+        <package android:name="com.oplus.ocar" />
+        <package android:name="com.baidu.carlife.oppo" />
+    </queries>
+
+    <!--
+        surfaceView 是自绘的，不需要 LEGACY 兼容层；声明成 required=false，
+        免得在极少数没 SurfaceView 的设备上装都装不上。
+    -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <!--
+        android:name=".DbgApp"：崩溃捕获必须在 Application 阶段装好，
+        否则「启动即闪退」时代码一行都跑不到，等于什么都没记录。
+
+        主题用 Theme.Material.NoActionBar，**不用 .Fullscreen 变体**。全屏改在代码里做
+        （targetSdk 36 强制 edge-to-edge，靠 setDecorFitsSystemWindows(false)
+        + 自己吃 inset，不再用 FLAG_FULLSCREEN），效果一样但不依赖 windowFullscreen。
+    -->
+    <application
+        android:name="com.taksss.carlinkmonitor.DbgApp"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="车联小屏"
+        android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!--
+            唯一的 Activity：首页（竖屏）→ 投屏页 → 设置页都在这一个里，只切可见性。
+            三页同住一个 Activity 是有意的 —— 解码器、七通道链路、Surface 都不必跟着页面重建。
+
+            screenOrientation 交给代码控制：
+              首页/设置页  → 竖屏
+              投屏页       → 设置里的「自动（按投屏画面比例）/ 横屏 / 竖屏」
+            所以这里必须是 unspecified，写死任何一个方向都会让设置失效。
+            注意 Android 16 起，大屏（smallestWidth ≥ 600dp）设备仍会忽略锁定请求，这是系统行为。
+
+            configChanges 与主包对齐（不再带 density/fontScale/touchscreen/navigation/
+            layoutDirection）—— 这几个不是「不重建 Activity」能解决的，写进来只会
+            让资源不刷新，收益为零。PiP 的尺寸变化也归 screenSize/screenLayout 管，
+            所以进画中画不会重建 Activity（解码器、链路、Surface 全不受影响）。
+
+            supportsPictureInPicture：返回桌面 / 按 Home 时，会话活着就缩成
+            画中画浮窗接着播（见 DbgActivity.enterPip）。不声明的话
+            enterPictureInPictureMode 会被系统直接拒。
+
+            不声明 launchMode（默认 standard）：单页应用不需要 singleTask
+            （会和 ColorOS 的任务栈策略产生额外分支），也不需要 singleTop。
+        -->
+        <activity
+            android:name="com.taksss.carlinkmonitor.DbgActivity"
+            android:exported="true"
+            android:screenOrientation="unspecified"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboardHidden"
+            android:supportsPictureInPicture="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            状态栏保活 + 连接状态提示。见 KeepAliveService。
+            不 exported：通知按钮的 PendingIntent 全走本应用内的 Service，
+            没有对外的入口。
+            foregroundServiceType 必须和 startForeground 传的类型一致
+            （Android 14 起不一致直接抛）。
+        -->
+        <service
+            android:name="com.taksss.carlinkmonitor.KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+    </application>
+</manifest>

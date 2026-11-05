@@ -1,0 +1,165 @@
+# 车联小屏 · CarLinkMonitor
+
+把手机自己变成「车机」：以虚拟 HU（head unit）的身份接在 **百度 CarLife+** 与本机之间，
+把 Car+ 编好送出的 H.264 画面全屏显示出来，并把触摸坐标反向注入回去。
+
+真车机在手边时用它对照 Car+ 的行为；不在车上时，它就是一块「手机里的车机副屏」。
+不修改 Car+ 的任何代码，全部通信都走 `127.0.0.1` 回环，不联网、不代理外部流量。
+
+- 包名 `com.taksss.carlinkmonitor`，minSdk 33 / targetSdk 36
+- 45 个 Kotlin 文件、约 2.1 万行，零 Gradle、零 androidx 依赖
+- 依赖只有 media3（ExoPlayer）—— 用作第二种解码/渲染路线
+
+## 功能
+
+| | |
+|---|---|
+| 七通道接入 | CMD / VIDEO / MEDIA / TTS / VR / TOUCH / DATA，全部在本机回环上按 CarLife 协议收发 |
+| 分辨率协商 | 按屏幕原生尺寸报 `0x18007`，遇到对端自有档位自动跟随（避免车机反复弹「需要确认修改分辨率」） |
+| 双解码路线 | 本地 MediaCodec（低延迟）/ media3 ExoPlayer（更顺），可在设置里切换 |
+| 音频直通 | MEDIA 通道的 PCM 写进 AudioTrack；导航播报单独切出来，在应用层混进同一条流 |
+| 触摸注入 | 单指按下/移动/抬起，坐标按视频像素域映射 |
+| 状态栏保活 | 前台服务 + 常驻通知（重连 / 退出），会话在后台继续 |
+| 画中画 | 返回桌面或按 Home 时缩成浮窗接着播 |
+| 调试面板 | 七通道字节计数、帧率遥测、编码参数、日志会话留档与一键导出 zip |
+
+界面分四页：首页（连接状态与三项投屏设置）、投屏页（全屏画面 + 调试栏）、设置、关于。
+外观按 ColorOS 17 的 Coui 设计令牌实现（卡片 28dp、页面边距 18dp、行高 56dp、悬浮胶囊底栏）。
+
+## 运行条件
+
+- Android 13（API 33）及以上
+- 已安装 ColorOS 的「Car+ 车联」（`com.oplus.ocar`）与「CarLife+」（`com.baidu.carlife.oppo`）
+- 不需要 root，不要任何存储/定位/蓝牙权限
+
+启动后点「开始连接」，本应用会去拉起 Car+ 并等它监听端口；也可以在 Car+ 里点「连接」由对端发起。
+
+## 构建
+
+工程**不用 Gradle**，构建链是一串手写的 shell + JVM 工具：
+
+```
+kotlinc 编译 → d8 转 dex → aapt2 打资源与清单 → R8 混淆 → zipalign → apksigner 签名
+```
+
+需要 JDK 21+、Android SDK（platforms 35/36、build-tools 35）、Python 3、bash（Windows 上是 Git Bash）。
+
+```bash
+# 1) 拉依赖：media3 的 jar + Kotlin 编译器本体（约 70MB，只需一次）
+./fetch-deps.sh
+
+# 2) 出包
+./build.sh
+#    → dist/CarLinkMonitor-0.1.0.apk
+
+# 只编译、不打包（改完代码先跑这个）
+./check.sh
+
+# PC 端纯逻辑自测（不碰 Android 运行时，365 项断言）
+./build-test.sh
+```
+
+工具链位置都可以用环境变量覆盖，默认值是开发机的路径：
+
+```bash
+export JDK_HOME="C:/Program Files/Java/jdk-22"
+export ANDROID_SDK_ROOT="D:/Android/Sdk"
+export PYTHON=python
+```
+
+**签名**：`build.sh` 首次运行会在 `keystore/cldbg.jks` 生成密钥（该目录不进版本库）。
+换机器等于换签名，覆盖安装会失败，需要先卸载旧版本。
+
+**版本号**：只改 `build.sh` 里的 `VCODE` 一行。显示版本 `VNAME = 0.1.<VCODE - VBASE>`
+由它派生；`VCODE` 同时是 Android 的 versionCode，覆盖安装只认它，必须单调递增。
+
+## 代码结构
+
+```
+app/src/main/
+├── AndroidManifest.xml
+├── kotlin/com/taksss/carlinkmonitor/
+│   ├── CarlifePlusLink.kt     握手 + 七通道生命周期 + 分辨率协商（最长的一个文件）
+│   ├── CarlifeChannel.kt      七条通道的端口/头长常量
+│   ├── CarlifeFrame.kt        帧头编解码与分帧
+│   ├── Pb.kt                  手写的 protobuf 读写（协议命令体全靠它）
+│   ├── Aes.kt / RsaKey.kt     部分通道的载荷加密
+│   ├── CarlifeTouch.kt        触摸/按键注入
+│   ├── TouchMap.kt            屏幕坐标 → 视频像素坐标
+│   ├── CarPlusLauncher.kt     拉起 Car+
+│   ├── AvcStream.kt           Annex-B 分帧、SPS/PPS 补全、关键帧判定
+│   ├── H264Sps.kt             SPS 解析（拿真实编码分辨率）
+│   ├── H264Decoder.kt         本地 MediaCodec 路线
+│   ├── M3Decoder.kt           media3 路线（+ M3VideoSource / PtsClock / SpeedTrim）
+│   ├── LiveLoadControl.kt     自定义 LoadControl（m3 起播与追赶参数）
+│   ├── CodecPicker.kt         解码器挑选
+│   ├── EncodeSize.kt          编码分辨率口径（对齐、方向、兜底）
+│   ├── CarlifeAudio.kt        MEDIA 通道 PCM → AudioTrack
+│   ├── NavAudio.kt            导航播报通道
+│   ├── NavMix.kt              播报与音乐在应用层混音
+│   ├── WatchGate.kt           首帧看门狗门禁（纯逻辑）
+│   ├── FpsHint.kt             帧率提示判据（纯逻辑）
+│   ├── DbgActivity.kt         唯一的 Activity：四个页面、解码调度、日志、返回与画中画
+│   ├── HomeScreen.kt / SettingsScreen.kt / AboutScreen.kt
+│   ├── Pager.kt               自绘左右滑动容器
+│   ├── Ui.kt                  Coui 设计令牌与控件工厂
+│   ├── M3Icon.kt              自绘路径图标（含一个迷你 SVG path 解析器）
+│   ├── KeepAliveService.kt    前台服务 + 常驻通知
+│   ├── AppLog.kt / Crash.kt / LogPack.kt   日志与日志导出
+│   └── Prefs.kt / Ver.kt      偏好与构建信息
+└── res/                       启动图标（adaptive icon）与通知小图标
+```
+
+`test/` 下是 PC 端自测：`build-test.sh` 只编 `LOGIC` 数组点名的纯逻辑类，
+所以**新增可自测的类要同时加进那个数组**。
+
+## 协议要点
+
+排障时最常查的几条，都是实机对出来的结论：
+
+**七条通道**（端口、头长写在 `CarlifeChannel.kt`）：
+
+| 通道 | 端口 | 内容 |
+|---|---|---|
+| CMD | 7240 | 握手、命令、心跳。唯一会重试并在失败时中止的通道 |
+| VIDEO | 8240 | H.264（Annex-B，body 是 AES/ECB 密文） |
+| MEDIA | 9240 | 音乐/媒体 PCM |
+| TTS | 9241 | 播报 PCM |
+| VR | 9242 | 语音识别 |
+| TOUCH | 9340 | 8 字节头 + 触摸/按键事件 |
+| DATA | 9440 | 辅助数据。失败只记 warn，不中止 |
+
+**分辨率**：`0x18007` 是 HU 声明尺寸的唯一出口，只影响下一次握手。真正的闸门在
+`0x18052` 的特征配置里 —— `DISABLE_RESOLUTION_OPTION=1` 会让引擎改用「车机分辨率」，
+把宽压回 1920。对齐只需要偶数（YUV 4:2:0 的色度要求），8 对齐会白丢最多 6 个像素。
+
+**`0x18007` 只发前三个字段**（8 字节）。第 9 位 `needAdapterScreen` 一开就废触控：
+引擎按自己那一档渲染再适配，输入坐标系跟着变，表现是「画面在动、点什么都没反应」。
+
+**分帧**靠 `first_mb_in_slice == 0` 判「新的一张图」，不看块边界 —— 一个块里可以塞两张图，
+一张图也可以跨块。
+
+**触摸坐标是视频像素域**，不是屏幕坐标；尺寸取 SPS > `0x10008` > 请求值三级回退。
+缺 UP 事件会让引擎的事件闩卡住，所以 DOWN 之前若上一笔手势还没结束，要先补一个 UP。
+
+**`0x10008` / `0x10026` 的 body 是密文**，必须先解密再解析。
+
+## 已知限制
+
+- 只实现 CarLife+ 这一套协议，不含 CarPlay / iAP2 / 蓝牙发现。
+- 非标准 Android 工程：没有 Gradle 与 `build.gradle`，Android Studio 打开只能当普通目录看，
+  没有资源索引与自动补全。
+- 开了 R8 混淆，崩溃栈要拿 `build/mapping.txt` 做 retrace 才能读。
+- ColorOS 的模糊/凝光走 `com.oplus.view` 下的 boot classpath 私有 API，第三方拿不到；
+  底栏是实色胶囊 + 投影，没有磨砂。
+- 分辨率、帧率、触摸这几处的参数都是按实测行为调的，换 ROM 或换 Car+ 版本可能要重调。
+- 单指触摸；协议本身也只带单触点。
+
+## 开发日志
+
+`docs/DEVLOG.md` 是逐轮开发记录（86 章），保留了每一次改动的原因、现场日志片段
+和被推翻的推断。上面的「协议要点」都是从那里提炼出来的结论。
+
+## 许可
+
+MIT，见 `LICENSE`。协议实现参考公开资料与实机抓包，与百度、OPPO 无关，非官方组件。

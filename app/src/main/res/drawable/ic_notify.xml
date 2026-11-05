@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  状态栏常驻通知的小图标（0.1 之后第十轮）。
+
+  几何与启动图标的单色层**完全同源**（同一份 pathData），只是用 group 变换
+  缩放到 24dp 网格：外径 14.9dp，和系统通知图标的常规视觉大小一致。
+  白色填充 —— Android 13+ 的通知小图标由系统按 alpha 重染，颜色无所谓；
+  但 minSdk 33 的系统万一不重染，白色在深色状态栏下也看得见。
+
+  由 build/gen_notify_icon.py 生成，别手改。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:scaleX="0.62"
+        android:scaleY="0.62"
+        android:translateX="20.52"
+        android:translateY="20.52">
+    <path android:pathData="M61.465,66.384 A14.460,14.460 0 1 1 61.465,41.616 Q63.198,42.842 64.775,40.928 L67.688,37.395 Q69.266,35.481 67.030,33.845 A24.000,24.000 0 1 0 67.030,74.155 Q69.266,72.519 67.688,70.605 L64.775,67.072 Q63.198,65.158 61.465,66.384 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M69.425,42.512 A19.233,19.233 0 0 1 69.425,65.488 Q68.997,66.042 69.394,66.618 L71.397,69.528 Q71.794,70.105 72.257,69.579 A24.000,24.000 0 0 0 72.257,38.421 Q71.794,37.895 71.397,38.472 L69.394,41.382 Q68.997,41.958 69.425,42.512 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M60.925,51.792 L51.986,47.322 Q48.413,45.536 48.413,49.530 L48.413,58.470 Q48.413,62.464 51.986,60.678 L60.925,56.208 Q65.341,54.000 60.925,51.792 Z" android:fillColor="#FFFFFFFF" />
+    </group>
+</vector>

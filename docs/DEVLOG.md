@@ -1,0 +1,8591 @@
+# 开发日志
+
+`CarLinkMonitor`（车联小屏）的逐轮开发记录，共 86 章。
+
+> **这份文档是过程留档，不是使用说明。** 项目是什么、怎么编译、协议要点，
+> 见根目录的 [`README.md`](../README.md)。这里保留的是每一次改动的原因、当时的
+> 现场日志、被推翻的推断，以及「为什么最后选了这条路」—— 排查同类问题时，
+> 这些比结论本身更有用。
+>
+> 章节按时间顺序排列，前后会有互相推翻的结论（比如分辨率对齐在 8 和 2 之间来回过
+> 两趟）。**以文中标注「定案 / 结论」的段落为准**，中间的尝试过程只作参考。
+
+---
+
+## 1. 它做什么
+
+以「车机侧」的身份连上本机 Car+ 的七条 CarLife 通道，把 H.264 直接解到屏幕上，
+再把手指的滑动按 CarLife TOUCH 协议回写回去 —— **画面能看、能点、能滑**。
+
+```
+                  ┌──────────── 本应用 (carlinkmonitor) ────────────┐
+  手指 ↓          │                                                  │
+  SurfaceView ←  MediaCodec  ←  AvcStream   ←  AES 解密  ←  VIDEO:8240
+                                    ↑                              │
+                                H264Sps                            │
+  TOUCH:9340  ──→ CarlifeTouch ──→ 屏幕坐标 → 视频像素换算 ──→ 手指 ↑
+```
+
+七条通道（Car+ 侧作为服务端监听 `127.0.0.1`）：
+
+| 通道 | 端口 | 头长 | 用途 |
+| --- | --- | --- | --- |
+| CMD | 7240 | 8B | 握手 / 能力上报 |
+| VIDEO | 8240 | 12B | H.264（AES/ECB 密文） |
+| MEDIA | 9240 | 12B | 主音频 |
+| TTS | 9241 | 12B | TTS |
+| VR | 9242 | 12B | 语音识别 |
+| TOUCH | 9340 | 8B | 触摸回传（**我们发**） |
+| DATA | 9440 | 8B | 数据 |
+
+不改组件、不冒充包名、不要 root / LSPosed / Shizuku。
+
+---
+
+## 2. 怎么用
+
+1. 装 `CarLinkMonitor-*.apk`，点开。开启「打开应用自动连接」时立刻开始轮询 CMD 端口（**不设超时**），半秒后自动把 Car+ 叫到前台建链；关掉时点一次「开始连接」是一样的动作。
+2. 点右上角 **「去 Car+」** → 进入 Car+ 的 `CarlifeActivity`。
+3. 在 Car+ 界面里点一次 **「连接」** —— 七个端口这时才起来，本应用会在后台自动连上
+   并跑完握手（日志 `CMD 0x18009` 之前会先压着，见第 4 节）。
+4. 按返回键切回本应用 —— Surface 重建的瞬间才回 `0x18009`，第一个 IDR 直接落在屏幕上。
+
+画面出来后：**直接在画面上滑动就是操作车联**（点按 / 拖拽 / 长按拖都走同一条 TOUCH 通道）。
+
+顶栏按钮：
+
+| 按钮 | 作用 |
+| --- | --- |
+| 去 Car+ | 拉起 `com.oplus.ocar/.CarlifeActivity` |
+| 解码:本地 / 解码:M3 | 切换解码引擎（**默认本地**；切过去/切回来都会重放最近的 IDR，不再黑屏） |
+| 显示:适应 / 填充 | 适应 = 等比内接留黑边；填充 = 等比放大盖满（可能裁切） |
+| 重连 | 断开旧会话 → **拉起 Car+ 让它重新发起连接** → 1.5s 后我们再连上去 |
+| 测音 | 播 400ms 1kHz 正弦：听到说明输出链路好，没声音就是 PCM 数据的问题 |
+| 日志 | 弹出最近 400 行运行日志，可一键复制 |
+| 退出 | 先断开 CarLife（半关 + 等对端收尾）再退出，并打一行会话汇总 |
+| 断流 | 看门狗判死后自动重连（1.12 起）；连不上再点「重连」拉起 Car+ |
+
+HUD（左上角，等宽字体）：
+
+```
+通道 7/7　握手 完成　协商 1920x1080@30
+画面 1256x2620　块 812　帧 214
+解码 212　丢 2　28fps　视频 3.4MB　触摸 156
+```
+
+---
+
+## 3. 什么时候算「对」
+
+对照日志（tag `OcarPlay`，`adb logcat -s OcarPlay`）：
+
+```
+DBG: ★ CarLife 通道调试器启动　1.0-1545 · 2026-10-20 15:50
+DBG: 环境：Car+ 15.2.1(15201) / 车联组件 com.baidu.carlife.oppo 8.5.2(8502)　设备 OPPO … Android 14(API 34)
+CarLife+: ✓ CMD:7240 (header=8B) … ✓ VIDEO:8240 (header=12B) …
+CMD: TX 0x18001 开场 (4B) 08041000
+CMD: RX 0x10004 [MD_INFO] body=341B …
+CMD: TX 0x18048 MD_INFO 应答（nonce=2.0;…） body=38B
+CMD: RX 0x10049 [手机证明] …  → TX 0x1804a / 0x18003 / 0x18027 / 0x18052
+AES: 内容密钥就绪：16B
+CMD: RX 0x10008 [VIDEO_INIT_DONE] body=8B
+CMD: 画面还没就绪 —— 暂缓回 0x18009 …
+---------------------------------- 切回本应用 ------------------
+DEC: 解码器已启动第 1 次：1256x2620
+CMD: TX 0x18009 VIDEO_ACK（画面已就绪） body=0 encrypted
+AES: ★ VIDEO 通道确认是 AES/ECB 密文
+AVC: 缓存 SPS 41B → 缓存 PPS 9B
+DEC: ★ 第一帧已经画到屏幕上
+DBG: SPS 报出画面 1256x2620（触摸坐标按这个换算）
+DBG: TOUCH DOWN → (628,1310) 第 1 次
+```
+
+判据只有三条：`DEC: ★ 第一帧已经画到屏幕上`、HUD 的 `帧`/`解码` 在涨、`TOUCH` 有输出。
+
+---
+
+## 4. 三个关键设计（都是踩过坑才有的）
+
+### 4.1 `0x18009` 是编码器的点火开关，必须压到画面就绪
+
+握手最后一步 `RX 0x10008`（VIDEO_INIT_DONE），我们回 `0x18009`，手机侧<b>这时才开始编码</b>
+并吐第一个 IDR。如果此刻 Surface 不存在（用户还在 Car+ 界面里），IDR 就被丢掉，
+切回来是一片黑，只能干等下一个 IDR。
+
+所以 `CarlifePlusLink.setHoldVideoAck(true)` 会先把 `0x10008` 存下来，
+Surface 一起（`setHoldVideoAck(false)`）才补发 ACK。另有 6 秒兜底：
+压太久对端可能判超时，超时就照常 ACK 并在日志里说明。
+
+### 4.2 分帧只能靠 `first_mb_in_slice`
+
+一帧会被切成好几块发过来，**几块的 ts 完全相同**（它是 Unix 秒）：
+
+```
+RX: VIDEO id=0x20001 len=8256 ts=1792480110
+RX: VIDEO id=0x20001 len=5152 ts=1792480110
+RX: VIDEO id=0x20001 len=4960 ts=1792480110
+```
+
+按块收口 = 把一帧当三帧；按 ts 收口 = 一秒三十帧拼成一帧。真正的边界是 slice 头里的
+`first_mb_in_slice == 0`（一张新图的第一个宏块）。`AvcStream` 就是这么切的。
+
+### 4.3 触摸坐标是「视频像素」，不是 0..1，也不是 0..8191
+
+反编译 `io.carplus.rootless.secured.f6` 得到：
+
+```
+DOWN → 0x68002 / MOVE → 0x68004 / UP → 0x68003
+body = protobuf { 1: x, 2: y }        // x/y 是视频像素，0 <= x < width
+```
+
+而且画面是等比居中显示的，所以必须按**画面层的实时矩形**换算，拿整屏换算会在黑边处整体偏移。
+`TouchMap` 负责这件事；`CarlifeTouch` 是报文唯一来源。
+
+另外：`down` 有状态，重复 `down` 对端会抛 `duplicate down`，所以手势必须 DOWN→MOVE→UP 配对；
+MOVE 限到 60Hz，再密只会把 TOUCH 通道灌满。
+
+---
+
+## 5. 兼容性
+
+| 项 | 值 / 说明 |
+| --- | --- |
+| minSdk | 33（Android 13）—— 1.28 起。`OnBackInvokedDispatcher` / 动态取色都要 33 以上才够用 |
+| targetSdk | 36（Android 16）—— 1.28 起。代价见第 25 章：强制 edge-to-edge、返回键必须走新接口 |
+| Android 13 | 预测式返回可注册 `OnBackInvokedCallback`，但没有 `onBackProgressed` —— 只做淡入淡出 |
+| Android 14+ | `android.window.OnBackAnimationCallback` 可用，返回手势跟手缩放位移（缩到 94%、位移 28dp、变暗 25%） |
+| Android 14 | 无前台服务、无动态广播、无 PendingIntent，`exported` 已显式声明 |
+| Android 15 | 强制 edge-to-edge 之前就已全屏；1.28 起自己吃 `systemBars \| displayCutout` inset |
+| Android 16/17 | 大屏（smallestWidth ≥ 600dp）上系统会**忽略** `screenOrientation` 锁定，这是平台行为、应用层绕不过去；本页布局等比居中，竖屏下功能正常，只是方向不再强制 |
+| native 库 | **没有**。纯 Java + `MediaCodec`，不受 16KB page size 要求影响 |
+| 权限 | 只要 `INTERNET` / `ACCESS_NETWORK_STATE` / `WAKE_LOCK` / `QUERY_ALL_PACKAGES` |
+
+`QUERY_ALL_PACKAGES` 是给 `getPackageInfo("com.oplus.ocar")` 用的 —— Android 11 起
+不声明包可见性，装着的包也会被报成「未安装」。侧载自用无妨。
+
+---
+
+## 6. 构建
+
+```bash
+cd ocarp-cldbg
+bash build-test.sh   # PC 端纯逻辑自测：88 项
+bash build.sh        # 出 APK，并复制到 ../CarLinkMonitor-<版本>.apk
+```
+
+`build.sh` 会做三件「版本可见」的事，避免再出现「装的还是旧包、日志看不出差别」：
+
+1. `Ver.VERSION` / `Ver.STAMP` 写进代码，启动日志第一行就打印；
+2. 桌面图标名同步成 `车联小屏 <版本>`；
+3. 产物同时落在 `build/CarLinkMonitor.apk` 和工程根目录 `CarLinkMonitor-<版本>.apk`。
+
+改版本号只动 `build.sh` 顶部的 `VCODE` / `VNAME` 两行。
+
+---
+
+## 7. 文件
+
+| 文件 | 职责 |
+| --- | --- |
+| `DbgActivity` | 唯一的界面：横屏全屏、Surface、HUD、顶栏、日志面板、触摸回写 |
+| `CarlifePlusLink` | 七通道建链 + 握手状态机 + VIDEO 自适应解密 + 压/放 `0x18009` |
+| `CarlifeChannel` | 端口 / 头长 / 消息号常量 |
+| `CarlifeFrame` | 8B 与 12B 两种头的统一读写 |
+| `CarlifeTouch` | TOUCH 报文（三个消息号 + body） |
+| `TouchMap` | 屏幕坐标 ↔ 视频坐标，适应/填充两种摆法 |
+| `AvcStream` | H.264 拼帧（`first_mb_in_slice` 切 AU）+ 归一化 + SPS/PPS 缓存 |
+| `H264Sps` | 从 SPS 读真实分辨率（含 high profile、裁剪） |
+| `H264Decoder` | 手写 MediaCodec 硬解到 Surface（本地引擎），入队不阻塞读线程，开失败退避重试 |
+| `M3Decoder` / `M3VideoSource` | media3（ExoPlayer）硬解引擎：自定义 MediaSource 把 AU 灌进 SampleQueue |
+| `PtsClock` | 到达时刻 → PTS 的换算（含「停顿抹平」，1.9 加） |
+| `SpeedTrim` | 实测延迟超出物理下限时，用播放速度追赶（不丢帧，1.10 加） |
+| `LowLatencyVideoRenderer` | media3 视频渲染器的车联版：注入 `KEY_LOW_LATENCY`，回访 5ms（1.10 加） |
+| `PcmProbe` | PCM 体检：静音 / 正常 / 密文的判定（1.12 加） |
+| `M3Deps` | media3 启动自检：14 个关键类点名，缺件就退回本地解码（1.4 加） |
+| `tools/refcheck.py` / `tools/reachcheck.py` | 手工依赖的排障脚本：谁缺了、从入口走不走得到（1.4 加） |
+| `CarlifeAudio` | MEDIA 通道 PCM → AudioTrack（参数来自加密的 0x30001） |
+| `CodecPicker` | 选解码器：硬件 → Codec2 → 厂商，策略照搬 media3 的 `MediaCodecUtil` |
+| `Crash` / `DbgApp` | 崩溃自证：未捕获异常写 `files/last-crash.txt`，下次打开自动贴出 |
+| `Pb` / `Aes` / `RsaKey` | protobuf 编码器 / AES-ECB / 握手临时 RSA |
+| `CarPlusLauncher` | 拉起 `com.oplus.ocar/.CarlifeActivity` |
+| `AppLog` | 环形日志（控制台 + 内存 2000 行 + `tail(n)`；1.42 起平时只打 logcat，调试开才记） |
+| `Ver` | 构建信息（build.sh 每次覆盖生成） |
+| `Ui` / `M3Icon` / `M3Switch` / `FlowRow` | 纯代码 M3 样式层：色板 / 形状 / 行与卡片；底栏与行首图标全部 24dp 网格手画（1.43 起行也可带图标） |
+| `res/` | 1.43 前为空、aapt2 只 link manifest；1.43 起只有启动图标（adaptive icon 三层 + monochrome） |
+
+前 12 个文件与 `ocarp-play` 主工程同源（包名不同），改动请两边同步 ——
+分叉的理由只有一个：调试器要「一直等 Car+」和「压住 `0x18009`」，主工程不需要。
+
+---
+
+## 8. 1.2 的两处硬伤修复
+
+**（1）一按屏幕就闪退。** `send()` 原来同步 `write()` socket，而触摸事件在 UI 线程 ——
+`NetworkOnMainThreadException` 直接把进程带走（1.1-1608 实机崩溃）。现在
+`CarlifeFrame.toBytes()` 只编码，`CarlifePlusLink.Sink` 每通道一条写线程负责真正的
+`write()`，UI 线程只入队；队列满时优先丢 MOVE，绝不丢 DOWN/UP 和控制应答。
+同一条路上还埋着第二颗雷：`setHoldVideoAck(false)` 在 `surfaceCreated`（主线程）里补发
+`0x18009`，同样会崩 —— 一并被异步写覆盖。
+
+**（2）硬解变成真的硬解。** 不再用 `createDecoderByType` 让系统随手给，而是 `CodecPicker`
+按「硬件 + Codec2 + 厂商」排序后 `createByCodecName`，日志与 HUD 都写明选中了哪个：
+`硬解 c2.qti.avc.decoder（硬）`。没硬件解码器时会显式告警，不会再悄悄退回软解。
+
+如果只想确认这两点：安装后看启动日志里 `DEC: 解码器候选` 那几行 + 屏幕上那行 `硬解 …`。
+
+---
+
+## 9. 1.3：触摸加密、音频、media3
+
+| 问题 | 原因 | 修法 |
+| --- | --- | --- |
+| 滑了没反应 | 会话加密后**所有**出去 body 都要 AES，我们只给 CMD 加了密，TOUCH 是明文 → 对端解出垃圾、静默丢弃 | `sendTouch()` 按会话密钥 `AES/ECB/PKCS5Padding`（1.4 起固定密文，「密/明」开关已删） |
+| 没声音 | MEDIA 通道一直在推 44100/2ch/16bit PCM（176KB/s），我们只计数没播 | `CarlifeAudio`：解 `0x30001` 参数帧 + `0x30006` 明文 PCM 进 AudioTrack |
+| （要求）用 media3 硬解 | — | 拉入 media3 1.5.1，写 `M3VideoSource`（自定义 MediaSource）+ `M3Decoder`；顶栏 `解码:M3/本地` 一键切换 |
+
+**依赖**：`libs/jar/` 下的 14 个 jar（6 个 media3 + media3-database + guava + failureaccess +
+collection + annotation-jvm + exifinterface + j2objc，见 §10.1），
+由 `fetch-deps.sh` 一次拉齐；`build.sh` 自动把它们加进 javac classpath 和 d8 输入。
+APK 从 57KB 涨到 2.3MB —— 用户明确表示体积不重要。
+
+**media3 三条坑**（写的时候撞出来的）：`onPrepared` 只能在播放线程回调（读线程调会被
+ExoPlayer 甩「wrong thread」）；Format 必须先于样本入队；PTS 要用本机单调时钟并把首帧归零，
+否则 CarLife 的「Unix 秒时间戳」会让播放器一直等。
+
+---
+
+## 10. 1.4：media3 那一记 `NoClassDefFoundError`，以及三处体验修复
+
+实机（OnePlus PLK110 / Android 17）崩溃报告：
+
+```
+java.lang.NoClassDefFoundError: Failed resolution of: Landroidx/collection/CircularIntArray;
+  at androidx.media3.exoplayer.mediacodec.AsynchronousMediaCodecCallback.<init>(:93)
+  at …MediaCodecRenderer.initCodec(:1227)
+  ← 线程 ExoPlayer:Playback
+```
+
+**根因不是代码，是依赖。** 这个工程不用 Gradle，media3 的 jar 是手工摊进 `libs/jar/` 的：
+`media3-exoplayer` 的 POM 要 `androidx.collection:collection`，但它是**传递依赖**，
+`fetch-deps.sh` 只拉了 6 个 media3 AAR + guava + annotation ——
+`javac` 不报、`d8` 不报，直到播放线程第一次建解码器才炸。
+而这条线程是 ExoPlayer 自己 new 的 `HandlerThread`，我们的 try/catch 连影子都摸不到，
+表现就是「画面刚要说有，进程没了」。
+
+### 10.1 补齐的依赖（现在 14 个 jar）
+
+| jar | 谁在用 | 缺了会怎样 |
+| --- | --- | --- |
+| `collection-1.2.0` | `AsynchronousMediaCodecCallback` 里的 `CircularIntArray` | **本次崩溃本体** |
+| `failureaccess-1.0.2` | guava 的 `AbstractFuture` 直接继承它 | 任何 `ListenableFuture` 一加载就炸 |
+| `media3-database-1.5.1` | `CacheDataSource` / `SimpleCache` | 现在不用缓存，属于填补 |
+| `exifinterface-1.3.7` | `datasource.BitmapUtil`（可达但不走） | 悬着的雷，顺手拆掉 |
+| `j2objc-annotations-2.8` | guava 的注解 | 只是消噪声 |
+
+### 10.2 两道闸，防止同类问题再把进程带走
+
+1. **`M3Deps` 启动点名**：真正启用 media3 之前，`Class.forName(…, true, …)` 把这条通路上
+   14 个关键类（含 `CircularIntArray`、`InternalFutureFailureAccess`）逐个加载一遍。
+   缺一个就**自动退回本地 MediaCodec**，日志里写明缺哪个类 —— 少一条硬解通路，
+   好过整个进程没了。
+2. **崩溃后自动降级**：上次的 `last-crash.txt` 里只要出现 `androidx.media3` / `ExoPlayer`
+   痕迹，本次启动就默认用本地解码（再点「解码:本地」即可切回 M3 再试），
+   不会陷入「一开就闪退」的死循环。
+   运行期 media3 报 `PlaybackException` 也一样：`fallbackToLocal()` 当场换引擎继续出画面。
+
+### 10.3 另外三处
+
+| 问题 | 修法 |
+| --- | --- |
+| 复制不到崩溃部分 | 崩溃报告原先只拼在面板 `TextView` 里，`AppLog` 缓冲没有它，`copyLog()` 自然拷不到。现在单独存 `crashReport`，复制时按 `════ 上次运行时崩溃 ════ … ════ 本次日志 ════` 拼好，并在提示里回显字数 |
+| 「触摸:密/明」开关多余 | 对端只认密文，固定 AES；按钮删掉（留着只会让人怀疑加密） |
+| 版本名和构建时间对不上 | `VNAME="1.4-$(date '+%H%M')"`，后四位就是构建时刻，和应用名、`Ver.STAMP` 三者永远一致 |
+
+### 10.4 两个排障脚本（`tools/`）
+
+手摊依赖这套东西，靠人眼是看不全的，所以留了两个只读脚本：
+
+```bash
+# 它列「哪些被引用的类没有任何 jar 提供」，按包聚合
+python tools/refcheck.py android.jar libs/jar/*.jar
+
+# 它只关心「从我们的入口出发能不能走到一个不存在的类」—— 走得到，就是下一个闪退
+python tools/reachcheck.py com.taksss.carlinkmonitor.DbgActivity build/classes libs/jar/*.jar android.jar
+```
+
+1.4-0015 的结果：`refcheck` 只剩 `androidx.media3.exoplayer.R`（只被离线下载通知引用）；
+`reachcheck` 从 `DbgActivity` 出发走到 3273 个类，**没有可达的缺失类**。
+
+---
+
+## 11. 1.4-0039：黑屏 —— 我们自己把帧丢光了
+
+1.4-0019 不闪退了，但屏幕全黑。日志里这三行放在一起就是答案：
+
+```
+31.154 I/M3: Format 就绪：1920x1080　csd 18B/4B
+31.154 E/M3: 入队失败（8231B） (NullPointerException)
+31.159 I/M3: MediaPeriod 就绪 → 交给 ExoPlayer 起播
+31.232 I/M3: ★ media3 选中的解码器：c2.qti.avc.decoder（初始化 43ms）
+```
+
+解码器**建好了**（43ms，硬解），但**一帧输入都没有** —— 解码器空转，当然黑屏。
+
+### 根因：Format 与 push 之间那一线
+
+`setVideoFormat()` 只是把 `Format` 存进 `M3VideoSource.format`，真正写进 `SampleQueue`
+要等播放线程跑 `requestReady()` 里的 `q.format(f)`。这中间的几毫秒里，VIDEO 读线程
+`push()` 看到「`format != null`」就放行，直接 `sampleData / sampleMetadata` —— 而队列自己的
+`upstreamFormat` 还是 null，`SampleQueue.commitSample()` 里
+`checkNotNull(upstreamFormat)` 抛 NPE，帧全被丢掉。
+
+`Push 线程` 比 `播放线程` 快了 0 毫秒，代价是整块屏幕。
+
+### 修法：闸门跟着队列走，而且和 format 同一把锁
+
+- 新增 `queueFormatted`，`push()` 只认它；`q.format(f)` 成功之后、**在持有 `lock` 的情况下**
+  才置 true，紧接着在同一段临界区里把 `pending` 里的早到帧补进去。
+- 这样「队列有 Format」和「允许推帧」是不可分割的一步，中间没有任何窗口。
+- PTS 也改成「入队成功才推进」：失败的那帧不再虚占时间轴。
+- 队列积压超过 90 帧（约 3 秒）就丢新帧 —— 直播不能反压 socket，一压连 TOUCH 都跟着慢。
+
+### 顺手补的观测能力
+
+| 加的东西 | 为什么 |
+| --- | --- |
+| `M3: ★ 第一帧进队列（…B，IDR=true，队列 N 帧）` | 黑屏时第一个要看的指标就是它有没有出现 |
+| HUD 的 `M3 … 入队 N 排队 M 丢 K` | 一眼分清「没喂进去」和「喂了不解」 |
+| `AppLog` 异常带 12 层堆栈 | 之前只能看到 `入队失败(NullPointerException)` 六个字母，等于没有现场 |
+| 入队失败只记前 3 次 | 30fps 下失败一次会刷 30 行，日志全被淹 |
+
+### 关于「换 32 位」
+
+这个 APK 里没有任何 `.so`，是纯 Java + 平台 `MediaCodec`/`c2.qti.avc.decoder`
+（系统侧的 64 位服务）。所谓「64 位 media3 有问题」在这里不成立：
+日志已经证明 64 位通路上硬解解码器初始化成功，问题在喂帧，不在位数。
+
+---
+
+## 12. 1.5：延迟从四秒降到两百毫秒 —— 两个参数
+
+画面通了之后的下一个抱怨是「M3 更清晰，但延迟很高」。查下来跟网络、跟编码都无关，
+是 media3 的两个默认值 —— 它们是给**点播**调的，直接搬给直播就是灾难。
+
+### 12.1 延迟的构成
+
+PTS 是「帧到达本机的时刻」算出来的（见 §8），所以有一条恒等式：
+
+```
+用户感知延迟 ≈ 队列里压着的帧数 ÷ 帧率  ＋  编码端  ＋  网络  ＋  显示
+                └──── 我们说了算 ────┘      └──── 不归我们管 ────┘
+```
+
+队列里压着 90 帧就晚 3 秒，压着 2 帧就晚 67ms。延迟会**永久**停在那个值上，
+因为 PTS 恒定、生产与消费同速，积压不会自己消化掉。
+
+### 12.2 两个作恶的参数
+
+| 位置 | 默认值 | 后果 |
+| --- | --- | --- |
+| `DefaultLoadControl.bufferForPlaybackMs` | **2500ms** | 起播前必须攒满 2.5 秒，第一帧就要等这么久 |
+| `M3VideoSource.MAX_BACKLOG` | 90 帧（3 秒） | 缓冲上限，等于给延迟封了个 3 秒的下限 |
+
+加起来正好是「划一下要等四五秒」的手感。
+
+### 12.3 改法：`LiveLoadControl`
+
+新写了一个 `LiveLoadControl implements LoadControl`，三个值全部重设：
+
+```java
+new LiveLoadControl(/* maxBufferMs= */ 300, /* startBufferMs= */ 0)
+```
+
+- `shouldStartPlayback` 用 **0**：队列里有第一帧就起播，不再等 2.5 秒。
+- `shouldContinueLoading` 用 **300ms**：压够 0.3 秒就说「不要了」。
+- `getBackBufferDurationUs()` 固定 **0**：让 ExoPlayer 每次脏检查都调
+  `MediaPeriod.discardBuffer(currentPosition, false)`，**PTS 已经早于播放位置**的未读样本
+  会被 `SampleQueue.discardTo` 直接丢掉 —— 这是不用我们自己碰队列就能追上实时的唯一通路。
+  反过来，把它设成正数等于告诉播放器「播过的还要留着回看」，直播回看没有意义，只会堆内存和延迟。
+
+`MAX_BACKLOG` 90 → **8 帧**（266ms），`MAX_PENDING` 60 → 40。
+超限仍然是丢**新**帧（不反压 socket），队列会被解码器抽干，延迟随即回落；
+代价是解码跟不上时跳帧 —— 直播本来就该这么处理，而不是攒着慢慢放。
+
+### 12.4 顺手加的观测
+
+HUD 的 M3 那一行多了 `滞后 xxxms`：
+
+```
+M3 c2.qti.avc.decoder　播放中　入队 1520　排队 2　滞后 96ms
+```
+
+这个数是 `此刻墙钟 − 队列里最老一帧的 PTS`，也就是「用户能感知的延迟里我们负责的那一段」。
+排障时的读法：
+
+- **滞后一直 800ms 以上** → 还在攒帧，检查 `MAX_BACKLOG` 与实际帧率是否匹配
+- **排队 0~2、滞后很小，但手感仍慢** → 问题在编码端或触摸上行，不在渲染这一侧
+- **滞后在跳，排队偶尔冲到 8** → 解码器跟不上（高热降频），此时画面会跳帧但延迟不涨
+
+---
+
+## 13. 1.6：media3 1.5.1 → 1.11.1
+
+升级是用户直接要求（1.5.1 太旧）。这不是换个版本号的事 —— 中间隔了六个大版本，
+接口、依赖、语言（Java → 部分 Kotlin）全变了。踩到的四处按顺序记：
+
+### 13.1 `LoadControl` 的抽象方法换了签名
+
+```diff
+- Allocator getAllocator();
++ Allocator getAllocator(PlayerId playerId);          // 1.11 里这是唯一的抽象方法
+  boolean shouldContinuePreloading(Timeline, MediaPeriodId, long);
++ boolean shouldContinuePreloading(PlayerId, Timeline, MediaPeriodId, long);
+```
+
+javac 会直接报「LiveLoadControl 不是抽象的，并且未覆盖 getAllocator(PlayerId)」。
+这类变化编译期就能拦住，属于运气好的那一类。
+
+### 13.2 接口的 default 实现是「抛异常」，不是「兜底值」
+
+1.5 和 1.11 都是这个设计，只是上一版没踩到：
+
+```
+E/M3: ExoPlayer 建不起来 (IllegalStateException: getBackBufferDurationUs not implemented)
+  at LoadControl.getBackBufferDurationUs(LoadControl.java:280)
+  at ExoPlayerImplInternal.<init>(ExoPlayerImplInternal.java:281)
+```
+
+`getBackBufferDurationUs()`、`shouldStartPlayback(Parameters)`、`shouldContinueLoading(Parameters)`
+这些 default 全是 `throw new IllegalStateException(...)`，而且 `Parameters` 版本**不会**
+转发给旧签名。所以要么每个重载都实现，要么别碰 `LoadControl` 这个接口。
+
+为此在自测里加了一条钉子（`[10] LoadControl 覆盖完整性`）：反射遍历
+`LoadControl` 的全部**有返回值**方法，逐个确认 `LiveLoadControl` 自己声明了它。
+换 media3 版本时如果接口新增方法，这条会第一个红，而不是等到真机闪退。
+（void 的生命周期钩子 `onPrepared` / `onTracksSelected` 不算 —— 它们的 default 是空实现。）
+
+### 13.3 1.11 里混进了 Kotlin
+
+`refcheck` 扫出唯一一个「没人提供的类」是 `kotlin.enums.EnumEntriesKt`。
+media3 的 POM 里<b>没有</b> kotlin-stdlib —— 那条依赖只写在 Gradle metadata 里，
+手工摊 jar 的人一定会漏。补了 `kotlin-stdlib-1.9.24`（1.7MB）。
+
+### 13.4 `RequiresOptIn` 不在 `annotation` 里
+
+`androidx.annotation.RequiresOptIn` 由 **annotation-experimental** 提供，不是 `annotation`。
+把 annotation 从 1.7.1 升到 1.9.1 并没有解决它，得单独拉 `annotation-experimental-1.5.1`。
+
+### 13.5 顺带修的一个脚本坑
+
+`build-test.sh` 里把两个 jar 拼进 `-cp` 之后立刻不认路：
+
+```
+错误: 程序包androidx.media3.common不存在
+```
+
+原因是 classpath 里一旦出现 `;`，MSYS 就不再替我们把 `$ROOT`（`/d/Softwares/...`）
+转成 `D:/Softwares/...`，而 Windows 版 javac/java 只认后者。
+`build.sh` 早就用了 `ROOT_WIN="$(cygpath -m "$ROOT")"`，`build-test.sh` 漏了这一步。
+现在两处都用 `cygpath -m`，并且自测的 classpath 直接用 `libs/jar/*` 通配符。
+
+### 13.6 结果
+
+| 项 | 1.5.1 | 1.11.1 |
+| --- | --- | --- |
+| APK | 2.31 MB | 3.17 MB（多出来的主要是 kotlin-stdlib） |
+| 依赖 jar | 14 | 17 |
+| 可达类 | 3274 | 4044（无缺失） |
+| 自测 | 88 项 | 93 项 |
+| 启动日志 | — | `依赖自检通过（17 个关键类都在；media3 1.11.1）` |
+
+最后那行是新加的：`M3Deps` 通过反射读 `MediaLibraryInfo.VERSION`（不直接引用常量，
+否则会被 javac 内联成编译时的字面量，日后永远显示旧版本）。
+
+---
+
+## 14. 1.7：`Unexpected runtime error` —— SampleQueue 被两个线程同时动
+
+media3 1.11.1 上去之后，画面刚要有，播放线程就抛：
+
+```
+I/M3: MediaPeriod 就绪 → 交给 ExoPlayer 起播
+I/M3: ★ 第一帧进队列（8457B，IDR=true）
+E/M3: 播放器报错 ERROR_CODE_FAILED_RUNTIME_CHECK：Unexpected runtime error
+```
+
+**注意它连解码器都没建**（没有 `★ media3 选中的解码器` 那一行）—— 也就是说，
+错误发生在「第一次从队列读样本」的时候，而不是解码环节。
+
+### 14.1 `FAILED_RUNTIME_CHECK` 是怎么来的
+
+`ExoPlayerImplInternal.handleMessage` 的兜底 catch：
+
+```java
+} catch (RuntimeException e) {
+  int errorCode = (e instanceof IllegalStateException || e instanceof IllegalArgumentException)
+      ? PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+      : PlaybackException.ERROR_CODE_UNSPECIFIED;
+  ExoPlaybackException error = ExoPlaybackException.createForUnexpected(e, errorCode);
+```
+
+它只说「运行时检查失败」，**真正的原因在 cause 里，而我们把 cause 丢了**
+（`AppLog` 只打了最外层类名）。
+
+### 14.2 根因：`SampleQueue` 不是线程安全的，我们却从两个线程喂它
+
+```
+VIDEO 读线程 ── push() ──► q.sampleData() / q.sampleMetadata()
+播放线程    ── render() ──► q.read() / q.discardTo()
+```
+
+media3 的设计前提是「一个队列只有一个主人」：`SampleQueue` 内部有
+`Allocator` 分配块、`readPosition` / `length`、`sharedSampleMetadata` 区间表，
+而它的断言偏偏都是 `checkArgument`：
+
+| 位置 | 断言 | 并发下会怎样 |
+| --- | --- | --- |
+| `commitSample` | `offsets[prev] + sizes[prev] <= offset`（样本不许重叠） | 读线程刚 `discardDownstreamTo` 把 `totalBytesWritten` 往前推，写线程算出的 `absoluteOffset = total - size` 就可能落在上一帧中间 → `IllegalArgumentException` |
+| `discardSamples` | `0 <= count && count <= length - readPosition` | 两边同时改 `length` / `readPosition`，计数当场对不上 |
+
+这正好解释了两件事：错误码是 `FAILED_RUNTIME_CHECK`（`IllegalArgumentException` 专属），
+以及它出现的时间点（第一帧刚进队列、渲染器刚开始读的那 60ms）。
+
+### 14.3 修法：队列只归播放线程
+
+`M3VideoSource` 里多了一层 `staging`：
+
+```
+VIDEO 读线程 ──push()──► staging（最多 8 帧，超了丢最老的）
+                            │
+播放线程 isReady()/readData()/getBufferedPositionUs() ──pump()──► SampleQueue
+```
+
+- `push()` 只往 `staging` 里放，**一个字节都不碰队列**；
+- `pump()` 在播放线程上把 staging 搬进队列，队列压到 8 帧就先停下；
+- `SampleQueue` 的所有调用（`format` / `sampleData` / `sampleMetadata` / `read` /
+  `discardTo` / 索引查询）现在全部来自播放线程，`backlog()` / `lagMs()` 也加了
+  「不是播放线程就返回 0」的守卫 —— HUD 在主线程跑，主线程就是播放线程，所以照常显示。
+
+顺带两个同源的隐患一起清掉：
+
+| 位置 | 原来的写法 | 为什么不行 |
+| --- | --- | --- |
+| `M3VideoSource.Period.prepare` | 同步 `requestReady()` → `cb.onPrepared(this)` | 此刻站在 `ExoPlayerImplInternal` 调 `prepare()` 的栈里，回调会重入 `MediaPeriodHolder` 的半初始化状态。改成 `PLAYBACK.post(...)` |
+| `LiveLoadControl.onPrepared/onStopped` | `allocator.reset()` | 官方 `DefaultLoadControl` 只在自己的 loading 状态上 reset，**分配器一个字节都不动** —— 因为它是 `SampleQueue` 正在用的内存池，`reset()` 等于把空闲块全释放掉。现在只有 `onReleased()` 才 reset |
+
+### 14.4 让下一个 `Unexpected runtime error` 自带现场
+
+`AppLog` 现在会把 **cause 链**（最多 4 层）连同栈帧一起写进缓冲：
+
+```
+E/M3: 播放器报错 ERROR_CODE_FAILED_RUNTIME_CHECK：Unexpected runtime error
+      (PlaybackException: Unexpected runtime error ← ExoPlaybackException: Unexpected runtime error ← IllegalArgumentException: …)
+      at …ExoPlayerImplInternal.handleMessage(…)
+    Caused by: androidx.media3.exoplayer.ExoPlaybackException: Unexpected runtime error
+      at …
+    Caused by: java.lang.IllegalArgumentException: …
+      at …SampleQueue.commitSample(SampleQueue.java:872)     ← 现在这一行会出现在日志里
+```
+
+另外 `Stream.readData` 自己 catch 一次、记下完整栈再原样抛回去 ——
+异常仍然会让上层降级到本地解码（画面不会断），但排障时能看到是哪一行。
+
+### 14.5 顺手修的 `describeMdChannels` 越界
+
+上次日志里还有一条：
+
+```
+E/CMD: 应答 0x10026 失败 (ArrayIndexOutOfBoundsException: length=48; index=-134490410)
+```
+
+这是「解析对端通道状态表」这个纯日志函数把 `onCmdFrame` 带崩了。
+长度字段用 `int` 拼、位移超过 31 位时 Java 的 `<<` 按 `shift & 31` 处理，拼出负数长度，
+`Math.min(b.length, i + len)` 取到负数，`i = end` 之后下一次 `b[i]` 就越界。
+现在长度一律按 `long` 拼、超界就停手 —— 解析失败最多少一行日志，不允许影响协议处理。
+
+### 14.6 结果
+
+| 项 | 1.6 | 1.7 |
+| --- | --- | --- |
+| `SampleQueue` 访问线程 | 2 个 | 1 个（播放线程） |
+| 异常日志 | 只到最外层 | cause 链 4 层 + 每层 12 帧栈 |
+| `onPrepared` 时 reset 分配器 | 是（错） | 否 |
+| 自测 | 93 | 93（全绿） |
+| 可达类 | 4044 | 4044（无缺失） |
+
+---
+
+## 15. 1.8：`onTracksSelected not implemented` —— 换掉「逐个实现接口」这条路
+
+```
+I/M3: ★ 第一帧进队列（8252B，IDR=true，PTS=0）
+I/M3: MediaPeriod 就绪 → 交给 ExoPlayer 起播
+E/M3: 播放器报错 ERROR_CODE_FAILED_RUNTIME_CHECK：Unexpected runtime error
+    Caused by: java.lang.IllegalStateException: onTracksSelected not implemented
+      at LoadControl.onTracksSelected(LoadControl.java:177)
+      at ExoPlayerImplInternal.updateLoadControlTrackSelection(ExoPlayerImplInternal.java:3824)
+      at ExoPlayerImplInternal.handleLoadingPeriodPrepared(ExoPlayerImplInternal.java:3451)
+```
+
+### 15.1 为什么又炸在 default 上
+
+上一版（1.7）的修法是「把这个接口的每个方法都实现一遍」。这次漏的是
+`onTracksSelected` —— 它有 **4 个重载**，而我只想到生命周期钩子是空实现，
+在自测里**主动把 void 方法排除在外**了（理由是「空实现的钩子不实现也没事」）。
+这个理由是错的：接口里 void 的 default 同样是
+`throw new IllegalStateException("onTracksSelected not implemented")`。
+
+更麻烦的是它的触发时机：`handleLoadingPeriodPrepared` → `updateLoadControlTrackSelection`，
+也就是「**period 就绪、开始选轨**」那一刻 —— 前面 Format、第一帧、MediaPeriod 全绿，
+一到要出画就翻车。
+
+关于这次要不要退回 1.5.1：不用退。1.5.1 能跑不是因为那个版本更"对"，
+而是因为当时的调用路径恰好没碰到这几条重载；1.11 的调用链更长、
+参数化重载（`Parameters` / `PlayerId`）更多，碰到的概率就更高。
+**这不是版本问题，是「手工实现接口」这条路本身不成立**。
+
+### 15.2 换路：继承官方实现，只覆写四个值
+
+```java
+public final class LiveLoadControl extends DefaultLoadControl { … }
+```
+
+`DefaultLoadControl` 是公开非 final 的类，它自己就是这个接口的权威实现。
+继承之后：
+
+| 谁负责 | 内容 |
+| --- | --- |
+| 官方实现（继承来的） | `onPrepared` / `onTracksSelected`(×2) / `onStopped` / `onReleased` / `getAllocator` / `shouldContinuePreloading` |
+| 我们覆写（只 4 个） | `shouldStartPlayback`（门槛 0）、`shouldContinueLoading`（上限 300ms）、`getBackBufferDurationUs`（0）、`retainBackBufferFromKeyframe`（false）|
+
+由于 `super(...)` 只能是一次构造器调用（不能传一个已经 build 好的对象，那样是包装不是继承），
+这里直接调官方的 `protected` 14 参构造器，参数顺序按 `DefaultLoadControl` 的字段顺序。
+
+**接口里剩下的旧签名重载**（无参 `onPrepared/onStopped/onReleased`、3 个不带 `PlayerId`
+的 `onTracksSelected`、`shouldStartPlayback(Timeline,…)`）ExoPlayer 内部不会调用，
+但它们的 default 也是抛异常的，所以仍然显式写成空实现 ——
+这样「本类没有任何方法落在会抛异常的 default 上」是一个**可以断言**的事实，而不是猜测。
+
+### 15.3 自测 [10] 改判据
+
+原来：「有返回值的方法必须由我们自己声明」。
+现在：「**任何方法都不允许解析到 `LoadControl` 自身**」：
+
+```java
+Method impl = LiveLoadControl.class.getMethod(m.getName(), m.getParameterTypes());
+if (impl.getDeclaringClass().equals(LoadControl.class)) → 漏
+```
+
+判定的落点是「解析到最后是谁」，所以继承来的官方实现算通过、接口 default 算失败，
+不再依赖「有值/无值」这种人为分类。改完这一条立刻点出 7 个漏项
+（3 个 `onTracksSelected` + 4 个无参钩子 + 我漏写的 `shouldStartPlayback(Timeline,…)`），
+补完后 93 项全绿。
+
+### 15.4 启动时就检查，不要等播放线程
+
+`M3Deps` 新增 `loadControlHoles()`：启动自检阶段用反射把 `LoadControl` 的每个方法
+在 `LiveLoadControl` 上解析一遍，落到接口的就算缺件 → **直接退回本地解码**，
+日志写明是哪个方法。好处是把「出画瞬间崩、还得靠 fallback 救回来」
+提前成「启动时一行日志 + 画面照常」。
+
+成功时那行日志也带上证据：
+
+```
+I/M3: 依赖自检通过（17 个关键类都在；LoadControl 全覆盖；media3 1.11.1）
+```
+
+### 15.5 顺手做的排查
+
+把 media3 所有 jar 里含 `not implemented` 的字符串全扫了一遍，确认这类「会抛异常的 default」
+只集中在 `LoadControl` 一族（外加 `MediaSource.prepareSource(caller, TransferListener, PlayerId)`
+和 `ChannelMixingMatrix` 两处与我们无关的）。`MediaSource` 那条：真正的调用路径是
+`BaseMediaSource.prepareSource(caller, playerId, bandwidthMeter)`（final，官方实现），
+日志里 `MediaPeriod 就绪` 已经证明它跑通了。
+
+| 项 | 1.7 | 1.8 |
+| --- | --- | --- |
+| LoadControl 实现方式 | implements，逐个手写 | extends DefaultLoadControl |
+| 落在抛异常 default 上的方法 | 7 个 | 0 个 |
+| 自测 | 93（其中 [10] 判据过松） | 93（判据收紧后仍全绿） |
+| 启动自检 | 17 个类 | 17 个类 + LoadControl 全覆盖 |
+
+## 16. 1.9：划一下等一秒 —— PTS 时间轴被「静止画面」吃了
+
+1.8 之后画面一切正常，但**手感晚约一秒**：手指划过，车机要等将近一秒才动。
+日志里没有任何错误，HUD 的「滞后」也不大。问题不在帧率、不在缓冲深度，
+在**时间轴本身**。
+
+### 16.1 现场
+
+日志里的视频流量长这样（同一段 8 秒）：
+
+| 时段 | 视频字节 | 说明 |
+| --- | --- | --- |
+| 34.9 → 36.3（1.3s） | +16KB | 屏幕静止，对端几乎不发帧 |
+| 36.3 → 37.6（1.3s） | +757KB | 屏幕在动，约 30fps |
+| 38.2 起（触摸后） | 900KB/s 连续 | 30fps × 30KB/帧 |
+
+也就是说：**画面一静止，队列就被读空**。这不是异常，是车联的正常形态。
+
+### 16.2 为什么「队列空了」会变成「永久晚一秒」
+
+1. 队列空 → 渲染器没输入 → `isReady()` false → ExoPlayer 判定 `BUFFERING`；
+2. `ExoPlayerImplInternal` 在 3→2 的状态切换里 `stopRenderers()`，里面
+   `mediaClock.stop()` 把播放位置**冻结**（`StandaloneMediaClock.stop()` 先存 position 再停）；
+3. 下一帧到了，2→3 又 `mediaClock.start()`，位置从冻结处**接着走**，而墙钟已经过去 1.3 秒；
+4. 我们的 PTS 是「墙钟 − 起点」，于是这一帧的 PTS 天然比位置**超前 1.3 秒**，
+   `MediaCodecVideoRenderer` 就老老实实等满 1.3 秒；
+5. 位置按 1x 走、PTS 也按 1x 走 → 差值恒定 → **从此每一帧都晚 1.3 秒，永不恢复**。
+
+`ExoPlayerImplInternal` 里这三处我用 javap 逐条对过：
+`updatePlaybackPositions()` 取 `mediaClock.syncAndGetPositionUs()`；`setState(2)` 分支
+`stopRenderers()`；`setState(3)` 分支 `mediaClock.start()`。
+
+### 16.3 修法：相邻 PTS 的间距必须封顶
+
+抽了个纯逻辑类 `PtsClock`（PC 自测第 [11] 组钉着）：
+
+```
+间距 ≤ 150ms   → PTS 照墙钟走（30fps 就是 33ms 一格，实时节奏不变）
+间距 > 150ms   → 认为中间停过：抹掉这段空白，新帧只比上一帧晚 8ms
+```
+
+抹掉的量累积在 `skewUs` 里，对之后所有帧一致生效，所以不会二次漂移。
+8ms 是 `SampleQueue` 要求的「严格单调」与「别白等」之间的平衡点。
+
+顺带两处：
+
+* `push()` 里加一行 `PLAYBACK.post(this::pump)` —— 帧一到就往队列搬，
+  不再等 ExoPlayer 自己来问（它在 `BUFFERING` 里的唤醒间隔并不总是 10ms）。
+* HUD 的 fps 以前取本地解码器的计数器，media3 引擎下恒为 0，现在按「真正上屏的帧数」算。
+
+### 16.4 顺手把延迟变成可测的数字
+
+以前只有一个「滞后」= 队列里压了多少，那是**我们这一侧的积压**，不是用户感知的延迟。
+1.9 用 `setVideoFrameMetadataListener` 拿真实数据：
+
+```
+I/M3: 出画延迟 96ms（帧到达→上屏）　近 30 帧均值 104ms　队列 2 帧　抹掉 1292ms/停 1 次
+```
+
+PTS 是我们自己发的 → 凭 PTS 回查这帧的到达时刻 → 差值就是「socket → 屏幕」。
+环形表 128 格，读写都在播放线程，不加锁。
+
+这一行能直接分工：
+
+| 出画延迟 | 队列帧数 | 结论 |
+| --- | --- | --- |
+| 小（<150ms） | 小 | 我们这边没问题，剩下的在编码端/网络 |
+| 大 | 大 | 解码跟不上在攒帧 → 该降 `MAX_BACKLOG` |
+| 大 | 小 | 时间轴又有偏移 → 看「抹掉」那一项 |
+
+| 项 | 1.8 | 1.9 |
+| --- | --- | --- |
+| 静止→运动后的延迟 | 约 1 秒，永久 | 一帧以内 |
+| PTS 规则 | 等于到达时刻 | 间距封顶 150ms |
+| 延迟可视 | 只有队列滞后 | 出画延迟 + 队列 + 抹平量 |
+| 自测 | 93 项 | 100 项（新增 [11] PTS 时间轴） |
+
+## 17. 1.10：比本地解码还慢半拍 —— 差在 MediaFormat 的三行
+
+1.9 之后「划一下等一秒」没有了，但把它跟本地解码（`H264Decoder`）并排比，还是慢半拍；
+画面反而更顺。这两件事同时成立，说明**时间轴已经对了，慢在解码器本身**。
+
+### 17.1 两条通路的唯一差别
+
+把两边的 `configure()` 参数摆在一起，差别只有三行：
+
+| 参数 | 本地解码（`H264Decoder`） | media3 默认 |
+| --- | --- | --- |
+| `KEY_LOW_LATENCY` | `1` | 不设 |
+| `KEY_PRIORITY` | `0`（实时） | 不设 |
+| 出帧方式 | 解完立刻 `releaseOutputBuffer(idx, true)` | 等 PTS 到点才 `release` |
+| 主循环回访 | 自己的循环，有帧就取 | `doSomeWork` 每 10ms 一次 |
+
+`KEY_LOW_LATENCY`（API 30+）对 Qualcomm 的 c2 解码器意味着「输出缓冲深度压到最小、
+不等整帧队列排满」—— 体感通常就是三五十毫秒。media3 **不会**主动设它，因为它的默认
+目标是大吞吐的点播；车联要的恰好相反。这不是调参技巧，是两条通路的定位不同。
+
+「画面更顺」也解释得通：media3 按 PTS 节奏出帧（1.9 之后 PTS = 真实到达间隔），
+所以 30fps 就是稳稳 33ms 一格；本地解码是「解完立刻丢上屏」，网络抖动会直接反映成顿挫。
+
+### 17.2 改法一：给 media3 一个「车联版」视频渲染器
+
+`LowLatencyVideoRenderer` 继承 `MediaCodecVideoRenderer`，只覆写两处：
+
+```java
+getMediaFormat(...)            // super 的返回值末尾追加 LOW_LATENCY=1 / PRIORITY=0
+getDurationToProgressUs(...)   // 10000 → 5000，主循环回访更勤
+```
+
+* `getMediaFormat` 是 `protected`，正是注入解码参数的官方口子；**必须**在
+  `super.getMediaFormat(...)` 的结果上追加，绝不重建 —— 少一个 csd 就是
+  「解码器建起来了、一帧都出不来」（1.4-0039 的翻版）。
+* 两个 `setInteger` 都包在 `try` 里：个别 ColorOS 版本的 codec 见到不认识的 key 会在
+  `configure()` 里抛 `IllegalArgumentException`。低延迟是锦上添花，出画面才是底线。
+* 工厂也从 `DefaultRenderersFactory` 继承，`buildVideoRenderers` 只塞我们这一个 ——
+  不再让默认实现按扩展模式建一串，也不在同一帧里悄悄换软解（软解兜底交给整个引擎的
+  `fallbackToLocal`，更好排查）。
+
+### 17.3 改法二：剩下的偏移用「播放速度」追，不能用 PTS
+
+起播时还有一截偏移：第一帧 PTS=0，而解码器初始化 + 首帧上屏要三四百毫秒，这期间队列
+压了十几帧，播放位置还停在 0 —— 之后每一帧都得等「超前量」才轮到，跟帧间距无关。
+
+**不能靠往回砍 PTS 来补**。`MediaCodecVideoRenderer#shouldDropOutputBuffer` 的字节码里
+判据是 `earlyUs < -30000`，砍过头的那几帧会变成「过期帧」被 `skipOutputBuffer` 整批丢掉，
+直播里丢帧比慢半拍难受得多。正确做法是让播放器稍快一点走：`PlaybackParameters.speed`
+改变的是媒体时钟走速，队列被抽干得快 20%，而 **PTS 间距一点没动**，全程每帧按时上屏。
+
+`SpeedTrim`（纯逻辑，自测第 [12] 组钉着）三段式：
+
+```
+over ≤ 30ms          → 1.00x（追上就松油门）
+30ms < over ≤ 70ms   → 保持（滞回，每次改动都要动 codec operating rate）
+over > 70ms          → 1.05x ~ 1.20x（约 1.2 秒追完）
+```
+
+上限只到 1.20x：1.3x 的「快进感」眼睛能抓到，而车联最怕画面看着不对劲。物理下限
+（解码 + 合成的固有开销）追不掉也不该追，所以 `floorMs` 用「观测到的最小延迟」自学，
+并按 4 秒 +4ms 缓慢老化，免得被某次好运永久钉死。
+
+### 17.4 顺带两处
+
+* `MAX_BACKLOG` 8 → 4 帧：队列只负责把读线程和播放线程解耦，不需要囤。
+* HUD 的 M3 行改为 `出画 / 积压 / 队 / 抹平 / 追赶`，`追赶 1.xx x` 只在真追的时候出现。
+
+| 项 | 1.9 | 1.10 |
+| --- | --- | --- |
+| 解码参数 | media3 默认 | `LOW_LATENCY=1` + `PRIORITY=0` |
+| 主循环回访 | 10ms | 5ms |
+| 队列上限 | 8 帧 | 4 帧 |
+| 起播/稳态偏移 | 只能等 | `SpeedTrim` 1.05~1.20x 追平（不丢帧） |
+| 自测 | 100 项 | 115 项（新增 [12] 速度追赶 15 项） |
+
+## 18. 1.11：退出/重连之后连不上 —— 我们走得太急
+
+1.10 把延迟压到了本地解码的水平（实测 `出画延迟 113~123ms`、队列 0 帧），
+接下来暴露的是**收尾**问题：退出应用或点「重连」之后，Car+ 里一直显示「运行中」，
+再连要么被拒、要么连上了却一个字节都不来。
+
+### 18.1 原来是怎么退的
+
+`stop()` 只有一句：`sockets.get(ch).close()`。我们这边瞬间干净，但这是**单方面挂断**：
+
+```
+我们 close()  → 内核发 FIN（若发送缓冲里还有数据，可能直接 RST）
+对端（CarLife）→ 它的 VIDEO 编码线程正每秒写三四十帧，可能正卡在 write() 里
+              → 它把这当成「异常掉线」，会话状态未必回落到空闲
+              → Car+ 界面停在「运行中」，而 CarLife 只允许一条会话
+              → 下一次连接被拒 / 握手不推进
+```
+
+顺带两个更细的问题：
+
+* **退出走的是最脏的那条路**：`退出` 按钮直接 `finish()`，真正的关闭只发生在
+  `onDestroy()` 里 —— 进程随时可能被系统回收，socket 甚至来不及关。
+* **手势可能停在「按住」**：拖动过程中按返回键，对端收不到 `UP`，重连后画面不跟手，
+  看起来像触摸坏了。
+
+### 18.2 改法：先停发 → 再半关 → 等对面收尾 → 最后才 close
+
+`CarlifePlusLink.disconnect(why)` 三步，顺序不能换：
+
+```java
+① 停发     sink.shutdown()            // 7 条发送线程关掉，不会再有半帧写出去
+② 半关     socket.shutdownOutput()    // 只关写方向，发 FIN；读方向还开着
+③ 收尾     sleep(300) → close()        // 读线程把对端剩下的字节和它的 FIN 读完
+```
+
+`shutdownOutput()` 和 `close()` 的区别就是这一版的全部要点：前者是「我说完了，你收尾吧」，
+后者是「我不听了」—— 对端对这两种情况的处理完全不同，前者才会让它把会话正常结束。
+
+配套三处：
+
+* **读线程在收尾期间继续读**（`while (running || draining)`），否则它一发现 `running=false`
+  就跳出循环把 socket 关了，第 ③ 步就白等；
+* **`peerEof` 计数器**：每看到一条通道的对端 EOF 就 +1，断开日志直接给出证据；
+* **`退出`/返回键/`重连` 都走这条路径**：`quit()` 在后台线程里断开完再 `finish()`，
+  `reconnect()` 断开后等 400ms 让组件把状态回落，再重新建链。
+
+断开时的日志长这样（这就是验收标准）：
+
+```
+I/CarLife+: 主动断开（退出）：停发 → 半关 7/7 条，等对端收尾
+W/CarLife+: CMD 对端正常关闭（收到 1024B）
+...
+I/CarLife+: 断开完成：半关 7/7，对端 EOF 7/7，用时 318ms
+```
+
+`EOF 7/7` 是关键：它说明对面也走了。如果只有 2/7，日志会给一条警告并且**不假装成功**：
+
+```
+W/CarLife+: 对端没在半关后关掉连接（EOF 2/7）：CarLife 组件可能仍认为会话在跑
+            —— 去 Car+ 里点一次「断开」，再回来重连
+```
+
+### 18.3 顺手补的一处
+
+`releaseGesture()`：断开前如果手势还没抬起，先补一个 `TOUCH UP`（带最后那个坐标），
+并留 40ms 让它写出去，然后才开始断开。否则对端会一直停在「按住」。
+
+| 项 | 1.10 | 1.11 |
+| --- | --- | --- |
+| 退出 | 直接 `finish()`，关闭在 `onDestroy` 里 | 后台断开（半关 + 收尾）后再 `finish()` |
+| 返回键 | 系统默认 `finish()` | 与「退出」按钮同一条路 |
+| 重连 | `stop()` 后立刻重连 | 断开 → 等 400ms → 重连 |
+| 断开方式 | `close()`（单方面挂断） | `shutdownOutput()` → 收尾 → `close()` |
+| 可观测性 | 无 | `半关 n/7，对端 EOF m/7，用时 x ms` |
+| 拖动中断开 | 对端停在「按住」 | 自动补 `TOUCH UP` |
+| 自测 | 115 项 | 115 项（本次改动全在 I/O 收尾，纯逻辑无新增） |
+
+## 19. 1.12：三分钟准时卡住 —— 我们把自己掐死了
+
+1.11 之后收尾干净了，剩下的两个问题看着不相关：**「一段时间后卡住不动」**和
+**「两个通道都没声音」**。第一个是同一个常量造成的，第二个要先有眼睛才谈得上修。
+
+### 19.1 现场：字节还在流，会话却被判结束
+
+日志尾部是这样的（时间连续、没有任何错误）：
+
+```
+18:34:24.525 I/RX-RAW: MEDIA 累计 29347580B
+18:34:24.629 I/RX-RAW: MEDIA 累计 29364012B
+18:34:24.713 I/RX-RAW: MEDIA 累计 29380444B
+18:34:24.819 I/RX-RAW: MEDIA 累计 29396876B
+18:34:24.858 W/CarLife+: 第 1 轮会话结束（RX 总计 92519885B　…）
+18:34:24.858 I/CarLife+: 全部结束：RX 总计 92519885B　…
+18:34:24.858 I/CarLife+: 已按单轮模式退出。要再试一轮：点「重连」
+```
+
+**关键反常**：没有任何一条「对端正常关闭」。如果是车机断的，七条通道会各打印一行
+`CMD 对端正常关闭（收到 …B）`。这里一条都没有 —— 说明是**我们自己结束的**。
+
+### 19.2 根因：把「最长等待」当成了「会话寿命」
+
+```java
+private void waitAllClosed(int e) {
+    long deadline = System.currentTimeMillis() + 180_000L;   // ← 罪魁
+    while (running && e == epoch && !sockets.isEmpty()
+            && System.currentTimeMillis() < deadline) { sleep(500); }
+}
+```
+
+这段的初衷是「对端一直不说话就别干等」。但它同时给**每一轮正常会话**设了寿命上限：
+到第 180 秒，`sockets` 还好好地开着，循环却因为 `now < deadline` 退出，接着
+`sessionRounds = 1` 让整个链路收摊。用户看到的就是「过一会儿画面冻在最后一帧」。
+
+数字也对得上：`MEDIA=29396876B ÷ 176400B/s（44.1k×2×16）≈ 166 秒`，加上握手约 14 秒，
+正好落在 180 秒 —— 这不是「随机卡住」，是**三分钟准时卡一次**。
+
+### 19.3 改法一：看门狗以「有没有字节」为准，不以时间为准
+
+```java
+while (running && e == epoch && !sockets.isEmpty()) {
+    sleep(500);
+    if (总字节增长了)            idleAt = now;          // 有动静就续命，不封顶
+    else if (now-idleAt >= 45s)  return "对端 45 秒无任何字节";
+    if (VIDEO 字节增长了)         videoAt = now;
+    else if (握手完了 && now-videoAt >= 30s) return "视频流 30 秒无新数据";
+}
+```
+
+两条判据分工明确：
+
+| 现象 | 判据 | 为什么不会误杀 |
+| --- | --- | --- |
+| 对端整个卡死 | 45 秒**零字节** | 静止画面下仍有零星帧（日志实证 1.3s/16KB） |
+| 声音还在、画面冻住 | VIDEO 30 秒无新字节 | 其他通道仍在流动，只看 VIDEO 才能抓到 |
+| 用户主动退出 | `running == false` | 立刻退出，不留痕 |
+
+### 19.4 改法二：会话结束就自动重连，但用数据判断「被拒」
+
+1.11 的 `sessionRounds = 1` 有个理由：「连续自动重连会被 Car+ 判成重复建链」。
+那条证据（第 3 轮只活 2 秒）其实是**我们没优雅断开**时的现象，1.11 的半关收尾已经解决
+了它。所以 1.12 改成不限轮次，但加两条刹车：
+
+* 退避：1.5s → 3s → 5s，不会一秒钟连十次；
+* **快速死亡**：连续 3 轮存活都不到 10 秒，才判定「Car+ 在拒绝重复建链」并停手，
+  提示用户去 Car+ 点一次「断开」。判据来自数据，不是预设。
+
+重连前必须清状态，否则第二轮「连上了但一个字节都不回」：
+
+```java
+resetRoundState();   // handshakeDone / aesKey / rsa / videoFormat / seenIds / firstRxAt …
+```
+
+其中 `handshakeDone` 最要命：`onCmdFrame` 的判据是 `handshakeDone == false`，
+留着 true 的话第二轮所有 CMD 帧都会被整段跳过。
+
+`Listener` 也加了个 `onRoundEnd(round, why)`：`DbgActivity` 收到后**重置解码器**。
+不清的话新一轮的视频会续在旧 `AvcStream` 的时间轴上（那里还等着下半帧），
+画面就停在最后一帧 —— 看起来和「卡住」一模一样。
+
+### 19.5 声音：先分清「没播」和「没声」
+
+音频链路的可疑点太多（音量、路由、焦点、AudioTrack 写没写成、数据本身），
+盲猜没意义，所以加了一个纯逻辑体检器 `PcmProbe`（自测第 [13] 组，20 项）。
+
+它只看两个统计量就能定性：
+
+| 数据 | rms | 结论 |
+| --- | --- | --- |
+| 全 0 | 0 | 对端发的是静音，跟播放器无关 |
+| 音乐/人声（幅度 8000 的正弦为 5657） | 500~8000 | 正常 |
+| 均匀随机字节（AES 密文） | ≈18918 | 忘了解密 |
+
+密文那条判据是核心：AES 输出的每个字节都均匀分布，rms 恒定落在 18000 上下；
+而**再响的音乐也过不了 10000**。这比「看峰值是否贴着满量程」可靠得多。
+
+同时把三样系统状态搬到 HUD 和日志里（都在我们代码之外，却最常背锅）：
+
+```
+音频 44100x2x16　块 7157　播 29.4MB　音量 9/15　扬声器（可用 扬声器/蓝牙A2DP）　播放中
+　　峰 3120 rms 640 静音 42% → 正常
+```
+
+* **音量 `0/15`** → 声音确实播出去了，只是被静音；
+* **输出 = 蓝牙A2DP 而车机没连** → 声音跑到蓝牙去了；
+* **体检 → 全静音** → 对端没发声音；
+* **体检 → 疑似密文** → 我们漏了一处解密。
+
+另外顺手三件：`PERFORMANCE_MODE_LOW_LATENCY`（车联要跟着手走，不要音乐厅）、
+`requestAudioFocus`（OEM 有时会把没申请焦点的媒体压掉）、以及 TTS/VR 通道
+（9241/9242）的**首帧记录** —— 那两个通道的音视频我们还没解，「media 有声音但播报没有」
+是预期行为，先记下它到底有没有数据。
+
+| 项 | 1.11 | 1.12 |
+| --- | --- | --- |
+| 会话寿命 | 180 秒硬上限（≈3 分钟准时卡） | 不限；只看有没有字节 |
+| 断流恢复 | 只能手动点「重连」 | 自动重连（退避 + 快速死亡判定） |
+| 画面冻住但声音还在 | 不会发现 | VIDEO 30 秒无新字节即重连 |
+| 重连后解码器 | 手动重连才重置 | `onRoundEnd` 自动重置 |
+| 音频诊断 | 只有「块 N / 播 X MB」 | 体检（静音/正常/密文）+ 音量 + 路由 + 焦点 |
+| 自测 | 115 项 | 135 项（新增 [13] PCM 体检 20 项） |
+
+## 20. 1.13：黑屏、静音、重连 —— 三处「状态没跟着对象走」
+
+这一轮报上来六条，其中三处黑屏/静音其实同一个病根：**对象换了，状态没跟过去**。
+
+### 20.1 切引擎 / 切后台回来黑屏：Format 落在被扔掉的对象上
+
+```java
+// 1.12 的顺序（错的）
+if (videoKnown) m3.setVideoFormat(...);   // 交给当前 source
+m3.start(surfaceView);                    // 里面 source = new M3VideoSource()  ← 换掉了
+```
+
+`M3Decoder.start()` 第一件事就是 `source = new M3VideoSource()`。所以上一行喂的 Format
+落在那只马上被丢弃的对象上，新 source 的 `format` 一直是 `null` →
+`queueFormatted` 永远不打开 → **所有帧被挡在 staging，一帧都进不了队列**。
+日志里不会有一条错误（没有失败，只是安静地什么都不做），屏幕全黑。
+
+触发条件正好是「Surface 重建」的那两条路径：切引擎、切出去再回来。
+
+修法是把格式记在**引擎**上，而不是 source 上：
+
+```java
+setVideoFormat()  → 存 fmtW/fmtH/sps/pps，再转发给当前 source
+start()           → 新建 source 之后立刻 applySavedFormat()
+```
+
+### 20.2 黑屏的第二层：拼帧器卡在半帧上
+
+`AvcStream` 把「一块块切片」拼成完整 AU。如果切引擎的那一刻它正卡在「一帧三块、
+只收到两块」，下一条流的下半帧就会被接在这半帧后面 —— 之后**每一帧的边界都错位**，
+解码器永远等不到完整帧。表现同样是「黑屏，而且不会自愈」。
+
+新增 `AvcStream.reset()`：丢半帧、**保留 SPS/PPS**（切后台不换流，对端不会重发参数集），
+在 `surfaceCreated` 与 `switchEngine` 里各清一次。
+
+再加一条兜底：`AvcStream` 顺便缓存最近一个 IDR。新解码器建起来后先把这一帧重放一次，
+屏幕立刻有东西，不用等对端下一个关键帧（本地解码与 media3 都只认关键帧起步）。
+同时把 IDR 间隔打进日志 —— 它直接决定「切回来要黑多久」：
+
+```
+I/DBG: IDR #2（距上一个 1000ms）
+W/DBG: Surface 重建 后 1500ms 仍未出画：IDR 共 0 个，还一个都没收到 —— 视频流还没到关键帧
+```
+
+### 20.3 m3 比本地慢：追平判据从一开始就没触发过
+
+1.10 引入的速度追赶，判据是「实测延迟 − 自学的物理下限」：
+
+```
+over = avg(120ms) - max(60ms, floorMs=60ms) = 60ms
+60 < DEADBAND(70) → 保持 1.00x     ← 永远停在这一行
+```
+
+下限的起手值 60ms、实测 120ms，差值正正好落在死区里，所以**一次都没追过**。
+日志一直很安静，延迟也就一直稳稳比本地高一百多毫秒。
+
+1.13 换成直接问「时间轴落后多少」——`lagMs()` = 墙钟 − 队列里最老一帧的 PTS：
+
+```java
+lag  = lagMs();                 // 播放位置落后实时多少毫秒，一个数说清
+over = max(0, lag - 40);        // 留 40ms 给解码抖动，追到 0 会频繁 BUFFERING
+```
+
+同时把追赶上限从 1.2x 提到 2.0x、时间常数 1200ms → 700ms：300ms 的起播积压现在
+半秒内吃掉，而不是一秒半。2.0x 只在积压很大时短暂出现，30fps 画面里基本看不出来。
+队列上限也收到 3 帧（≈100ms）。
+
+### 20.4 默认引擎改成本地解码
+
+本地解码没有时间轴、没有渲染器排队，解完立刻 `releaseOutputBuffer(true)` ——
+它是这条链路的基准线。默认值就该是快的那个，media3 留给「解码:本地」按钮做 A/B。
+
+### 20.5 重连 = 拉起 Car+
+
+七个端口是 Car+ 作为手机侧自己 bind 的。会话在它那边变成「异常结束」后，光靠我们
+重试 `connect()` 只会一直等到超时（它不重建 listener，端口就是死的）。
+
+现在的重连路径：`断开（半关 + 收尾）→ 拉起 Car+ CarlifeActivity → 1.5s 后我们连上去`。
+拉起 Car+ 会把本应用压到后台、Surface 会销毁 —— 这正是 20.1 / 20.2 必须一起修的原因。
+
+### 20.6 声音：先判「数据是明文还是密文」，再判「声卡有没有在放」
+
+1.12 的体检只报「静音 / 正常 / 密文」，但密文那一档只是警告，没有真的去解密。1.13 补上：
+
+```java
+rms < 12000                    → 明文（正常音频不会那么"白"）
+AES 解密成功 且 rms 明显更低    → 密文 → 之后每块先解密再播
+连判 3 块、2 票为准             // 明文块有 1/256 概率恰好通过 PKCS5，单票会被带偏
+```
+
+另外补两个「以前看不见」的量：
+
+* **播放头**（`getPlaybackHeadPosition`）：`write()` 成功只说明 memcpy 成功，
+  播放头才说明声卡真的在消费。写入涨、播放头不动 = 设备独占 / 路由错误。
+* **测音按钮**：播 400ms 1kHz 正弦，绕开 CarLife 数据。听到 → 输出链路没问题，
+  问题在 PCM 数据；听不到 → 别再查数据了，先查音量、蓝牙占用、车机音频通道。
+
+HUD 的音频行现在是：
+
+```
+音频 44100x2x16　块 7157　写 29.4MB　声卡 1234567帧　播放　音量 9/15　扬声器（…）
+　　峰 3120 rms 640 静音 42% → 正常
+```
+
+| 项 | 1.12 | 1.13 |
+| --- | --- | --- |
+| 默认引擎 | media3 | 本地 MediaCodec（按钮切 M3） |
+| 切引擎/回前台 | 黑屏（Format 丢失 + 半帧） | 重放最近 IDR，立刻出画 |
+| m3 追赶判据 | 延迟 − 自学下限（死区内，从不触发） | 时间轴落后量（`lagMs`） |
+| m3 追赶上限 | 1.20x / 1200ms | 2.00x / 700ms |
+| 重连 | 断开后自己重连 | 断开 → 拉起 Car+ → 再连 |
+| PCM 密文 | 只警告 | 自动判定并解密 |
+| 音频诊断 | 写入量 + 体检 | 再加播放头 + 测音按钮 |
+| 自测 | 135 项 | 135 项（本轮改动全在 Android 侧的状态传递） |
+
+## 21. 1.14：黑屏的根在拼帧错位，静音的根在「输出被重路由」
+
+上一轮（1.13）修的是「状态没跟着对象走」，这一轮拿到的日志把两件事钉死了。
+
+### 21.1 决定性证据：解码器起来了，然后<b>一帧都不吐，也不报错</b>
+
+用户切出去再回来，日志是这么一段（00:25:24.5）：
+
+```
+I/DBG: Surface 就绪，启动解码（本地 MediaCodec，当前估 1920x1088）
+I/DEC: 解码线程已启动（1920x1080，等第一个 AU）
+I/DBG: 重放最近的 IDR（203255B）叫醒新解码器
+I/DEC: 带上 SPS/PPS（18B/4B）
+I/DEC: 解码器已启动第 2 次：c2.qti.avc.decoder（硬件硬解）　1920x1080
+        ← 之后整整 8 秒，VIDEO 通道还在进字节，解码器再也没有「输出格式」「第一帧」
+W/DBG: Surface 重建 后 1501ms 仍未出画：IDR 共 6 个，距上一个 698ms
+```
+
+没有异常、没有 `ERROR_CODE`、`write` 也没失败 —— 硬解<b>接受了输入，什么都不吐</b>。
+这种「沉默的坏」在硬解上有两个常见来源：喂进去的码流本身是坏的，或者它挂在一块
+已经作废的 Surface 上。而 203KB 的「IDR」就是第一个线索：正常一帧 10~200KB，
+这个数字说明拼帧器把十几张图攒成了一「帧」。
+
+### 21.2 拼帧为什么会错位：两个错叠加
+
+**错一：块边界被当成了帧边界。** 旧实现靠「这一块的第一个 VCL 是不是 first_mb=0」
+判断新图开始。只要有一块是「上一张图的尾巴 + 下一张图的头」，它就既收不了口、
+又不会切错 —— 于是攒下去，攒到某一块恰好以新图开头才整段吐出去。吐出去的是一坨
+「多张图 + 边界错位」的字节：硬解能接受，但一帧都解不出来。
+
+**错二：跨线程改状态。** `AvcStream.reset()` 是在主线程（`surfaceCreated` /
+`switchEngine`）调的，而 `feed()` 在 VIDEO 通道的读线程上跑。`buf.reset()` 恰好撞上
+`buf.write()` 中间，就会留下「buf 里有数据、`has` 却是 false」的状态 —— **之后每一帧
+都由上一张的尾巴 + 这一张的头拼成，永远好不了**。这就是「切引擎后定住」。
+
+修法是把「帧边界」从块边界里彻底解耦：
+
+```java
+feed(chunk) {
+    if (块本身以新图开头) flushAll();      // 正常路径：立刻收口，不多等一块（省 33ms）
+    buf.write(chunk);
+    split();                              // 在缓冲区里找图起点，把完整的图逐张吐出去
+}
+```
+
+`split()` 只看码流本身：扫 NAL，遇到「VCL 且 first_mb_in_slice == 0」就是一个图起点，
+参数集/SEI 紧贴在图前面时起点算在它们上面（AU 自带 SPS/PPS）。缓冲区开头那截「半张图」
+直接丢掉 —— 半张图喂给硬解不是花屏，而是让它<b>再也不吐帧</b>。
+
+`reset()` 改名 `requestResync()`：只设一个 volatile 标记，真正的清空动作发生在
+`feed()` 里（也就是读线程上），跨线程竞争没有了。
+
+### 21.3 硬解自己会喊救命（三层）
+
+| 层 | 做什么 | 日志 |
+| --- | --- | --- |
+| 记关键帧 | 解码器自己缓存最近一个 IDR，任何一次重建都先喂它 | `重放缓存的关键帧（…B）叫醒解码器` |
+| 看门狗 | 最近 400ms 还在喂帧，却 1.5s 没有一帧出画 → 就地重建 + 重放关键帧 | `解码卡住：1500ms 没有一帧出画（已喂 812 帧…）—— 重建解码器` |
+| 换 Surface | 连续重启还是不出画 → 换一块全新的 SurfaceView（硬解挂在作废的 BufferQueue 上时，重配置同一块队列是没用的） | `换一块新的 SurfaceView 重来：…` |
+
+顺带把切引擎的主线程停顿从 800ms 降到 300ms（`join` 超时），
+media3 那边也加了「推了帧 3 秒不出画 → 自动退回本地」——两条引擎都不会再定死在黑屏上。
+
+### 21.4 声音：数据是有的、声卡也在走，问题在「送到哪儿去了」
+
+日志里的三个数：
+
+```
+I/AUD: AudioTrack 已开：48000Hz 2声道 16bit … 音量 50/160　输出 ?（可用 听筒/扬声器）
+I/AUD: 音频体检：峰 5410 rms 663 静音 61% → 正常　写 2.8MB　声卡 716688 帧　播放
+```
+
+`写 2.8MB / 声卡 716688 帧`（15 秒音频，正好实时）说明**整条软件链路是通的**：
+数据是真的、AudioTrack 在消费。剩下的可能只有三种，1.14 各打一枪：
+
+1. **输出被重路由**：`输出 ?` 表示 `getRoutedDevice()` 给不出设备。车联组件常把手机
+   切进「通话/车载」模式，媒体流被挪到听筒或一条没有实际输出的通路上 —— 播放头照样走，
+   就是没人听得见。→ 现在 `setPreferredDevice(内建扬声器)` 明确钉死，并打出实际设备。
+2. **低延迟通路静音**：`PERFORMANCE_MODE_LOW_LATENCY` 在部分 ROM 上会把轨切到
+   MMAP/无中断通路，「播放头在走、一点声音都没有」。→ 去掉，回到普通通路 + 46ms 缓冲。
+3. **焦点被抢后系统压静音**：日志里两次 `音频焦点变化：丢失`。→ 丢失就立刻重抢
+   （限速 1.2s、上限 5 次），HUD 里直接显示焦点状态。
+
+还有一个容易被忽略的事实：**对端送来的是「音量之后」的音频**（CarLife 抓的是混音输出），
+所以手机媒体音量 31%（50/160）意味着波形只有满量程的三成 —— 车上听着就像没声音。
+现在音量低于 60% 会在日志里直说。
+
+诊断手段也补齐了：
+
+* **测音改走主轨**（插到队列头）：验的不再是「系统输出通不通」，而是<b>我们这条轨</b>；
+* **最近 5 秒窗口体检**：累计值一旦响过一次就永远显示「正常」，窗口才回答「现在有没有声音」；
+* **播放头看门狗**：写入在涨、播放头不动 → 3 个周期后自动重建 AudioTrack；
+* 体检行加了 `欠载 N`（`getUnderrunCount`）和 `系统认为音乐在播 是/否`。
+
+### 21.5 这一轮改了什么
+
+| 项 | 1.13 | 1.14 |
+| --- | --- | --- |
+| 拼帧边界 | 由「块的第一个 VCL」决定 | 由码流里的图起点决定，与块边界无关 |
+| 半帧处理 | 主线程直接 `buf.reset()`（有竞争） | `requestResync()` 标记，读线程执行 |
+| 解码器卡死 | 无感知，黑屏到底 | 1.5s 看门狗 → 重建 + 重放关键帧 |
+| Surface 作废 | 无感知 | 连续 2 次重启无输出 → 换新 SurfaceView |
+| 切引擎停顿 | 主线程最多 800ms | 300ms |
+| m3 定住 | 只能手动切回 | 3 秒不出画自动退回本地 |
+| 音频输出 | 交给系统默认路由 | 钉内建扬声器 + 实际设备进日志 |
+| 音频通路 | LOW_LATENCY（MMAP 可能静音） | 普通通路 |
+| 音频焦点 | 丢了就丢了 | 自动重抢（限速限量） |
+| 音频诊断 | 累计体检 | 累计 + 5 秒窗口 + 欠载 + 播放头看门狗 |
+| 测音 | 独立轨 | 走主轨（队头） |
+| 自测 | 135 项 | 146 项（新增 11 项：块边界解耦 / resync 丢半帧） |
+
+### 21.6 实机验收：看这几行
+
+```
+I/DEC: 解码器已启动第 N 次：c2.qti.avc.decoder（硬件硬解）　1920x1080
+I/DEC: 重放缓存的关键帧（…B）叫醒解码器
+I/DEC: ★ 第一帧已经画到屏幕上          ← 切后台回来 / 切引擎之后必须再出现一次
+I/AVC: 丢掉帧头前的 …B 残余（不是完整图…） ← 出现也正常，说明重新对齐了
+W/DEC: 解码卡住：…                    ← 出现说明看门狗抓到了，紧接着应恢复出画
+W/DBG: 换一块新的 SurfaceView 重来：…   ← 最后的兜底，之后应立刻有画面
+
+I/AUD: 输出钉到内建扬声器（id …）：已生效
+I/AUD: 实际输出设备：扬声器 id …
+I/AUD: 测音结果：声卡走了 … 帧（300ms 应约 14400 帧）→ 播出去了…
+I/AUD: 最近 5 秒：峰 … rms … 静音 …%
+```
+
+## 22. 1.15：别再重建解码器 —— 黑屏的根在「缓存的关键帧本身是坏的」
+
+声音在 1.14 就解决了（`输出钉到内建扬声器` + 去 LOW_LATENCY + 焦点重抢，日志里
+`声卡 716688 帧` 早就说明软件链路是通的）。这一轮只剩画面，而这一轮的日志把病灶钉死了。
+
+### 22.1 决定性对比：同一个「重放关键帧」，一次成、六次全灭
+
+```
+00:55:05.249 I/DEC: 重放缓存的关键帧（8287B）叫醒解码器
+00:55:05.295 I/DEC: 输出格式 1920x1088 crop=1920x1080
+00:55:05.298 I/DEC: ★ 第一帧已经画到屏幕上            ← 成
+
+00:55:11.312 重放缓存的关键帧（192384B）→ 之后：没有输出格式，没有一帧，没有异常
+00:55:12.884 重放缓存的关键帧（191113B）→ 同上
+00:55:14.192 media3 拿的是同一段（M3: 推入 3，出画 0）
+00:55:14.440 换回本地（191113B）→ 同上
+00:55:16.055 / 17.648 / 17.726 又重放三次 → 同上
+```
+
+六次重建里，本地解码换了 5 个实例、media3 换了 1 个、SurfaceView 还换过 1 块，
+**没有任何一次出画**。三条结论只能同时成立：
+
+1. 不是解码器坏了 —— 换个实例还是不出；
+2. 不是 Surface 坏了 —— 换块新的还是不出；
+3. 是**喂进去的字节**坏了，而且每次重建都先喂同一段坏字节。
+
+### 22.2 那段字节为什么坏：`isIdr` 是个太松的判据
+
+`lastIdr` 原来是这么存的：
+
+```java
+if (isIdr(norm)) lastIdr = norm;      // isIdr = 「这段里有没有 type 5」
+```
+
+于是一段「上一张 P 图的尾巴 + 下一张 IDR 的头」也会被当成关键帧缓存起来 —— 它的
+**第一张图是 P 图**。拿它去叫醒新解码器，硬解最先收到的是一张没有参考帧的 P 图：
+不抛异常、不报 `ERROR_CODE`、`write` 也不失败，只是从此**一帧都不吐**。
+每次重建都重放它，于是每次重建都必黑 —— 日志里那六次就是这个循环。
+
+顺带说明为什么 8287B 那次能成：那是会话第一帧，自带 SPS/PPS，是干净的 AU。
+
+### 22.3 三处改动
+
+**① 换 Surface 不再重建解码器。** 切后台、改布局都只是 Surface 被销毁又重建，
+解码器根本没必要死。现在 `surfaceDestroyed` 只做 `detachSurface()`（输出丢在解码器里，
+参考帧和喂帧进度都留着），回来 `setOutputSurface(新 Surface)` 改接一下，
+下一帧解码完就直接出画 —— 不重放、不等 IDR、没有重建，也就不可能再黑。
+
+```java
+// 1.14
+surfaceDestroyed → stopDecoders() → 回来 startDecoder() → 重放旧关键帧 → 黑
+// 1.15
+surfaceDestroyed → detachSurface() → 回来 attachSurface() → 下一帧直接出画
+```
+
+**② 缓存的关键帧必须是「以 IDR 开头」的干净 AU。** 判据从「里面含 IDR」换成
+「第一个 VCL NAL 就是 IDR」，并且缓存时自动补上 SPS/PPS 前缀（换引擎后另一套 csd 靠不住）。
+
+**③ 新解码器起步加闸门。** `openNow()` 之后 `needKey = true`，`submit()` 里
+非关键帧一律不进解码器（计数、打日志，不喂）。加上 `AvcStream.awaitKeyframe()` 在拼帧层
+再拦一道：换解码器时先把缓存扔掉，只等对端下一个 IDR（CarLife 大约 1~2 秒一个）。
+多等 1 秒，换的是「不会把硬解喂死」。
+
+### 22.4 黑屏自救阶梯
+
+1.14 的问题是「黑了就一直重建」，每次重建都重放同一段可疑字节。现在按阶梯来，
+**每一级只换一个变量**：
+
+| 级 | 动作 | 日志 |
+| --- | --- | --- |
+| 0 | 正常 | — |
+| 1 | 扔掉缓存的关键帧 + 重新对齐 + 闸门只放行 IDR | `自救 1/2：扔掉缓存的关键帧…` |
+| 2 | 换一块全新的 SurfaceView（渲染队列作废时唯一有效的手段） | `换一块新的 SurfaceView 重来` |
+
+各级都失败就老实写着「等关键帧」，不再假装在救。
+
+### 22.5 其他
+
+* 看门狗判据从「最近有帧入队」改成「最近真的喂进解码器」（`lastFedAt`）：
+  闸门关着等 IDR 时队列里一堆 P 帧在被丢掉，按入队时间判会把解码器翻来覆去重建，
+  正好和「等一个新 IDR」打架；
+* 重建时清空帧队列 —— 里面全是没参考帧的 P 帧，喂了只会添乱；
+* `Surface 销毁` 时不再压住 VIDEO 的 ACK：压住只会让对端攒一大坨，回来一次灌下来，
+  那种突发正是拼帧错位的温床。现在流不断，回来就是「活着」。
+
+### 22.6 这一轮改了什么
+
+| 项 | 1.14 | 1.15 |
+| --- | --- | --- |
+| 切后台回来 | 杀解码器 → 重建 → 重放旧帧 | `setOutputSurface` 改接，解码器不停 |
+| 关键帧缓存判据 | 里面含 IDR | 第一个 VCL 就是 IDR + 自带 SPS/PPS |
+| 缓存不合格时 | 照样重放 | 丢掉，等对端新的 |
+| 新解码器起步 | 队列里剩什么喂什么 | 闸门：非关键帧不进解码器 |
+| 重放失败之后 | 无限重放同一段 | 阶梯自救（换关键帧 → 换 Surface） |
+| 看门狗判据 | 最近有帧入队 | 最近真的喂进解码器 |
+| 重建时帧队列 | 保留 | 清空 |
+| Surface 销毁 | 压住 VIDEO ACK | 不压，流不断 |
+| 日志 | 「重放最近的 IDR（…B）」 | 加 `NAL 类型／几张图`，一眼看出是不是拼错了 |
+| 自测 | 146 项 | 168 项（新增 22 项：关键帧判据 / 闸门 / 缓存卫生） |
+
+### 22.7 实机验收：看这几行
+
+```
+I/DEC: 解码器一直没停：输出已改接到新 Surface（不重建、不重放、不等 IDR）  ← 切后台回来应有的
+I/DEC: ★ 第一帧已经画到屏幕上                                            ← 应该出现第二次
+I/DEC: 解码器已启动第 N 次：c2.qti.avc.decoder（硬件硬解）…（只放行关键帧，P 帧在闸门外丢掉）
+I/DEC: 首个关键帧已进解码器（…B，7,8,5（3 个 NAL／1 张图），此前丢掉 N 帧）
+I/DEC: 重放缓存的关键帧（…B，7,8,5（3 个 NAL／1 张图））叫醒解码器
+W/DEC: 缓存的关键帧不合格（不是以 IDR 开头，…）→ 丢掉，等对端新的
+W/DBG: 自救 1/2：扔掉缓存的关键帧 + 重新对齐，只等对端新的 IDR
+```
+
+**如果还是黑**，看 `首个关键帧已进解码器（…B，…（N 个 NAL／M 张图））` 这一行：
+`M` 大于 1 就说明那段字节确实是多张图拼出来的，问题还在拼帧；`M` 等于 1 却仍不出画，
+那就是这段 H.264 本身硬解不吃，得换一条路（比如把这段存下来离线验）。
+
+## 23. 1.16：四条现象拼在一起，本地解码的死因是「喂进去的关键帧没有参数集」
+
+用户这次给了四份日志 + 一条音频问题，刚好把四个组合都覆盖了：
+
+| # | 场景 | 结果 | 日志里的关键行 |
+| --- | --- | --- | --- |
+| 1 | 本地解码 · 切出去回来 | 异常（黑） | `01:37:45.332 Surface 没了：保持运行…` → `01:37:45.400 取输出缓冲失败 (Released state)` → 之后 12 次重建全灭 |
+| 2 | media3 · 切出去回来 | 正常 | —（m3 本来就 stop + 重建，这条路是通的） |
+| 3 | 本地 → media3 | 异常 | `01:37:24.422 解码引擎 → 本地 MediaCodec`，随后喂 185527B 裸 IDR，一帧不出 |
+| 4 | media3 → 本地 | 异常 | 同上，同一个死法 |
+| 5 | 启动后自动播放音乐 | 失效，手动播正常 | `01:38:02.501 AudioTrack 已开 … 焦点 已拿到`（会话都还没建就先抢了焦点） |
+
+### 23.1 决定性对比：成功的只有一种字节，失败的是另一种
+
+把整份日志里「喂进解码器的关键帧」和「有没有出画」对上，规律干净得不像巧合：
+
+```
+成功  01:37:38.777  首个关键帧（8252B，7,8,5（3 个 NAL／1 张图）） → 输出格式 → ★ 第一帧
+成功  01:38:06.226  首个关键帧（8287B，7,8,5（3 个 NAL／1 张图）） → 输出格式 → ★ 第一帧
+失败  01:37:24.464  首个关键帧（185527B，5（1 个 NAL／1 张图））     → 什么都没有
+失败  01:37:34.496  首个关键帧（44324B， 5（1 个 NAL／1 张图））     → 什么都没有
+失败  01:37:46.168  首个关键帧（182181B，5（1 个 NAL／1 张图））     → 什么都没有
+失败  01:37:49.178  首个关键帧（182809B，5（1 个 NAL／1 张图））     → 什么都没有
+失败  01:37:50.754/52.191/54.277/55.816/57.473/59.021/59.131 …
+                    全是「只有 5」的单个 NAL                          → 一个都没出
+```
+
+**出画的每一次，AU 都自带 SPS+PPS；没出画的每一次，AU 都只有一张裸 IDR。**
+原因也清楚：对端只在「视频初始化后的第一帧」把参数集塞在流里，之后每个 IDR 都是裸的
+type 5 —— 那是给「已经在跑的解码器」续参考帧用的，不是给新解码器的起步帧。
+而 1.15 每次重建/换引擎都重放这种裸 IDR，于是每次都黑，重建十二次就黑十二次。
+这就是「切出去回来」「切引擎」三个组合同一个病的根。
+
+顺带说明 m3 为什么看着「更耐」：media3 在 `start()` 时会把 csd-0/csd-1 交给解码器，
+第一帧裸 IDR 也常常吃得下；而我们的手写路径每次都自己新建 MediaCodec + 重放，
+踩的是同一个坑，只是更频繁。
+
+### 23.2 修法一：叫醒解码器的关键帧，一律自带 SPS/PPS
+
+`AvcStream.prependParams(au, sps, pps)`：AU 里没有参数集就在最前面补一对（SPS 在前、
+PPS 在后；重复一个 SPS 是合法的，顺序颠倒不是）。三个落点都用它：
+
+* `AvcStream.rememberKey()` —— 缓存关键帧时补；
+* `AvcStream.keyWithParams()` —— 界面层重放时再补一次（参数集可能比帧晚到）；
+* `H264Decoder.feed()` / `kick()` —— 解码器自己那份缓存也补。
+
+于是「重放最近的关键帧」这行日志会从 `5（1 个 NAL／1 张图）` 变成
+`7,8,5（3 个 NAL／1 张图）` —— 和历史上唯一成功的那两次同一种字节。**这一行就是验收点。**
+
+### 23.3 修法二：不再指望「解码器活着换 Surface」
+
+1.15 的思路是 `setOutputSurface` 改接，理论更省，但真机上 Surface 一销毁 Codec2 组件
+本身就进了终态：
+
+```
+01:37:45.332 I/DEC: Surface 没了：解码器保持运行（不重建），输出先丢弃，回来直接改接
+01:37:45.400 E/DEC: 取输出缓冲失败（重建解码器）(IllegalStateException: Invalid to call at
+                    Released state; only valid in executing state)
+01:37:45.420 W/DEC: 解码器 stop 失败（多半已进入错误态）
+```
+
+现在老实收尾：`onSurfaceGone()` → `stop()`，回来重建 + 重放**带参数集**的关键帧。
+另外补了两处生命周期卫生：
+
+* **线程代际（gen）**：`start()`/`stop()` 都 `gen++`，解码线程只认自己那一代。
+  以前 `stop()` 的 join 只给 300ms，卡在 configure 里就超时，于是 `stop()` 在主线程
+  把 codec 还给系统 —— 而解码线程还在 `dequeueOutputBuffer` 里，下一次调用就抛上面
+  那条 `Released state`；它自己再重建一个，同一块 Surface 上就有两根线程各解一半帧。
+  现在线程没退出就**不还**，交给它自己收尾。
+* **重建退避**：连续失败超过 5 次，重建间隔压到 3 秒。1.15 是 15 秒建 12 个解码器 ——
+  那种频率除了耗硬解实例池，没有任何好处。
+
+### 23.4 修法三：自救阶梯最后一级改成换 media3
+
+原来是「换 SurfaceView」，实机证明没用（换块新 Surface 也黑）。现在：
+
+| 级 | 动作 | 依据 |
+| --- | --- | --- |
+| 1 | 扔掉缓存关键帧 + 重新对齐，只等对端新的 IDR | 缓存可能是坏的 |
+| 2 | 换一块全新 SurfaceView | 渲染队列作废 |
+| 3 | **换 media3 接手** | 用户实测「m3 切出去回来正常」，它是被验证能走的路 |
+
+三级走完最多 4.5 秒，一定有画面（m3 要是也不行，日志会直说）。本地引擎仍是默认
+（用户之前要求「默认本地」），但它再也卡不死在黑屏上了。
+
+### 23.5 m3 慢半拍的真正原因：调速一次都没生效过
+
+日志里每秒几十条：
+
+```
+W/M3: 设置播放速度 1.2828571 失败：java.lang.IllegalStateException:
+      Player is accessed on the wrong thread.
+      Current thread: 'ExoPlayer:Playback'   Expected thread: 'main'
+```
+
+`setSpeedSink` 是从 `onFrameAboutToBeRendered` 里调的，那跑在 ExoPlayer 的播放线程上，
+而 `Player` 只允许在创建它的线程（主线程）访问 —— 于是「按时间轴落后量加速追平」这套
+从 1.12 起写的逻辑，**一次都没真正执行过**，m3 一直比本地多那几十毫秒就来自这里。
+现在投递到 `player.getApplicationLooper()`，并合并连发（播放线程每帧都可能改一次，
+只有最新值有意义）。修完 m3 的追赶才真正开始工作。
+
+### 23.6 自动播放音乐失效：我们在会话建立前就把焦点抢走了
+
+```
+01:38:02.294 AUD: 音频输出线程已启动（等 MEDIA 的参数帧 0x30001…）
+01:38:02.501 AUD: AudioTrack 已开 … 焦点 已拿到        ← 这时候还没连上 CarLife
+01:38:06.207 首个视频块（会话这才开始）
+```
+
+`AUDIOFOCUS_GAIN` 是在开轨那一刻就拿的，而开轨早于会话建立、更早于车机那边「连上自动
+播放音乐」。别的应用一旦看到焦点被别人永久持有，自动播放就被按停在暂停态 —— 手动点
+播放才恢复（它会把焦点抢回去，日志里 `焦点被抢，重新申请焦点` 就是这么来的），
+而 1.14 的「丢焦点就重抢，1.2 秒一次、最多 5 次」又和它来回打架。
+
+现在的策略：
+
+* **焦点延后到「真的收到有声的 PCM」再申请**（`maybeFocus`）；
+* 一直只有静音块时，收数据满 8 秒也会把焦点要下来（防 ROM「没焦点就压静音」）；
+* **永久丢失（LOSS）就老实让出去**，不再自动重抢 —— 让别人的音乐正常播；
+* 短暂的 `LOSS_TRANSIENT / CAN_DUCK` 不管：系统会自动还回来；
+* 抢不到也不硬撑：8 秒一次、一轮会话最多 3 次，HUD 里直接写焦点状态。
+
+### 23.7 这一轮改了什么
+
+| 项 | 1.15 | 1.16 |
+| --- | --- | --- |
+| 重放/叫醒用的关键帧 | 裸 IDR（`5`） | 自动补 SPS+PPS（`7,8,5`），三处落点统一 |
+| 切后台回来（本地） | `setOutputSurface` 改接（真机必死） | `stop()` 收尾 + 重建 + 带参数集重放 |
+| `stop()` 与解码线程 | join 超时就主线程释放 → `Released state` | 线程代际隔离，线程没退就不还 |
+| 重建频率 | 15 秒 12 次 | 连败 5 次后退避到 3 秒一次 |
+| 黑屏自救第 3 级 | 换 SurfaceView（无效） | 换 media3（实机验证可用） |
+| m3 调速 | 播放线程上调 Player，全部失败 | 投 main looper，合并连发 |
+| 音频焦点 | 开轨就抢、丢了必抢 | 有声才抢、永久丢失就让出去 |
+| 自测 | 168 项 | 180 项（新增 12 项：参数集前缀 / 顺序 / 幂等 / keyWithParams） |
+
+### 23.8 实机验收：看这几行
+
+```
+I/DBG: 重放最近的关键帧（…B，7,8,5（3 个 NAL／1 张图））叫醒新解码器   ← 必须是 7,8,5
+I/DEC: 首个关键帧已进解码器（…B，7,8,5（3 个 NAL／1 张图），此前丢掉 N 帧）
+I/DEC: 输出格式 1920x1088 crop=1920x1080
+I/DEC: ★ 第一帧已经画到屏幕上                                        ← 切回来之后应再出现
+
+I/M3: 播放速度 1.12x（时间轴落后 …ms…）        ← 正常出现，且不再有 wrong thread 的 W/M3
+W/DBG: 本地解码连续不出画，换 media3 接手：…   ← 只有真救不回来时才会看到
+
+I/AUD: 收到有声的 PCM，这才申请焦点（第 1 次）
+I/AUD: 焦点被别人拿走：先让出去（这样别的音乐应用才能正常播）
+```
+
+**如果本地切回来还是黑**，就看那一行 `首个关键帧已进解码器（…，???（N 个 NAL／M 张图））`：
+
+* `7,8,5` 却仍不出画 → 参数集前缀不是病因，那段 H.264 本身硬解不吃（下一步该拿这段
+  码流离线验，或者直接默认 m3）；
+* 还是 `5` → 说明补参数集那条路没走到（`sps/pps` 为 null），看 `带上 SPS/PPS` 那行有没有。
+
+## 24. 1.17：裸 IDR 不只毁重放；切 M3 立刻回落是计时器跨了会话；自动播放被我们自己的焦点打断
+
+三份日志各自钉死一件事，没有一条是靠猜的。
+
+### 24.1 「裸 IDR」不只毁重放 —— 它毁的是每一条通路
+
+1.16 把参数集补在了「缓存/重放」这条路（`rememberKey` / `keyWithParams` / `kick`）。
+日志说明**另外两条路还是裸的**，而且它们才是日常起播的路径：
+
+```
+02:03:55.007 I/AVC: 等到关键帧了（189532B，其间丢掉 57 帧），开始重新喂解码器
+02:03:55.010 I/DEC: 首个关键帧已进解码器（189532B，5（1 个 NAL／1 张图））   ← 裸 IDR，过了闸门
+02:03:55.012 W/DEC: 解码卡住：2488ms 没有一帧出画（已喂 1 帧，已出 0）      ← 一帧都不吐
+02:03:55.050 I/DEC: 解码器已启动第 5 次
+02:03:55.055 I/DEC: 首个关键帧已进解码器（189562B，7,8,5（3 个 NAL／1 张图））
+02:03:55.068 I/DEC: ★ 第一帧已经画到屏幕上                                 ← 补上参数集立刻出画
+```
+
+media3 那边是同一个死法，只是日志更简短：
+
+```
+02:03:59.035 I/M3: ★ 第一帧进队列（188880B，IDR=true，PTS=0）
+            → 之后 6 秒推入 81 帧、出画 0
+02:04:04.936 W/DBG: media3 失败，自动退回本地解码：…（推入 81，出画 0）
+```
+
+所以补参数集这件事**必须做在两条通路唯一共同的上游**：`AvcStream.emitOne()`。
+现在只要一张图是「以 IDR 开头」，出闸时一律带上 SPS+PPS（幂等，本来就有就不重复塞）。
+于是本地解码器、media3、重放缓存、`keyWithParams()` 拿到的都是同一种自洽的 AU。
+
+> 代价：每个 IDR 多 22B，1~2 秒一次，完全可以忽略。
+> 顺带一个好处：`首个关键帧已进解码器（…，???）` 这一行从此永远该是 `7,8,5` —— 它变成了自检。
+
+### 24.2 「本地切 M3 立刻被弹回本地」：计时器跨了会话
+
+```
+02:04:29.759 I/DBG: 解码引擎 → media3/ExoPlayer
+02:04:29.948 I/M3: ★ 第一帧进队列（185653B，IDR=true，PTS=0）
+02:04:29.964 W/DBG: media3 失败，自动退回本地解码：media3 3 秒没有新帧上屏（推入 2，出画 0）
+```
+
+切过来才 **205ms**，却被判「3 秒没出画」。原因是那个 `m3StuckSince` 属于**上一次**
+m3 会话（停在 02:04:12 附近），中点一算就超时；中间的 `rendered/pushed` 计数也是旧的。
+
+修法两处：
+
+* `M3Decoder.startedAt()` 标识会话，统计循环发现会话变了就把三个计数与计时器全部归零；
+* 只有「真的推过帧（`mp > 0`）且关键帧闸门已经打开」才判 stuck —— 还在等 IDR 的时候
+  根本没字节到 m3 手上，判它卡住毫无意义（那种情况归 `watchFirstFrame` 的阶梯管）。
+
+### 24.3 「连上自动播放，播了一下就停」：是我们把车机自己的音乐按停了
+
+日志里最刺眼的是两个**一动不动**的数字：
+
+```
+02:03:47.171 I/AUD: …　写 616KB　声卡 157696 帧　播放
+02:04:32.668 I/AUD: …　写 616KB　声卡 157696 帧　播放      ← 45 秒，一个字节没变
+02:03:47.171 I/AUD: 最近 5 秒：峰 0 rms 0 静音 100% → 无采样
+```
+
+616KB ≈ 3.5 秒音频。也就是说：**连上后音乐播了约 3.5 秒，对端就再没发过一个字节**。
+这不是播放器的问题，是 MEDIA 通道断了。
+
+1.16 的焦策略正是元凶 —— `maybeFocus()`：「收到有声的 PCM 就申请焦点」，
+而且等满 8 秒还没声时**无条件**申请。车联场景下声音的主体是车机那边的播放器：
+
+```
+车机自动播放 → 我们收到有声 PCM（3.5 秒）→ 我们申请 AUDIOFOCUS_GAIN
+             → 车机播放器收到 AUDIOFOCUS_LOSS → 暂停 → MEDIA 通道静默
+```
+
+1.14 是「开轨就抢」（那时音乐还没开始，抢了也没人被打断，所以声音是好的）；
+1.16 改成「中途抢」，正好卡在音乐刚响的那一刻 —— 这就是「播了一下就停」。
+
+1.17 的策略：**默认一个音频焦点都不申请**。
+
+* 我们只是把车机送来的混音转放出去，抢焦点除了打断别人没有收益；
+* HUD 增加「要焦点」按钮，只在「数据是好的、声卡也在走、就是听不见」时手动点一次
+  —— 专治那种「没焦点就把媒体压静音」的 ROM；
+* 新增告警把方向分开：`MEDIA 通道已经 N 秒没有新 PCM（写入量停在 …）：是对端停了，
+  不是我们播不出声`。以后再遇到「没声音」，第一眼就知道该查哪边。
+
+### 24.4 这一轮改了什么
+
+| 项 | 1.16 | 1.17 |
+| --- | --- | --- |
+| 关键帧参数集 | 只补「缓存/重放」那条路 | 补在 `AvcStream.emitOne`：每条通路都拿到 `7,8,5` |
+| 闸门放行的第一帧 | 裸 IDR（一帧不出） | 自带 SPS/PPS |
+| media3 队列首帧 | 裸 IDR（推入 81 出画 0） | 自带 SPS/PPS |
+| m3 3 秒兜底计时 | 跨会话复用（切过来 205ms 就判死） | 按 `startedAt()` 分会话归零 |
+| m3 判 stuck 的条件 | 无条件 | `pushed > 0` 且闸门已开 |
+| 音频焦点 | 收到有声 PCM 就抢（8 秒后无条件） | 默认不抢；HUD「要焦点」手动 |
+| 「没声音」定位 | 靠体检数字自己看 | 新增「对端不再发 PCM」的明确告警 |
+| 自测 | 180 项 | 187 项（新增 [16] 7 项：每张 IDR 自带参数集 / 幂等 / P 帧不多一个字节） |
+
+### 24.5 实机验收：三行就够
+
+```
+I/AVC: 等到关键帧了（…B，其间丢掉 N 帧），开始重新喂解码器
+I/DEC: 首个关键帧已进解码器（…B，7,8,5（3 个 NAL／1 张图））      ← 必须是 7,8,5
+I/DEC: ★ 第一帧已经画到屏幕上
+
+I/M3: ★ 第一帧进队列（…B，IDR=true，PTS=0）                      ← 之后应出现出画延迟
+I/M3: 出画延迟 …ms（帧到达→上屏）                                  ← 不再出现「推入 N 出画 0」
+（不应该再看到）W/DBG: media3 失败，自动退回本地解码
+
+I/AUD: 音频体检：…　写 …KB　声卡 … 帧
+（不该再看到）W/AUD: MEDIA 通道已经 N 秒没有新 PCM
+（不该再看到）I/AUD: 音频焦点变化：丢失 / 手动申请音频焦点
+```
+
+如果画面还是偶发黑，看 `首个关键帧已进解码器（…，???）`：
+`7,8,5` 仍不出画 → 这段码流本身硬解不吃（下一步该离线验流）；
+不是 `7,8,5` → 说明 `sps/pps` 那一刻还没解析出来，把这行日志发我即可。
+
+---
+
+## 25. 1.28：targetSdk 36、真 M3 控件，以及「切回来画面卡住」
+
+这一版没有新的解码问题，八项全是「界面该像个正经应用」+ 一个真 bug。
+先把那个 bug 说了。
+
+### 25.1 「从其他 APP 切回去，画面卡住」—— 对端在送，我们没画
+
+用户给的日志只有三行有效：
+
+```
+I/DEC: ★ first frame drawn                          ← 首帧正常
+D/CCodec: Video size unknown, touch input ignored until SPS/PPS arrives
+I/TTS: TTS channel has 0 bytes
+```
+
+`Video size unknown` 不是黑屏的原因本身，但它暴露了一件事：我们认定「视频尺寸已知」
+的唯一途径是**码流里带 SPS**。而 SPS 只在一段码流的开头出现一次 —— Car+ 那边一直
+在推持续码流，`onResume` 不重连，就再也不会有 SPS 过来。于是：
+
+* `videoKnown` 一直是 `false` → 触摸换算没有基准 → 手指划过没反应；
+* 更糟的是 `rebuildSurface` 之后没有任何判断依据，只能等 `watchFirstFrame` 的阶梯超时。
+
+第一处修法：**尺寸从解码器回传，而不是从码流猜**。`M3Decoder.Listener` 新增
+`onVideoSize(int,int)`，在 `onVideoSizeChanged(VideoSize)` 里回调，`DbgActivity`
+拿到就 `videoKnown = true` 并顺手 `prefs.setLastCast(w,h)`（正好也是需求 6）。
+
+但「尺寸已知」只解决触摸。真正的「卡住」需要判据。原来只有 `watchFirstFrame`
+（首帧永远不来时才动），回前台卡住是**首帧早就来过**的情形，它管不到。新加一个巡检：
+
+```java
+// onResume 之后 1.5 秒看一次
+long r0 = renderedTotal();
+int  c0 = chunkSeen;
+boolean sessionChanged = m3.startedAt() != session0;   // Surface 重建/换播放器 → 基线作废
+// 对端仍送帧（chunkSeen 增长 ≥ 3）但出画数不涨 → 这条链路已经哑了
+if (!sessionChanged && chunkSeen - c0 >= 3 && renderedTotal() == r0) restartVideo("resume");
+```
+
+`session0` 那行是必须的。第一版没它，结果每次切回来都误判 —— 因为巡检期间正好
+发生了 Surface 重建，`renderedTotal()` 是从新的解码器起算的，跟旧基线比永远是
+「没出画」。这种「基线跨会话复用」的坑 1.17 已经踩过一次（m3 的 3 秒兜底计时），
+同样的错不该犯第二遍。
+
+`restartVideo(why)` 把该做的四件事按顺序排好，别漏：
+
+```
+stopDecoders() → requestResync() + clearIdr() + awaitKeyframe()
+→ 没有有效 Surface ? rebuildSurface : (showCurtain() + startDecoder(h,false) + watchFirstFrame)
+```
+
+日志里出现 `W/CAST: Picture frozen after returning to the foreground` 就是走了这条路。
+
+### 25.2 targetSdk 36 带来的两笔账
+
+**账一：edge-to-edge 变成强制的。** `setStatusBarColor` / `setNavigationBarColor`
+从 API 35 起对 targetSdk 35+ 就是 no-op，36 上更彻底。窗口默认铺满全屏，状态栏底下
+就是你的内容。所以：
+
+* `getWindow().setDecorFitsSystemWindows(false)` 显式声明「我自己管」；
+* 首页和设置页构造时调 `Ui.padForSystemBars(this)`，把 `systemBars | displayCutout`
+  的 inset **加到**现有 padding 上（不是覆盖 —— 这些页面本来就有 padding）；
+* 投屏页不处理：`SurfaceView` 的像素不在窗口合成里，铺满就对了。
+
+顺手把 `FLAG_FULLSCREEN` 删了。在强制 edge-to-edge 下它是多余的，而且会跟
+`WindowInsets` 打架，导致 inset 永远是 0。
+
+**账二：返回键不再走 `onBackPressed`。** targetSdk 33+ 且清单里
+`android:enableOnBackInvokedCallback="true"` 时，系统只认 `OnBackInvokedDispatcher`，
+`onBackPressed()` 一次都不会被调用 —— 这个不写清单就是默认 `true`，很多人以为
+「没改过所以还是老路径」，实际从 33 起就已经是新的了。
+
+```java
+if (Build.VERSION.SDK_INT >= 34) {          // 有 onBackProgressed，能跟手
+    getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+        PRIORITY_DEFAULT, (OnBackAnimationCallback) new OnBackAnimationCallback() {
+            public void onBackStarted(BackEvent e)            { beginBackSwipe(e); }
+            public void onBackProgressed(BackEvent e)         { progressBackSwipe(e); }
+            public void onBackCancelled()                     { endBackSwipe(false); }
+            public void onBackInvoked()                       { endBackSwipe(true); }
+        });
+} else {                                    // 33：只有 invoked，做个淡出
+    dispatcher.registerOnBackInvokedCallback(PRIORITY_DEFAULT, this::handleBack);
+}
+```
+
+跟手参数（`p` 是 0→1 的进度，`BackEvent.getProgress()`）：
+
+| 量 | 公式 | 依据 |
+| --- | --- | --- |
+| 缩放 | `1 - 0.06p` | 系统给「页面退到后面」的量级就是几百分点，多了像弹窗 |
+| 位移 | `dir * 28dp * p` | 跟手方向由 `getSwipeEdge()` 决定（0=左缘，1=右缘） |
+| 变暗 | `alpha = 1 - 0.25p` | 深色界面下压暗比缩放更明显，两个一起用刚好 |
+
+取消时 180ms 回弹，曲线 `cubic-bezier(0.2, 0, 0, 1)`（M3 的标准缓动）。
+**首页不做跟手** —— 首页返回等于退出应用，系统自己有关闭动画，我们再叠一层就是双重动效。
+
+### 25.3 返回弹层：去掉小字，退出就是退出
+
+原来每项底下都有一行说明，用户明确不要。改成和「比例提示」同款的 `Ui.actions(...)`：
+
+```java
+Ui.actions(this, "投屏中", null,
+        new String[]{"重连", "退出", "继续投屏"},
+        new Runnable[]{this::reconnect, this::quit, () -> { }}, 2);
+```
+
+`body` 传 `null` 就不画正文。`primaryIndex=2` 让「继续投屏」拿到主色 —— 破坏性操作
+（退出）不该是默认焦点。
+
+`quit()` 原来是 `finish()`，1.28 起 `finishAndRemoveTask()`：`finish()` 只销毁 Activity，
+任务栈里还会留一张卡，用户从最近任务切回来看到的是个空壳。加 500ms 兜底是因为
+`lk.disconnect()` 要等对端收尾，个别 ROM 上能拖一秒以上 —— 用户已经按了返回，
+界面不该吊在那儿等：
+
+```java
+ui.postDelayed(() -> { if (!isFinishing()) finishAndRemoveTask(); }, 500);
+```
+
+剩下的交给 `onDestroy` 里的 `link.stop()`（进程退出时 socket 一定会关，只是少一次
+「礼貌的半关」）。
+
+### 25.4 「互联通道音频」提示：一个计数器就够了
+
+原理很直接：如果声音是**手机本地播放**的，那我们这条 MEDIA 通道上就不该有 PCM。
+反过来，只要 `bytesIn` 在涨，就说明音频被 Car+ 塞进了互联通道 —— 传过来再由我们
+二次解码，音质必然不如手机直接出声。
+
+`bytesIn()` 只统计 MEDIA 通道的 `0x30006` PCM 负载（不含头、不含其他通道），
+阈值取 **64KB ≈ 2 秒**：太短会被握手/试音误触发，太长用户已经听出不对了才提示。
+
+```
+每 500ms（stats Runnable 里）：bytesIn() >= 64KB && !hideAudioHint && resumed && page==CAST
+  → pendingAudioWarn（等当前对话框关掉再弹，避免叠窗）
+  → 弹一次，saidAudioWarn=true
+```
+
+「不再提醒」落 `Prefs.hideAudioHint`，设置页也有对应开关（`audioRow`），
+用户可以自己关掉再打开 —— 只给一次性弹窗、不给撤销入口是不礼貌的。
+
+文案直说结论，不解释协议：**「声音正在经互联通道传输，由本机二次解码。到 Car+ 里
+关掉『互联通道音频』，改用手机直接出声，音质会更好。」**
+
+### 25.5 手写 M3 控件：本包没有 `res/`
+
+这个工程从头到尾没有 `res/` 目录（`aapt2` 只吃 manifest 和 `--min-api`），
+所以 `MaterialSwitch` / `MaterialAutoCompleteTextView` 一个都用不上。1.27 的开关是
+拿 `android.widget.Switch` 凑的，长得像 Holo。1.28 全部手绘：
+
+**`M3Switch`（新文件）** —— `View` 子类，几何按 M3 规范：
+
+| 状态 | 轨道 | 拇指 |
+| --- | --- | --- |
+| 关 | 52×32dp，`surface-container-highest` 填充 + 2dp `outline` 描边 | 16dp，`outline` 色，左边距 8dp |
+| 开 | 52×32dp，`primary` 填充，无描边 | 24dp，`on-primary` 色，右边距 4dp |
+
+动画 180ms `cubic-bezier(0.2,0,0,1)`，颜色用 `ArgbEvaluator` 插值。
+一个细节：`getWidth() == 0` 时（还没 layout）`setChecked` 直接到位、不播动画，
+否则列表刚建好会看到一排开关从关弹到开。无障碍上 `className` 报成
+`android.widget.Switch` 并设 `checkable`/`checked`，读屏软件才不会念成「按钮」。
+
+**下拉框** —— `Ui.dropdown(anchor, items, select, pick)` 返回一个 `PopupWindow`：
+宽度跟锚点行**等宽**、`surface-container` 底 + 16dp 圆角 + elevation、行高 48dp、
+选中项右侧打勾、下方放不下自动上翻（`showAsDropDown` 自己会算，但得传对 anchor 的
+y 偏移）。设置页的「方向 / 适配 / 解码」三项和首页的两项都换成它，底部弹层
+（`Ui.sheet`）整个删掉了。
+
+选项名顺手把取舍写进去，别让用户猜：**「本地解码（低延迟，偶尔不顺）」** /
+**「media3（更稳，延迟略高）」**。
+
+### 25.6 首页那行分辨率
+
+两个问题一起改：
+
+* **写的是「车机屏」，实际是手机屏** —— 我们解码的是 Car+ 从手机抓的画面，尺寸就是
+  手机屏幕尺寸，跟车机没关系。改叫「手机屏幕」。
+* **「上次」要能看出来** —— 断开状态下显示上一次连接的分辨率，但要让人知道那是历史值。
+  值文字用 `Ui.DIM`（暗一档）而不是正文色，后缀标 `· 上次`：
+
+  `castResText()` 在实时值拿不到时回退 `prefs.lastCastW/H` →
+  `"1920×1080 · 16:9 · 上次"`。`setLastCast` 在两处 `videoKnown = true` 之后调用，
+  一处是 SPS 解析出来，一处是 25.1 新加的 `onVideoSize` 回调。
+
+### 25.7 日志里的中文（第二遍）
+
+1.27 已经把日志**正文**英文化了，但漏了三类：
+
+| 漏的地方 | 例子 | 现在 |
+| --- | --- | --- |
+| 实参 | `enterCast("首帧")`、`disconnect("退出")`、`setFit(v, "设置页")` | `"first frame"` / `"quit"` / `"settings"`（18 处） |
+| 崩溃报告字段 | `时间:` `线程:` `设备:` `构建:` | `time` / `thread` / `device` / `build` |
+| 诊断文本 | `定长 1024B，前两字节在变 → 像裸 PCM 包` | `fixed length 1024B, first 2 bytes vary -> looks like raw PCM packets` |
+
+诊断文本散在 `NavAudio` / `TtsStat` / `WatchGate` / `PcmProbe` / `CarlifeAudio` /
+`CarlifePlusLink` 里，加上自测里 16 处断言文本 —— 断言是比对字符串的，文本一改
+自测就红，所以必须同步。这一轮扫完 `AppLog` 全链路，中文 0 条，自测 **266 项全绿**。
+
+> 保留中文的只有**用户可见文案**（界面、对话框、提示）。日志是给排障用的，
+> 混两种语言在 `adb logcat` 里查起来很费劲。
+
+### 25.8 这一轮改了什么
+
+| 项 | 1.27 | 1.28 |
+| --- | --- | --- |
+| minSdk / targetSdk | 29 / 35 | **33 / 36** |
+| 返回键 | `onBackPressed()` | `OnBackInvokedDispatcher`，14+ 跟手 |
+| 返回弹层 | 底部弹层，每项带小字 | M3 对话框，无正文，破坏性操作不占主位 |
+| 退出应用 | `finish()` | `finishAndRemoveTask()` + 500ms 兜底 |
+| 视频尺寸 | 只从码流 SPS 读 | 加 `onVideoSize` 回调（解码器报真实尺寸） |
+| 回前台卡住 | 无判据 | 巡检：对端在送 + 不出画 → `restartVideo` |
+| 音频提示 | 无 | `bytesIn ≥ 64KB` 触发，可「不再提醒」 |
+| 设置项控件 | 底部弹层 | M3 exposed dropdown |
+| 开关 | `android.widget.Switch` | 手绘 `M3Switch`（52×32，M3 几何） |
+| 强调色 | 固定 `#ADC6FF` | API 31+ 动态取色（`system_accent1_*`） |
+| 首页标签 | 「车机屏」 | 「手机屏幕」 |
+| 上次分辨率 | 不显示 | 暗色显示 `… · 上次` |
+| 日志中文 | 有残留 | 0 条（含崩溃报告、自测断言） |
+| 自测 | 187 项 | **266 项** |
+
+动态取色只替换 `primary` 一族（20/30/80/90 四档），中性色仍用手调的 —— 系统的
+neutral 档位跨度太大，凑不出 M3 那种 `surface / surface-container-low / -high /
+-highest` 的细腻阶梯，硬套会一片糊。
+
+### 25.9 实机验收
+
+八项都要真机过一遍，尤其第 3、4、6 项：
+
+```
+① 投屏中按返回 → 对话框只有三个选项、没有小字；点「退出」→ 最近任务里没有残留卡片
+② 手机放音乐 → 约 2 秒后弹「互联通道音频」提示；勾「不再提醒」后重启不再弹；
+   设置页的开关能重新打开
+③ Android 16 上：首页标题不被状态栏压住、底部不被导航条压住；投屏页仍然铺满（有黑边是比例问题，不是 inset）
+④ Android 14+ 从屏幕边缘滑入 → 页面跟着手指缩、取消能回弹；Android 13 只淡出
+⑤ 设置页滚到最底、点最后一项 → 下拉框自动上翻，不超出屏幕
+⑥ 从别的 App 切回来（多切几次）→ 画面继续动、能点能滑
+   日志：W/CAST: Picture frozen after returning to the foreground   （偶发，正常）
+        不该出现：连续多次 restartVideo 或黑屏不动
+⑦ 断开状态下首页第二行显示「1920×1080 · 16:9 · 上次」（暗色），连上后变成正常亮度
+⑧ 全程 logcat 过滤本包 → 无中文（界面文案除外）
+```
+
+---
+
+## 26. 1.29：改名「车联小屏」、包名去掉 io.github，以及提示语该给谁看
+
+四项需求，一项是纯改名、一项是协议里的一行字符串、一项是把「谁会看到提示」重新划一遍，
+第四项是上一轮没扫干净的日志中文。
+
+### 26.1 改名与换包名（这不是升级，是并装）
+
+| 项 | 1.28 | 1.29 |
+| --- | --- | --- |
+| 应用名 | 车联监看器 | **车联小屏** |
+| 包名 | `io.github.taksss.carlinkmonitor` | **`com.taksss.carlinkmonitor`** |
+| 源码目录 | `app/src/main/java/io/github/taksss/carlinkmonitor/` | `app/src/main/java/com/taksss/carlinkmonitor/` |
+| APK | `CarLinkMonitor-<ver>.apk` | `CarLinkMini-<ver>.apk` |
+
+包名一改，对系统来说这就是**另一个应用**：`adb install` 不会覆盖 1.28，
+桌面上会并排出现两个图标，SharedPreferences 与崩溃日志目录也是全新的。
+所以装之前先把旧的卸掉：
+
+```bash
+adb uninstall io.github.taksss.carlinkmonitor   # 1.26–1.28
+adb uninstall dev.ocar.cldbg                    # 1.25 及更早
+```
+
+改动本身是机械的，但**漏一处就编译不过**，所以把清单列在这儿，下次再改包名照单抓：
+
+1. `app/src/main/java/...` 与 `test/java/...` 两处目录（`find . -name '*.java'` 编译时
+   不看目录，但 `package` 声明必须和输出结构对上，混着放以后排查很烦）；
+2. 39 个 `.java` 的 `package com.taksss.carlinkmonitor;`；
+3. `AndroidManifest.xml` 的 `package=` 与两处 `android:name="…DbgApp" / "…DbgActivity"`
+   （写的是全限定名，不是 `.DbgApp`）；
+4. `build.sh` 里写 `Ver.java` 的那条路径、`build-test.sh` 的 `SRC_DIR` 与两个 test 源文件、
+   以及主类名 `com.taksss.carlinkmonitor.SelfTest`；
+5. `M3Deps` 里反射 `LiveLoadControl` 的字符串 —— 这一处**最容易漏**，因为它不在
+   任何编译错误里出现，只会在真机上「media3 LoadControl 覆盖不全」时才炸。
+
+> 注意：`sed 's/io\.github\.…/…/'` 只能替换点号写法，`io/github/taksss/…` 这种斜杠路径
+> 它一个都碰不到。第一次改完编译报「找不到 Ver.java」，就是这条造成的。
+
+### 26.2 CarLife 侧的设备名
+
+Car+ 的已连接设备列表里显示的不是桌面图标名，而是握手时我们上报的两个字段：
+
+| 报文 | 字段 | 1.28 | 1.29 |
+| --- | --- | --- | --- |
+| `0x18003` receiverInfo | field 1（设备名） | `OcarPlay` | **`车联小屏`** |
+| `0x18003` | field 14 | `ocarplay-local-receiver` | `carlink-mini-receiver` |
+| `0x18027` channelInfo | field 1（通道名） | `ocarplay-receiver` | `carlink-mini-receiver` |
+
+能放心换成中文，是因为对端对这两个字符串**只校验「非空且 ≤ 1024 字节」**，不校验归属
+（0.8.4 自己也声明它是「实验性接收端身份」，见 `Pb.receiverInfo` 的注释）。
+UTF-8 下「车联小屏」是 12 字节，离上限很远。
+
+`field 14` / 通道名保持纯 ASCII：它们可能被对端拼进 URI 或当作标识符比大小，
+中文在那种场合容易出意外，而它们又不会显示给用户看。**改的只是给人看的那两个。**
+
+日志里现在能直接看到上报了什么：
+
+```
+I/CMD: TX 0x18003 receiver info (name=车联小屏) body=41B plaintext
+I/CMD: TX 0x18027 uuid / channel body=72B plaintext
+```
+
+### 26.3 「没开调试模式就别再提示了」
+
+原来的问题是**半个 HUD**：HUD 面板和按钮栏都跟着调试开关走，唯独底部那条提示胶囊
+不管开关，永远在闪。用户看到的就是「我明明把调试关了，怎么还有东西在冒出来」。
+
+修法不是简单加个 `if (debug)`，而是先把提示分成两类 —— 这个区分很重要，
+一刀切会让「解码失败」变成一块沉默的黑屏：
+
+| 方法 | 受调试开关约束 | 时长 | 用途 | 例子 |
+| --- | --- | --- | --- | --- |
+| `hint()` | **是** | 3.5s | 过程说明、自愈动作 | 「正在等第一个关键帧…」「已换一块新 Surface 重来」 |
+| `alert()` | **否** | 6s | 用户必须知道的失败 | 「解码失败：…」「本机没有 Car+」 |
+| `notifyUser()` | 否（转 `alert`） | 6s | 用户自己按出来的回话 | 「解码方式已切到 media3」 |
+
+`notifyUser` 原来在投屏页走 `hint`，现在改走 `alert` —— 否则「在 Car+ 里点一次连接」
+这种**用户主动操作后的指引**会被调试开关一起吞掉，那才是真 bug。
+
+`alert` 停留 6 秒（`hint` 是 3.5 秒）：失败信息说得太短等于没说。不在投屏页时
+自动退回 toast，不会因为不在投屏页就把话丢掉。
+
+还有一处容易漏：胶囊的 `TextView` 建出来时默认是 `VISIBLE`，构造时就
+`setText("正在连接本机 CarLife…")` —— 光给 `hint()` 加判断没用，那一行照样出现。
+所以创建时就要
+
+```java
+hint.setVisibility(prefs != null && prefs.debug() ? View.VISIBLE : View.GONE);
+```
+
+并且关掉调试的瞬间要把已经挂在屏幕上的那条收走（连同 `hideHint` 的延时一起取消），
+否则它会赖到计时器到点才消失，看起来像「关不掉」。
+
+### 26.4 日志中文，第三遍：这次扫到了 `reply()` 里面
+
+上一轮说「AppLog 全链路 0 条中文」是**结论下早了**。真正漏的是那些
+**参数里带中文、日志在函数内部拼**的地方 —— 按 `AppLog.` 搜一个都搜不到：
+
+```java
+private void reply(int msgId, byte[] body, String what) {
+    …
+    AppLog.i("CMD", (ok ? "TX" : "TX failed") + " 0x" + … + " " + what + " body=…");
+}
+```
+
+于是 `reply(MSG_RECEIVER_INFO, …, "车机元信息")` 这行在 logcat 里就是中文。
+同类还有 `flushVideoInit(why)`、`watch()` 的返回原因、`labelOf()` 的报文别名、
+`describeProof` / `describeMdChannels` 的括号说明、`CodecPicker` 的候选表、
+`CarlifeAudio` 的 `focusText` / `volumeText`（它们会被拼进 AUD 那几行）、
+`AvcStream.nalTypes` 的「N 个 NAL／M 张图」、`H264Sps` 的异常消息、`AppLog` 的截断标记。
+
+这一轮全部换成英文，并且给「什么该是中文」画了一条明确的线：
+
+| 去处 | 语言 | 理由 |
+| --- | --- | --- |
+| `AppLog` / 崩溃报告 / 自测断言 | **英文** | 排障时和 `adb logcat` 混排，两种语言没法扫 |
+| 首页状态卡（`notifyState`） | 中文 | 是界面，用户天天看 |
+| 设置页、对话框、`alert` 提示 | 中文 | 同上 |
+| 调试 HUD 的**标签** | 中文 | 是屏幕，不是日志（值可以是英文，如 `route bluetooth a2dp`） |
+| 调试 `hint` 胶囊 | 中文 | 调试开关打开才出现，是给人读的过程说明 |
+
+顺带修了 `AvcStream.nalTypes` 的英文单复数：`"1 NALs / 1 pictures"` 很扎眼，
+而这行是判断关键帧健康度的第一眼依据。现在是 `1 NAL / 1 picture`、
+`3 NALs / 1 picture`、`4 NALs / 3 pictures` —— 自测里 5 处断言同步更新。
+
+### 26.5 这一轮改了什么
+
+| 项 | 1.28 | 1.29 |
+| --- | --- | --- |
+| 应用名 | 车联监看器 | 车联小屏 |
+| 包名 | `io.github.taksss.carlinkmonitor` | `com.taksss.carlinkmonitor` |
+| CarLife 侧设备名 | `OcarPlay` | 车联小屏 |
+| 投屏页提示胶囊 | 一直显示 | 仅调试模式；失败另走 `alert`（不受开关影响） |
+| 关调试后残留提示 | 会赖到计时器到点 | 立即收走 |
+| 日志中文 | `reply()` 参数等约 60 处 | 0 处（含 HUD 数值字段） |
+| `nalTypes` 单复数 | `1 NALs / 1 pictures` | `1 NAL / 1 picture` |
+| 版本 | 1.28-0352 / code 31 | 1.29-0902 / code 32 |
+| 自测 | 266 项 | 266 项（断言随文本同步） |
+
+### 26.6 实机验收
+
+```
+① 桌面图标写着「车联小屏 1.29-0902」；设置页最底「版本」显示 1.29
+② 装之前先卸旧包 —— 装完桌面上只剩一个图标（不是两个）
+③ 连上后到 Car+ 的已连接设备里看 → 名字是「车联小屏」
+④ 关掉调试模式 → 投屏页除了画面什么都没有；进出几次也不再冒提示
+   拔掉 Car+ 再点开始连接 → 仍然会提示「本机没有 Car+」（这是 alert，不受开关影响）
+⑤ 打开调试模式 → 提示胶囊照常出现，HUD 与按钮栏也在
+⑥ logcat 过滤本包全程无中文（界面文案除外）；TX 0x18003 那行带 name=车联小屏
+```
+
+---
+
+## 27. 1.30：全量 Kotlin、亮暗双主题、首页返回桌面的跟手动画
+
+这一轮是**语言换代 + 观感补齐**：源码从 37 个 `.java` 全部改写成 `.kt`，
+界面从「只有深色」变成「亮/暗两套 M3 色板」，并补上三处原来没有的交互与提示。
+
+### 27.1 零 Gradle 的 Kotlin 构建链
+
+不想为了一个 3 MB 的小 App 装 Android Studio + Gradle，所以编译器随工程走：
+
+```
+tools/kotlinc/lib/            ← kotlin-compiler-embeddable-2.1.20.jar + 9 个依赖
+  kotlin-compiler-embeddable-2.1.20.jar
+  kotlin-stdlib-2.1.20.jar
+  kotlin-script-runtime / kotlin-reflect / kotlin-daemon-embeddable
+  trove4j-1.0.20181211 / annotations-13.0
+  kotlinx-coroutines-core-jvm-1.9.0.jar
+libs/jar/kotlin-stdlib-2.1.20.jar   ← 打进 APK 的那份，必须与编译器同版本
+```
+
+`build.sh` 六步没变，只是第 2 步从 `javac` 换成 `kotlinc`：
+
+```
+[1/6] 清理        build/classes、build/dex
+[2/6] kotlinc     K2JVMCompiler -jvm-target 11 → build/classes
+[3/6] javac       过渡期残留的 .java；全迁完后自动跳过（现在恒为「全部源码已是 Kotlin」）
+[4/6] dex         d8 --min-api 33
+[5/6] 打包        aapt2 link（无 res/，纯 manifest）
+[6/6] 对齐/签名    zipalign + apksigner
+```
+
+有三个坑值得记：
+
+1. **`-no-stdlib` 必须同时把 stdlib 放进 `-classpath`** —— 否则报
+   `cannot access built-in declaration 'kotlin.String'`，看着像路径问题，其实是
+   「关掉了自带的 stdlib 又没给它另一份」。
+2. **`-classpath` 不认 `*` 通配** —— 那是 `javac`/`java` 的特性。用 `*` 会得到
+   `InvalidPathException: Illegal char <*>`。脚本里得把 jar 一个个拼出来。
+3. **协程解析器缺了会报 `ClassNotFoundException: CoroutineScope`** —— 编译器内部
+   用了协程，`kotlinx-coroutines-core-jvm` 必须补齐，否则任何编译都起不来。
+
+迁移期用的是**双向混编**：把还没迁的 `.java` 一起喂给 `kotlinc`，它只用来
+**解析符号**、不产出 class（真正的 class 由第 3 步 `javac` 出）。这样 Kotlin
+可以立刻引用 Java 类，不必等全部改完才能编译 —— 37 个文件就是这样一批批
+迁完的，中间每一步都能跑。
+
+### 27.2 迁移里踩到的 Kotlin 坑
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| `'Companion object' is prohibited here` | `inner class` 里不能声明伴生对象 | 常量提到外层的 `Companion` |
+| `'setTheme' hides member of supertype 'Activity'` | 与 `Activity.setTheme(int)` 重名 | 改名 `applyThemeMode()` |
+| `jvmField cannot be applied to a property with a custom accessor` | 属性带 `private set` | 去掉 `@JvmField`，只留 getter |
+| `argument type mismatch: 'Prefs?' but 'Prefs' expected` | 字段声明成可空，调用点没收敛 | 每个方法开头 `val p = prefs ?: return` |
+| Java 侧 `catch (IOException)` 报「try 里没有抛出」 | Kotlin 没有受检异常 | 加 `@Throws(IOException::class)` |
+| `unresolved reference 'unaryPlus'` | `(t - a).toString() + "…" + fed` 里的 `Long` 被当成一元 `+` | 改字符串模板 `"${t - a}ms …"` |
+| `'public' function exposes its 'public/*package*/' parameter type` | 参数类型比函数更内敛 | 把参数类型也改成 `internal` |
+
+**可空性是渐进收窄的**：`ByteArray?` 只在 Java 调用点需要（Java 那边传得进 null），
+Kotlin 内部该非空就非空 —— `findNal` / `isIdr` 保留 `ByteArray?` 但内部早返回，
+其余全部收紧。这样编译器帮着挡掉一整类空指针，而不是把 `?` 一路传染下去。
+
+静态成员过渡期必须带 `@JvmStatic` / `@JvmField`：`AvcStream.prependParams/isIdr/nals`、
+`H264Decoder.splitNals`、`CarlifePlusLink.hex/describeMdChannels/parseVideoFormat/isAnnexB`、
+`CarlifeAudio.parseConfig/human` —— 否则剩下的 Java 调用点找不到它们。
+全迁完之后这些注解无害，就都留着了（`AppLog`、`Prefs` 的常量同理）。
+
+### 27.3 亮/暗双主题
+
+原来颜色是一堆 `static final int`，写死深色。现在全部改成 `@JvmField var`，
+由 `Ui.applyTheme(c, mode)` **整组重写** —— 因为「换主题」不是改一个色值，
+而是换一整套 tonal palette：
+
+| 角色 | 暗色（M3 dark） | 亮色（M3 light） |
+| --- | --- | --- |
+| SURFACE | `#111318` | `#FDFBFF` |
+| CONTAINER | `#1D2024` | `#F1ECF4` |
+| CONTAINER_HIGH | `#282A2F` | `#EBE6EE` |
+| PRIMARY | `#ADC6FF`（tone 80） | `#415F91`（tone 40） |
+| ON_PRIMARY | `#002E69` | `#FFFFFF` |
+| ON_SURFACE | `#E2E2E9` | `#1A1B20` |
+| OUTLINE | `#8E9099` | `#74777F` |
+| 状态叠层 STATE_12 | `0x1FFFFFFF`（白） | `0x1F000000`（黑） |
+
+三条硬规则：
+
+1. **状态叠层方向必须跟着主题翻**。dark 里 hover/pressed 是「往白提亮」，
+   light 里是「往黑压暗」。这一条错了，亮色下按钮按下去会发白、看着像禁用。
+2. **换主题只能重建界面**。颜色是在构造 View 时读走的（`Ui.card()` 里直接
+   `bg(CONTAINER_HIGH, …)`），改字段不会重绘已存在的 View。所以 `applyThemeMode()`
+   走「写 prefs → 改色板 → `rebuildUi()` → `showPage()`」。会话、解码器、Surface
+   都不在这个范围里，重建只是重新摆一遍视图，不重连。
+3. **`rebuildUi()` 前要先摘掉旧 SurfaceView 的回调**。不摘的话它的
+   `surfaceDestroyed` 会晚一步把 `surfaceReady` 打回 false，把刚建好的新 Surface
+   状态搅乱 —— 表现就是「换主题之后黑屏」。
+
+跟随系统靠 `onConfigurationChanged` 检测 `Ui.dark` 是否翻转（`uiMode & NIGHT_MASK`），
+翻了才重建；手动锁成亮或暗时不跟随系统。
+
+设置页新增「外观」分组：`主题`（跟随系统 / 亮色 / 暗色），排在「连接」之后。
+
+### 27.4 首页返回桌面也要跟手
+
+1.28 只给**页内返回**（投屏 → 首页、设置 → 首页）做了预测式返回跟手。
+1.30 把首页往桌面退也接上了，而且幅度刻意做大 —— 退出应用是个「更大的动作」，
+幅度一样反而显得没反应。
+
+| 参数 | 页内返回 | 首页 → 桌面 |
+| --- | --- | --- |
+| 缩放 `SWIPE_SCALE` | 0.06 | **0.14** |
+| 位移 `SWIPE_TRAVEL`（占屏宽） | 28dp | **0.38** |
+| 淡出 `SWIPE_FADE` | 0.25 | **0.5** |
+
+API 34+ 走 `android.window.OnBackAnimationCallback` 的四个回调
+（`onBackStarted` / `onBackProgressed` / `onBackCancelled` / `onBackInvoked`），
+进度 `p ∈ [0,1]` 实时映射到 `scaleX/scaleY/translationX/alpha`。
+API 33 只注册普通 `OnBackInvokedCallback`，没有进度回调 —— 那就退化成直接执行，
+不装作有动画。
+
+### 27.5 帧率不足要提示
+
+画面是**本机解码播放**的，帧率完全由 Car+ 那侧的编码决定。一台手机上同时跑
+CarLife 编码和这里的解码，30 帧会比 60 帧明显发涩，而 Car+ 的「设置 → 投屏」
+里就能改。
+
+判据取**握手协商出来的帧率**（`0x10008` 的 field 3，即 `videoFormat()[2]`），
+不靠实测 fps 猜 —— 实测要等好几秒才稳，而且受解码卡顿干扰，容易误报。
+
+```
+读到 f = fmt[2]
+  f <= 0        → 不提示（对端没报，不知道）
+  f >= 60       → 不提示
+  hideFpsHint() → 不提示（用户勾过「以后不再提示」）
+  不在投屏页/后台 → 记 pendingFpsWarn，回前台再弹
+  否则          → alert：「投屏只有 30 帧 …… 到 Car+ 的『设置 → 投屏』里改成 60 帧」
+```
+
+弹窗挂 `postDelayed` 900~1800ms：要等第一帧出来再弹，否则提示会盖在黑屏上，
+用户第一眼看到的是对话框而不是画面。
+
+### 27.6 返回菜单：重连 / 首页 / 退出
+
+投屏页按返回，原来第三个按钮是「继续投屏」（等于取消）。这轮换成「首页」：
+
+| 按钮 | 动作 |
+| --- | --- |
+| 重连 | `restartSession()`，不动页面 |
+| **首页** | `backToHome()`，连接保持、解码器保持 |
+| 退出 | `finishAndRemoveTask()`，真退出 |
+
+「继续投屏」和「取消」是同义词，占一个位置没有信息量；「首页」则是用户
+真正会想要的那个动作 —— 画面不对但连接还在时，先回首页看一眼状态，
+比直接断开重连代价小得多。
+
+### 27.7 自动连接默认关闭
+
+`Prefs.autoConnect()` 的默认值从 `true` 改成 `false`。
+
+理由不是洁癖：装完第一次打开就自动去连 `127.0.0.1` 的七个端口，如果 Car+ 没开，
+用户看到的是「等待 Car+」而不是「点一下试试」。而且这个包常被用来对比新旧版本，
+每次启动都抢端口反而碍事。设置页里仍然可以打开。
+
+### 27.8 M3 组件补齐
+
+本包**没有 `res/` 目录**，所有控件都是纯代码画的。这轮补了三个：
+
+| 组件 | 用途 |
+| --- | --- |
+| `Ui.outlinedButton()` | 次级动作（对话框的否定项）。1px `OUTLINE` 描边 + 透明底，与 filled 按钮形成主次 |
+| `Ui.statusDot()` | 8dp 圆点，首页三态（断开灰 / 等待黄 / 已连绿） |
+| `Ui.chip()` | 小号信息标签（分辨率、帧率这类只读值） |
+
+形状 token 也统一了：`SHAPE_SMALL=8` / `MEDIUM=12` / `LARGE=16` / `XL=28`、
+卡片 `CARD_RADIUS=20`、行高 `ROW_HEIGHT=56`、页边距 `PAGE_MARGIN=16`。
+数字散落在各处时，同一个「卡片」在不同页面圆角不一样，原因就是这么来的。
+
+对话框按钮顺序按 M3：**肯定动作在右**。而「告知类」的对话框（分辨率不一致、
+帧率不足）默认动作是「保持当前」，所以它用 filled 放右边，改设置的那个用 text 放左边 ——
+只是告知，不该催着用户去改。
+
+### 27.9 这一轮改了什么
+
+| 项 | 1.29 | 1.30 |
+| --- | --- | --- |
+| 源码语言 | 37 个 `.java` | **37 个 `.kt`，0 个 `.java`** |
+| 构建链 | javac | kotlinc（自带编译器，仍零 Gradle） |
+| 主题 | 只有深色（写死色值） | 亮/暗两套 M3 色板，跟随系统 + 可锁定 |
+| 首页返回 | 直接 finish | 预测式返回跟手（0.14 缩放 / 0.38 位移） |
+| 返回菜单按钮 | 重连 / 继续投屏 / 退出 | 重连 / **首页** / 退出 |
+| 自动连接 | 默认开 | **默认关** |
+| 帧率提示 | 无 | < 60 帧时提示去 Car+ 改（可永久关闭） |
+| M3 组件 | filled button / row / switch / dropdown | 补 outlined button、status dot、chip + 形状 token |
+| APK 体积 | 3.2 MB | 3.3 MB（+stdlib 与 Kotlin 合成类） |
+| 版本 | 1.29-0902 / code 32 | 1.30-1116 / code 33 |
+| 自测 | 266 项 | 266 项全绿（逻辑等价性由它保证） |
+
+### 27.10 怎么确认迁移没改坏行为
+
+`bash build-test.sh` —— 266 项断言，专治「改写时手一滑把协议字节改了」：
+
+```
+$ bash build-test.sh
+--- kotlinc (21 kt) ---
+--- javac (SelfTest) ---
+--- run ---
+== 结果：266 通过 / 0 失败 ==
+```
+
+它跑的是纯逻辑那 20 个类（帧封装、七通道常量、握手报文、视频 ACK 升降档、
+H.264 分帧、触摸映射、AES 密钥、解码器评分、音频参数、PTS 时间轴、速度追赶、
+丢帧策略、音频队列），全部脱离 Android 运行时。`SelfTest.java` 是这轮唯一
+保留下来的 Java 文件 —— 它是测试夹具不是产品代码，且断言原文就是按 Java 写的，
+逐条改写成 Kotlin 只会引入风险、不会增加保障。
+
+所以验收顺序是：**先 266 项全绿，再打包**。字节级行为由自测钉住，
+剩下的是观感问题，观感只能上机看。
+
+### 27.11 实机验收
+
+```
+① 桌面图标「车联小屏 1.30-1116」；设置页最底版本显示 1.30
+② 1.29 可以直接覆盖安装；从 1.28 及更早升上来要先卸旧包
+③ 设置 → 外观 → 主题：切「亮色」整屏变亮（不是只有文字变色），切「暗色」变回来
+   切「跟随系统」后去系统设置里开关深色模式 → 界面跟着翻，且不重连
+④ 首页按返回 → 整页往右缩、淡出（幅度明显比投屏页返回大）；中途松手会弹回
+⑤ 投屏页按返回 → 三个按钮是「重连 / 首页 / 退出」，没有「继续投屏」
+   点「首页」→ 回到首页，连接还在（状态仍是「已连接」），再点「进入投屏」能回去
+⑥ 全新安装（清数据）→ 打开后**不会**自动连接，首页按钮是「开始连接」
+⑦ Car+ 里把投屏帧率调成 30 → 连上后 1~2 秒弹「投屏只有 30 帧」；勾「以后不再提示」
+   重连后不再弹；调回 60 帧后也不再弹
+```
+
+---
+
+## 28. 1.31：层叠式返回、按钮化的提示，以及四处手感问题
+
+这一版没有新功能，全是**上机之后才暴露的问题**：返回动画的手感、提示框的操作成本、
+三处布局/时序的边界情况，外加一批文案与命名。
+
+### 28.1 返回动画：从「缩放淡出」换成层叠
+
+1.28–1.30 的跟手返回是「整层缩小 + 往右让开 + 淡出」。看起来是页面变淡消失，
+不像一张卡被抽走 —— 少了两个关键特征：**圆角**和**阴影**。
+
+现在按 Edge / Chrome 那套层叠效果重做：
+
+```kotlin
+// 拖动开始时装上圆角轮廓，clipToOutline 会把这一层裁成圆角卡片
+v.clipToOutline = true
+v.outlineProvider = object : ViewOutlineProvider() {
+    override fun getOutline(view: View, outline: Outline) {
+        outline.setRoundRect(0, 0, view.width, view.height, swipeRound)
+    }
+}
+```
+
+三档幅度，因为这三件事本来就不是一个量级：
+
+| 场景 | 圆角 | 缩放 | 让开 | 抬起（阴影） |
+| --- | --- | --- | --- | --- |
+| 首页 → 桌面 | 20dp | 1 → 0.90 | 16% 屏宽 | 16dp |
+| 设置 → 首页 | 14dp | 1 → 0.94 | 10% 屏宽 | 10dp |
+| 投屏 → 菜单 | 10dp | 1 → 0.97 | 2% 屏宽 | 6dp |
+
+三个实现细节：
+
+1. **圆角必须每帧 `invalidateOutline()`**。`swipeRound` 是随进度变的，不主动失效的话
+   系统还在用拖动开始那一刻的轮廓，圆角会「卡住不动」。
+2. **阴影靠 `elevation`**。圆角轮廓 + 抬高 = 卡片的投影也是圆角的，才像浮起来；
+   方形轮廓配抬高只会像窗口边缘多了层灰。
+3. **`ViewPropertyAnimator` 没有 `elevation()`**（这一版 android.jar 里解析不到），
+   所以弹回动画结束时一次性归零 —— 200ms 里跟着卡片回落，看不出跳变。
+
+**「设置 → 首页」能真看到下一层**：三层的添加顺序是 `cast → home → settings`
+（见 `buildUi`），所以拖动开始时把平时 GONE 的首页临时打开，它天然就在设置页**下面**，
+缩小让开时露出来的是真实的首页，而不是一块窗口底色。松手取消要负责把它重新藏回去。
+
+首页退到桌面这一路没有「下一层」可露 —— 桌面在应用窗口后面，我们看不见也画不出来，
+所以那一档靠圆角 + 阴影 + 缩小来交代「这是一张卡」。
+
+### 28.2 提示框：把勾选框换成按钮
+
+原来三个提示（分辨率 / 帧率 / 音频）都是「勾选框 + 知道了」。问题是：
+
+- 要**两步**（先勾、再按确定），而用户真正想做的往往是「别再来烦我」；
+- 勾选框夹在正文和按钮中间，看起来像**第二个动作**，但它其实是个修饰符；
+- 一个对话框里同时有「勾选框」和「按钮」，视觉上分不清哪个是主操作。
+
+现在勾选框整个去掉，改成按钮列表 —— 点「不再提醒」既关框又记住选择，一步到位：
+
+| 提示 | 按钮（左 → 右） |
+| --- | --- |
+| 分辨率不一致 | 不再提醒 / 改成拉伸（或适应） / **保持适应**（filled） |
+| 帧率建议 | 不再提醒 / **知道了**（filled） |
+| 音频走互联通道 | 不再提醒 / **知道了**（filled） |
+
+`Ui.alert()` 的签名也跟着换了，从 `(checkText, checkOut, negText, onNeg, posText, onPos, negPrimary)`
+七个参数变成 `(labels, runs, primaryIndex)` 三个 —— 和 `Ui.actions()` 完全一致，
+两个对话框走同一套按钮渲染。
+
+### 28.3 帧率提示以前为什么从不出现
+
+1.30 的判据是「协商帧率 < 60 才弹」。而 `parseVideoFormat()` 里有一句：
+
+```kotlin
+return intArrayOf(out[1], out[2], max(1, out[3]))
+```
+
+`max(1, ...)` 把「对端没报帧率」变成 **1**，于是：
+
+- 对端上报 60 → `f >= 60` → 不弹（**绝大多数情况走这条**）
+- 对端没报   → `f == 1` → 理论上会弹「投屏只有 1 帧」（一句没人看得懂的话）
+
+也就是说这个提示要么不出现，要么出现时是荒谬的。用户从来没见到过它。
+
+现在改成**首次连上后无条件提示一次**，拿不到协商值就不提具体数字：
+
+```
+f = 协商帧率（0x10008 的 field 3）
+  f ∈ [1,59]  → 标题「投屏只有 $f 帧」，正文带「现在是 $f 帧，滑动会发涩」
+  其它        → 标题「投屏帧率建议」，正文说「帧率越高，滑动越顺」
+```
+
+理由：画面是**本机解码**的，一台手机上同时跑编码和解码，30 与 60 的差别比原生投屏更明显。
+这条建议本身值得说一次 —— 用户不知道 Car+ 里还有这个开关，就永远不会去调。
+
+### 28.4 竖屏「自动」方向会先横屏再竖屏
+
+```kotlin
+// 1.30
+val wide = !videoKnown || videoW >= videoH        // 尺寸未知 → 先横屏等
+
+// 1.31
+val w = if (videoKnown && videoW > 0) videoW else (link?.videoFormat()?.getOrNull(0) ?: 0)
+val h = if (videoKnown && videoH > 0) videoH else (link?.videoFormat()?.getOrNull(1) ?: 0)
+val wide = w > 0 && h > 0 && w >= h               // 未知 → 按竖屏等
+```
+
+两个改动：
+
+1. **未知时不再默认横屏**。手机本来就是竖着拿的，猜竖屏命中率高得多；
+   否则竖屏内容会「先横过去、再竖回来」，转两次。
+2. **优先用握手协商的分辨率**（`0x10008`），而不是只等首帧的 `onVideoSize`。
+   协商通常在第一帧之前就完成，这样多数情况下一次都不用转。
+
+### 28.5 首次连接画面可能没铺满
+
+`applyLayerSize()` 里有一句早退：
+
+```kotlin
+if (cur.width == size[0] && cur.height == size[1]) return
+```
+
+「尺寸没变就别再 requestLayout」本身是对的（否则会和 `surfaceChanged` 打成回环），
+但它漏了一种情况：**layout 参数已经等于目标值，而 Surface 缓冲区还停在旧尺寸**。
+首次连接时很容易撞上 —— 结果是画面按小一号贴在左上角、右下留一块黑。
+
+修法是给它一个 `force` 开关，在三个关键时刻强制重下一次：
+
+```kotlin
+onFirstFrame  →  applyLayerSize(force = true)      // 首帧：尺寸刚确定
+              →  postDelayed(150ms)                 // 布局稳定后
+              →  postDelayed(500ms)                 // 系统栏收起、可视区变大之后
+onVideoSize   →  applyLayerSize(force = true)
+```
+
+重新下发布局参数会触发 Surface 重新 resize。
+
+### 28.6 亮色下调试按钮看不见 / 竖屏按钮被裁掉
+
+两个都是投屏页顶部那排调试按钮的问题。
+
+**字色跟了主题，底色没跟。** `smallButton()` 的底色写死 `0xE61D2024`（深色），
+字色却用 `Ui.TEXT` —— 亮色主题下 `Ui.TEXT` 是 `#1A1B20`，深字压深底，等于隐形。
+这排按钮浮在**视频画面**上，而画面绝大多数时候是黑的，跟主题没关系，
+所以底色和字色都应该写死（新增 `ON_VIDEO_TEXT = #E2E2E9`）。
+同一个 bug 也影响 `hint` 胶囊，一并改了。
+
+**十个按钮在 360dp 里放不下。** 原来 `LinearLayout` 横向排列、`gravity = END`，
+放不下就直接溢出到屏幕外，右边缘被裁掉、后面几个按钮根本点不到。现在套一层横向滚动：
+
+```kotlin
+val barScroll = HorizontalScrollView(this)
+barScroll.isHorizontalScrollBarEnabled = false
+barScroll.overScrollMode = View.OVER_SCROLL_NEVER
+barScroll.isFillViewport = true        // 放得下时撑满，gravity END 让按钮靠右
+barScroll.addView(bar, WRAP_CONTENT, WRAP_CONTENT)
+```
+
+`fillViewport` 是关键：内容比屏窄时它会用 viewport 宽度重新 measure 子视图，
+所以 `gravity = END` 依然生效；内容比屏宽时保持自身宽度，可以横向滑。
+
+代价：调试模式下顶部 46dp 高的条带会吃掉触摸（横向滚动要消费手势）。
+调试模式本来就是给排障用的，这个取舍可以接受。
+
+### 28.7 文案与命名
+
+| 项 | 1.30 | 1.31 |
+| --- | --- | --- |
+| 首页副标题 | 「车联小屏」+「本机 CarLife 投屏」 | 只剩「车联小屏」 |
+| 屏幕方向选项 | 自动（按投屏画面比例）/ 横屏 / 竖屏 | 自动 / 横屏 / 竖屏 |
+| 画面适配选项 | 适应（留黑边）/ 拉伸（铺满，可能变形） | 适应 / 拉伸 |
+| 返回菜单 | 重连 / 首页 / 退出（重连高亮） | **首页 / 重连 / 退出**（退出高亮） |
+| APK 文件名 | `CarLinkMini-<ver>.apk` | **`CarLinkMonitor-<ver>.apk`** |
+
+副标题删掉的理由：应用名已经说了是什么，那行只是换个说法重复一遍。
+括号说明删掉的理由：下拉菜单是用来**选**的，不是用来**读**的 —— 解释留给文档。
+
+返回菜单的顺序按「离得最近的去处 → 最重的动作」排：回首页最轻（不断链，只是切页面），
+放最左；退出最重，放最右并给 filled 高亮。
+
+### 28.8 这一轮改了什么
+
+| 项 | 1.30 | 1.31 |
+| --- | --- | --- |
+| 返回动画 | 缩放 + 淡出 | **层叠**：圆角卡片 + 阴影 + 让开 |
+| 设置 → 首页 | 看不到下一层 | 把首页垫在下面，**真层叠** |
+| 提示框 | 勾选框 + 知道了 | **按钮列表**（含「不再提醒」） |
+| 帧率提示 | < 60 才弹（实际从不弹） | 首次连上必弹一次 |
+| 竖屏「自动」方向 | 先横屏再竖屏 | 一次都不转（优先用协商分辨率） |
+| 首帧画面 | 可能没铺满 | 三处强制重算 |
+| 亮色下调试按钮 | 深字压深底 | 固定浅字 `#E2E2E9` |
+| 竖屏调试按钮栏 | 溢出被裁 | 横向滚动 + 边缘渐隐 |
+| 版本 | 1.30-1116 / code 33 | 1.31-1153 / code 34 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 28.9 实机验收
+
+```
+① 设置页按返回 → 页面缩成圆角卡片、带阴影往右让开，能看见下面真实的首页
+   拖到一半松手 → 弹回原位，首页重新藏起来
+② 首页按返回 → 同样的层叠感，幅度更大（缩 10%、让开 16%）
+③ 亮色主题下开调试模式 → 顶部按钮和底部提示胶囊的字都看得清
+④ 竖屏 + 调试模式 → 顶部按钮能往左滑，右边缘是渐隐的，十个都能点到
+⑤ 设置 → 屏幕方向 / 画面适配的下拉 → 只有「自动 / 横屏 / 竖屏」「适应 / 拉伸」
+⑥ 竖屏内容 + 方向选「自动」→ 进投屏只转一次（甚至一次都不转），不再先横后竖
+⑦ 首次连接 → 画面铺满（该留黑边的比例仍按「适应」留）
+⑧ 首次连上 1~2 秒后必弹一次帧率建议；点「不再提醒」后重连不再弹
+⑨ 分辨率 / 音频提示里都没有勾选框了，「不再提醒」是独立按钮
+⑩ 首页标题下面没有小字了；APK 文件名是 CarLinkMonitor-1.31-<时刻>.apk
+```
+
+---
+
+## 29. 1.32：双层跟手、按钮竖排、提示不再"说一次就没了"
+
+六项需求，五项是 1.31 那轮改动留下的尾巴 —— 都是上机点几下就能发现的。
+
+### 29.1 跟手返回：下面那层也得动
+
+1.31 已经给返回加上了圆角、阴影和位移，但**只有上面那层在动**，下面那层完全静止。
+结果是眼睛读到的还是"页面缩小"，不是"一叠卡"。而且收尾靠淡出 —— 卡片是"被抽走"，
+不是"化掉"。
+
+1.32 补的是**相对位移**：
+
+```
+上面那层：1 → 缩小、抬起、往手势方向让开
+下面那层：0.92 → 1.0，压暗 25% → 0
+```
+
+一退一进，两层之间才有视差。三档幅度也跟着放大（退出应用是最大的动作）：
+
+| 场景 | 圆角 | 缩放 | 让开 | 抬起 | 淡出 |
+| --- | --- | --- | --- | --- | --- |
+| 首页 → 桌面 | 22dp | 1 → 0.86 | **42%** 屏宽 | 22dp | 15% |
+| 设置 → 首页 | 18dp | 1 → 0.90 | **30%** 屏宽 | 18dp | 0（不淡出） |
+| 投屏 → 菜单 | 12dp | 1 → 0.96 | 6% 屏宽 | 8dp | 0 |
+
+两个实现要点：
+
+1. **下面那层只在开始手势时"临时打开"**（设置页退时首页平时是 GONE 的）。
+   三层在 root 里的顺序是 `cast → home → settings`，所以让首页可见，它天然就在设置页下面，
+   缩小让开时露出的是**真实的首页**，不是一块窗口底色。松手取消要负责重新藏回去。
+2. **确认返回时要把形变立即归零**。紧接着 `showPage()` 会把这一层变成当前页，
+   带着 0.94 的缩放停在屏幕上就是一个"缩着的首页"。
+
+首页退到桌面这一路没有下一层可露（桌面在应用窗口后面，我们看不见也画不出来），
+所以那一档靠"更大的位移 + 更大的圆角 + 阴影"来交代"整张卡离开了"。
+
+### 29.2 提示为什么"说一次就再也不提"
+
+`saidResWarn` / `saidFpsWarn` 这两个"本轮已提示"标记，1.31 只在 `startConnect()` 里清：
+
+```kotlin
+// 1.31
+private fun startConnect() {
+    saidResWarn = false
+    saidFpsWarn = false
+    ...
+}
+```
+
+而"重连"走的是另一条路：
+
+```
+reconnect() → restartSession() → resetStream() + startSession()
+```
+
+**完全绕过了 startConnect**。于是点过一次"知道了"之后，怎么重连都不会再提 ——
+看起来像"只弹一次"，其实是标记没人清。
+
+现在把清理搬进 `resetStream()`：每一条建链路径（首次、重连、自动重连的每一轮）都会经过它。
+语义也顺势简化成一句话 —— **只要没点过"不再提醒"，每轮连接都再说一次**。
+
+还有一个更直接的 bug：比例提示里"改成拉伸"那颗按钮：
+
+```kotlin
+// 1.31
+Runnable {
+    p.setHideResHint(true)          // ← 顺手把提示永久关了
+    setFit(...)
+}
+```
+
+用户只是想把画面拉满，并没有说"别再烦我"，但这一下等于替他做了"永不提示"的决定。
+1.32 起只有"不再提醒"那颗按钮写 `hideResHint`；"改成…"只切显示方式，并在 `setFit()`
+里把 `saidResWarn` 重新开闸（当轮不重复弹，下一轮连接再提）。
+
+### 29.3 竖屏里"保持适应"被折成两行
+
+对话框三个按钮：不再提醒 / 改成拉伸 / 保持适应。竖屏 360dp 放不下，而按钮用的是
+`TextView` 的默认换行 —— 于是"保持适应"变成"保持/适应"两行，看着像两个按钮叠在一起。
+
+两处一起改：
+
+1. **按钮文字不折行**（`isSingleLine = true` + `maxLines = 1`）。折行是布局该解决的问题，
+   不该让文字自己断开。
+2. **放不下就改竖排**。`Ui.actionBar()` 先按"一行文字"量出每个按钮的自然宽度
+   （`MeasureSpec.UNSPECIFIED`），加起来超过可用宽度就改成 `LinearLayout.VERTICAL`，
+   每个按钮 `MATCH_PARENT`，主要动作落在**最下面** —— 和横排"主要动作在最右"是同一套阅读顺序。
+
+**为什么不用横向滚动**：对话框里的按钮是要被看见的。藏在屏幕外、要用户先滑一下才发现，
+等于没有这个按钮。竖排多占两行高度，但每个都点得到。
+
+### 29.4 竖屏调试按钮：换行，不是横滑
+
+1.31 给十个调试按钮套了 `HorizontalScrollView` + `fillViewport`。逻辑上"放不下可以滑"，
+实测观感是**右边缘被裁**：滚动视图初始停在最左边，用户看到的是
+「去 Car+ / 解码 / 显示 / 重连」，后面六个（含「退出」）在屏幕外，既看不出能滑，也不知道还有。
+
+1.32 换成新写的 `FlowRow`（`FlowRow.kt`，约 120 行）：从左到右排，满了换下一行，
+每行整体右对齐。竖屏下十个按钮排成三行，34dp 高 + 6dp 间距，全都在屏幕上。
+
+顺带把 HUD 和按钮条装进一个竖直 `LinearLayout`：按钮变三行时 HUD 自动往下让，
+不再被按钮压住（原来两者都钉在 `TOP`，谁在上面纯看添加顺序）。
+
+`FlowRow` 的测量和布局用一个 `pack(avail)` 打包函数，保证两次算出来的分行完全一致 ——
+测量和布局各算一遍是自定义 ViewGroup 最容易踩的坑（宽度变了行数不一样，就会串位）。
+
+### 29.5 首页副标题回来了
+
+1.31 把"本机 CarLife 投屏"这行删了，理由是"应用名已经说了是什么"。上机之后发现：
+首页只剩一个名字，看不出这个 App 到底干嘛的 —— 车联相关的东西名字都长得差不多。
+
+1.32 恢复，文案改成 **「本地车联监看器」**。"本地"两个字是关键：画面在**本机**解码播放，
+不推到车机，这是它和常规投屏的根本区别。
+
+### 29.6 发给百度组件的车机名称
+
+`0x18003`（receiverInfo）有四个字符串字段。参考实现（`cpc` 的 `k4$f.c()`）填的是
+「平台 / 厂商 / 机型 / SDK」：
+
+```smali
+const-string v3, "Android"                  # field 1
+sget-object v4, Landroid/os/Build;->MANUFACTURER:Ljava/lang/String;   # field 4
+sget-object v5, Landroid/os/Build;->MODEL:Ljava/lang/String;          # field 14
+invoke-static {v1}, Ljava/lang/String;->valueOf(I)Ljava/lang/String;  # field 20 = SDK_INT
+```
+
+也就是说**四个字段都可能是"设备名"的候选**，而百度组件到底是哪一位渲染成车机名称，
+从它的 smali 里看不出来（整个包被混淆成 `a.smali`、`a0.smali`…）。
+
+1.29–1.31 只改了 field 1，所以对面还显示「百度CarLife+」（组件自己的默认值）。
+1.32 起**四个字段全填「车联小屏」**：读哪个都对。对端只校验"非空且 ≤1024 字节"
+（见 `Pb.receiverInfo`），中文没有风险。
+
+> 如果这样还是显示「百度CarLife+」，那就是百度组件自己的品牌字串（工具栏标题之类），
+> 跟我们发过去的身份无关 —— 那需要截图确认具体位置再说。
+
+### 29.7 这一轮改了什么
+
+| 项 | 1.31 | 1.32 |
+| --- | --- | --- |
+| 跟手返回 | 只有上层动，靠淡出收尾 | **双层**：下层 0.92 → 1、压暗 25% → 0 |
+| 首页返回幅度 | 20dp / 10% / 16% | 22dp / 14% / **42%** 屏宽 |
+| 提示频率 | 只在 `startConnect` 清标记，重连后不再提 | 每轮连接都提，直到按「不再提醒」 |
+| 比例提示"改成…" | 顺手写 `hideResHint`（永久关） | 只切适配方式，不关提示 |
+| 对话框按钮 | 文字会折行 | 不折行；放不下自动竖排 |
+| 竖屏调试按钮 | 横向滚动，右侧被裁 | **换行**（`FlowRow`），十个全可见 |
+| HUD 位置 | 与按钮同在 TOP，会重叠 | 装进竖直容器，跟着按钮往下 |
+| 首页副标题 | 无 | **「本地车联监看器」** |
+| 百度组件收到的车机名 | 只有 field 1 | **四个字段全填**「车联小屏」 |
+| 版本 | 1.31-1153 / code 34 | 1.32-1424 / code 35 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 29.8 实机验收
+
+```
+① 设置页按返回 → 上层缩成圆角卡往右让开，下面露出首页、且首页在"顶上来"
+   （不是一块静止的背景）；拖一半松手 → 两层一起弹回
+② 首页按返回 → 位移明显更大（近乎半屏），卡片是"被抽走"不是"淡掉"
+③ 竖屏连上后弹「投屏比例和手机不一致」→ 三个按钮**竖着排**，「保持适应」不折行
+   点「改成拉伸」→ 画面变拉伸；断开重连 → 提示**还在**
+   点「不再提醒」→ 重连后不再出现
+④ 帧率提示同理：点「知道了」后重连还会再弹；点「不再提醒」才彻底不弹
+⑤ 竖屏开调试模式 → 十个按钮排成三行全部可见，能点到「退出」；HUD 在按钮下面
+⑥ 首页标题下出现小字「本地车联监看器」
+⑦ Car+ 里看已连接设备名 → 显示「车联小屏」而不是「百度CarLife+」
+```
+
+---
+
+## 30. 1.33：调试栏收进右上角、画面不全屏的根因、几处文案
+
+十项需求，其中**六项是上机点出来的小毛病**。这一轮最值钱的不是改了哪几行，
+而是把「画面不全屏」这条查到了**结构性原因**上 —— 它不是某一次改坏，
+而是「谁负责把 Surface 摆对」这件事一直没有兜底。
+
+### 30.1 调试栏：去掉「去 Car+」，横屏收成右上角一块
+
+**去掉「去 Car+」**。它唯一的作用是让 Car+ 重新 bind 那七个端口，而那一步
+`reconnect()` 里本来就会自动做（`断开 → 拉起 Car+ → 重连`）。摆在投屏页上的后果
+只有一个：误点之后 Car+ 顶到前台，自己的画面被藏起来，看着像「应用挂了」。
+顺带那排按钮从十个变九个。
+
+**横屏排布**。1.32 的 `FlowRow` 是 `MATCH_PARENT` 宽度 + 每行右对齐：竖屏（360dp）
+它折成三行没问题，横屏（800+dp）九个按钮正好**一行排满整屏**，像一条横幅压在画面上，
+这是「难看」的来源。
+
+现在给 `FlowRow` 加一个 `maxWidth`（调试栏取 420dp），它只影响**换行位置**、
+不压窄按钮；整块宽度又改成 `WRAP_CONTENT` + `gravity = END`：
+
+```kotlin
+bar.maxWidth = dp(420)
+val barLp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+barLp.gravity = Gravity.END
+topBox.addView(bar, barLp)
+```
+
+```
+横屏 420dp 上限  →  折成两行，整块贴在右上角，只占屏幕右侧一条
+竖屏 344dp 可用  →  没到上限，等于不生效（仍然是能排几排几排）
+```
+
+`FlowRow` 里那条限制写在 `availWidth()`：
+
+```kotlin
+val cap = if (maxWidth > 0) maxWidth - paddingLeft - paddingRight else Int.MAX_VALUE
+return min(parentAvail, cap)
+```
+
+### 30.2 「画面不全屏」：三个入口，一个根因
+
+用户报的三条现象其实是同一件事：
+
+```
+① 连上之后关掉调试模式       → 顶部那块（HUD + 按钮）消失
+② 首次连接                   → 从首页切到投屏页，Surface 才刚创建
+③ 从设置页打开几个提醒开关再回来 → 投屏层 GONE → VISIBLE
+```
+
+三者的共同点是：**投屏层（或它的容器）重新走了一次布局，但 SurfaceView 那块
+子 surface 的几何没跟上**。表现是画面按旧尺寸缩在中间/一角，四周一圈黑。
+
+为什么以前抓不到：`applyLayerSize()` 的早退条件是「layoutParams 已经等于目标值」。
+而**子 surface 的几何和 layoutParams 是两回事** —— 参数对、缓冲区没 resize，
+这条早退就永远修不上。1.31 给首帧加了 `force` 三连，但那只覆盖「首帧」那一个时刻；
+关调试、切页面这些时刻一个 `force` 都没有。
+
+1.33 的做法是**三层保险**：
+
+| 层 | 触发点 | 干什么 |
+| --- | --- | --- |
+| 早退条件 | 每次 `applyLayerSize()` | 投屏层尺寸变了（`layerParentW/H` 对不上）也重下 |
+| 事件驱动 | 切到投屏页 / 开关调试模式 / `onResume` / 窗口重新拿到焦点 / 换适配方式 / 方向变化 / 视频尺寸变化 | 一律 `force = true`，其中切页面与开关调试各再补一次 120ms 后的 |
+| 常驻巡检 | `stats` 每 500ms | `healLayerSize()` 拿 **View 真实宽高** 和「按当前适配方式应该多大」对账，不一致就重下（1 秒最多修一次） |
+
+第三层是关键。前两层都要求「有个回调正好在那时候发生」，而用户报的这几个时刻
+**没有任何回调**。巡检只有两个整型比较，正常时零开销：
+
+```kotlin
+private fun healLayerSize() {
+    val want = TouchMap.layerSize(r.width, r.height, vw, vh, fitMode)
+    val paramsBad = lp.width != want[0] || lp.height != want[1]
+    val laidBad   = sv.width != want[0] || sv.height != want[1]   // ← 真正能抓住的那一半
+    if (!paramsBad && !laidBad) return
+    ...
+    applyLayerSize(force = true)
+}
+```
+
+顺手把几处「明明尺寸变了却用非 force」的调用全部改正：`onVideoSize`（两个引擎）、
+SPS 解析、`onConfigurationChanged`、`setFit`、首帧后那两次延时重摆。
+
+> 一句话总结：**别指望某一个回调把画面摆对，让它每半秒自己对一次账。**
+
+### 30.3 首页不放日志，竖屏日志让开状态栏
+
+首页只回答「连不连得上」这一个问题，底部那个「打开运行日志」按钮跟它无关 ——
+去掉（排障入口在设置页的「调试」分组，那里还要先开「调试模式」）。
+
+日志面板本身是 `MATCH_PARENT` 的整屏浮层，内边距 14/12dp。在投屏页没问题
+（系统栏被我们藏了，inset = 0），但从**首页/设置页**打开时状态栏是显示的，
+面板顶上那排「复制 / 关闭」正好压在时间和电量下面 —— 半截被盖住，还少一截可点区。
+
+修法是把 `systemBars` 的 inset 加进内边距（`Ui.padForSystemBars(panel)`）：
+它在投屏页上算出来是 0，所以同一句代码在两边都正确。
+
+### 30.4 文案：帧率路径、音频那一条
+
+**帧率提示**（1.31 起首连必弹一次）改两处：
+
+```
+旧  画面是在本机解码播放的，帧率由 Car+ 那边的编码帧率决定。
+    ⏎
+    帧率越高，滑动越顺。
+    ⏎
+    到 Car+ 的「设置 → 投屏」里把帧率改成 60 帧，画面会顺很多。
+
+新  画面是在本机解码播放的，帧率由 Car+ 那边的编码帧率决定。帧率越高，滑动越顺。
+    ⏎
+    到 Car+ 的「设置 → 显示设置 → 帧率设置」里改成 60 帧，画面会顺很多。
+```
+
+「帧率越高，滑动越顺」解释的是上一句（帧率由 Car+ 决定），**跟在后面是同一句话**；
+单独占一段只会把正文撑成五行，在竖屏的小框里全是换行。
+路径也按 Car+ 的实际菜单写全了三级：**设置 → 显示设置 → 帧率设置**。
+
+**音频提示**第一句改成「**CarLife 正在把音频传到应用再解码播放。**」
+原来的「传到本机再由这里解码播放」里，「本机」「这里」两个词说的是同一件事，
+读起来绕。
+
+### 30.5 关于手机上那个「百度CarLife+」弹窗
+
+1.32 把 `0x18003`（receiverInfo）的四个字段全填了「车联小屏」，实机确认：
+**CarLife 界面里显示的车机名已经是我们给的值**；但**跟系统发起连接时手机端的那个弹窗**
+仍然写「百度CarLife+」—— 那是百度组件自己的应用名/品牌字串，位于它自己进程的
+通知/Activity 标题里，`receiverInfo` 这条协议改不到它。
+
+结论：**这个不动**。它既不影响连接，也不影响显示，只是弹窗标题用了组件自己的名字。
+
+### 30.6 侧滑跟手：我们做的事就是「官方那条路」
+
+用户给的那份说明是对的 —— ColorOS 的侧滑跟手就是 Android 的**预测式返回**
+（Predictive Back），应用不需要针对 ColorOS 写任何东西。对照一下就清楚：
+
+| 文档说的 | 本包（1.28 起） |
+| --- | --- |
+| `androidx.activity` ≥ 1.6.0 + `OnBackPressedCallback` | 不用 AndroidX：**直接注册平台接口** `OnBackInvokedDispatcher`（androidx 那层就是它的包装），没有依赖可升 |
+| 弃用 `onBackPressed()` / `KEYCODE_BACK` | 已迁；`onBackPressed()` 只是 33 以下/旧 ROM 的兜底 |
+| `handleOnBackProgressed` 拿手势进度 | `OnBackAnimationCallback.onBackProgressed` → 按 `e.progress` 驱动层叠形变 |
+| Manifest 里 `enableOnBackInvokedCallback` | 已是 `true`（36 上本来也不可关） |
+| 临时用 `false` 关掉 | 不用 —— 33 上自动退化成普通 `OnBackInvokedCallback`（无跟手，行为一致） |
+
+**不需要改代码**。1.32 加的双层视差（上层 1 → 0.86/0.90/0.96，下层 0.92 → 1.0、
+压暗 25% → 0）就是「自定义跟手」那一档，本来就要靠进度回调自己画 —— 系统不会替应用
+画页面内部，只会画窗口之间的过场。
+
+### 30.7 这一轮改了什么
+
+| 项 | 1.32 | 1.33 |
+| --- | --- | --- |
+| 调试栏按钮 | 十个，含「去 Car+」 | **九个**，去掉「去 Car+」 |
+| 横屏调试栏 | 一整行横贯屏幕顶部 | **限宽 420dp，收成右上角一块** |
+| 首页日志入口 | 调试模式开启时出现「打开运行日志」 | **去掉**（入口只在设置 → 调试） |
+| 日志面板 | 顶部压状态栏 | **让开状态栏**（加 systemBars inset） |
+| 画面不全屏 | 只在首帧 force 三次 | **容器变化 / 六个事件 / 每 500ms 对账** |
+| 帧率提示路径 | 设置 → 投屏 | **设置 → 显示设置 → 帧率设置** |
+| 帧率提示正文 | 「帧率越高，滑动越顺」单独一段 | **并入上一句** |
+| 音频提示 | 「传到本机再由这里解码播放」 | **「传到应用再解码播放」** |
+| 百度弹窗「百度CarLife+」 | 试图靠 receiverInfo 改 | **不改**（组件自己的品牌串） |
+| 侧滑 | 双层跟手 | 不变（核对过：已是官方预测式返回那条路） |
+| 版本 | 1.32-1424 / code 35 | 1.33-1521 / code 36 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 30.8 实机验收
+
+```
+① 投屏页开调试模式 → 九个按钮，没有「去 Car+」
+② 横屏 + 调试模式 → 按钮不横贯整屏，折成两行贴在右上角
+③ 竖屏 + 调试模式 → 仍排成三行，全都点得到
+④ 连上之后进设置关掉「调试模式」再回投屏 → 画面铺满（拉伸档下必须满屏，无黑边）
+⑤ 首次连接 → 一进投屏页就是满屏，不用等第二次
+⑥ 设置里把「投屏分辨率提示 / 帧率提示」打开，回投屏 → 画面仍满屏
+⑦ 首页底部没有「打开运行日志」；设置 → 调试里还能打开
+⑧ 首页开日志 → 顶部「复制 / 关闭」在状态栏下面，不被时间和电量盖住
+⑨ 首连后弹帧率提示：正文三行以内，「帧率越高，滑动越顺」和上一句连在一起；
+   路径写的是「设置 → 显示设置 → 帧率设置」
+⑩ 音频提示第一句是「CarLife 正在把音频传到应用再解码播放。」
+⑪ 首页 / 设置页从边缘侧滑 → 卡片跟手让开，下方那层顶上来（与 1.32 一致）
+```
+
+---
+
+## 31. 1.34：把「首页退桌面」的返回动画还给系统
+
+用户上机反馈三条，都发生在 ColorOS 17（Android 16）上：
+
+```
+① 侧滑跟手的圆角不对
+② 从设置页侧滑回来会闪黑
+③ 侧滑退到桌面，背景是一整片黑
+```
+
+对着参考包 `OcarPlay-0.8.51.apk` 一比就清楚了 —— 它是对的，而它**一个返回 API 都没注册**。
+把它的 dex 扫了一遍：`OnBackInvokedDispatcher` / `OnBackAnimationCallback` / `BackEvent` /
+`clipToOutline` / `ViewOutlineProvider` 全部为零，`onBackPressed` 也没有。
+也就是说它的侧滑观感**完全是系统给的**：窗口缩成圆角卡片、带阴影、背后露出桌面壁纸。
+
+### 31.1 根因：我们自绘的那套，把系统那套顶掉了
+
+Android 官方的「添加对预测性返回手势的支持」里有一句关键的话：
+
+> 如果您的应用使用 `PRIORITY_DEFAULT` 或 `PRIORITY_OVERLAY` 启用 `OnBackPressedCallback`
+> 或 `OnBackInvokedCallback`，则**预测性返回动画不会运行**，并且您必须处理返回事件。
+
+反过来读就是：**只要挂了消费型回调，系统就退出这个舞台**。于是我们 1.30 起自绘的
+「首页缩小 14%、加 22dp 圆角、往右飞 42% 屏宽」，实际是在系统本该画的那张卡片上，
+又叠了一张自己画的 —— 而它让开之后露出的，是 `root` 那块写死的 `Color.BLACK`。
+
+三条现象一条对一条：
+
+| 现象 | 真实原因 |
+| --- | --- |
+| 圆角不对 | 看到的是**我们的 22dp 圆角**，不是系统按窗口尺寸算的圆角；而且层已经缩到 0.86，视觉半径只有 19dp |
+| 桌面是黑的 | 卡片让开后露出来的是 `root.setBackgroundColor(Color.BLACK)`，不是桌面 —— 我们画不出窗口外面的东西 |
+| 设置回来闪黑 | 见 31.3：跟手演完之后 `showPage()` 又播了一次 `alpha 0 → 1` 的入场淡入 |
+
+**这笔账在自绘这条路上是还不掉的**：窗口之外（桌面）我们根本画不到，
+除非把窗口做成 translucent —— 而投屏层的 `SurfaceView` 在透明窗口里会出别的问题，不值。
+
+### 31.2 修法：按页面换「谁处理这次返回」
+
+`OnBackInvokedDispatcher` 上其实有第二种优先级，Android 16 新增：
+
+```kotlin
+public static final int PRIORITY_DEFAULT = 0;
+public static final int PRIORITY_OVERLAY = 1000000;
+public static final int PRIORITY_SYSTEM_NAVIGATION_OBSERVER = -2;   // API 36
+```
+
+`PRIORITY_SYSTEM_NAVIGATION_OBSERVER` 的语义是**观察者**：它收到返回通知，但**不消费**事件 ——
+系统照常播 back-to-home 动画并收掉 Activity。文档原话：
+
+> On Android 16 and higher: Use `OnBackInvokedCallback` with
+> `PRIORITY_SYSTEM_NAVIGATION_OBSERVER`. This creates an observer callback that
+> doesn't consume the back event... while still allowing the back-to-home animation to play.
+
+于是 `syncBackCallback()` 按页面来回换：
+
+```
+首页（日志面板没盖着）  →  注销消费型，注册 observer   →  系统动画 + 系统收尾
+设置页 / 投屏页 / 日志面板盖着  →  注销 observer，注册消费型  →  我们自己画跟手
+```
+
+```kotlin
+private fun syncBackCallback() {
+    val wantSystem = page == PAGE_HOME && !logPanelOpen() && Build.VERSION.SDK_INT >= 36
+    if (want == backMode) return          // 已经在位就别重复挂
+    ... 先 unregister 旧的那条，再 register 新的 ...
+}
+```
+
+调用点：`installBackHandler()`、`showPage()`、`showLog()`、`handleBack()` 关面板之后、
+`setDebugMode()` 关调试之后、`onResume()`（系统可能重置过开关）。
+
+33~35 上没有这个优先级，`backSwipeLayer()` 仍然返回 `homeLayer` 自己画 —— 拿不到系统动画时，
+总比「拖半天不动、松手直接消失」强。
+
+### 31.3 闪黑：跟手演完又淡入一次
+
+`endBackSwipe(false)` 之后紧接着 `handleBack()` → `showPage(PAGE_HOME)`，
+而 `showPage` 里对「换页」无条件播 `enterAnimation()`：`alpha = 0f` → 180ms 淡入。
+
+那 180ms 里首页其实还没画上去，露出来的是 root 的底色 —— 深色主题下就是纯黑。
+1.33 起 root 还是写死的 `Color.BLACK`，于是「设置侧滑回来闪一下黑」稳定复现。
+
+两处都改了：
+
+```kotlin
+// 1) 跟手已经把这个过渡演完了，别再来一次淡入
+suppressEnterAnim = page == PAGE_SETTINGS      // endBackSwipe() 里置位
+if (prev != p && !suppressEnterAnim) enterAnimation(...)   // showPage() 里消费
+
+// 2) root 底色跟着页面走：投屏页黑（画面外面本来就该黑），其余两页跟主题
+root?.setBackgroundColor(if (p == PAGE_CAST) Color.BLACK else Ui.SURFACE)
+```
+
+### 31.4 投屏页不设圆角：SurfaceView 裁不住
+
+`clipToOutline` 裁的是 **View 树**；投屏层里那颗 `SurfaceView` 有自己的 Surface，
+由 SurfaceFlinger 单独合成，父级的轮廓管不到它。装上去的结果是：
+外层卡片是圆角、里面那块画面还是直角，四个角像被啃掉一块。
+
+所以 `beginBackSwipe()` / `progressBackSwipe()` 都加了条件 —— **只有设置页装圆角**：
+
+```kotlin
+if (page == PAGE_SETTINGS) {
+    v.clipToOutline = true
+    v.outlineProvider = swipeOutline
+}
+swipeRound = if (page == PAGE_SETTINGS) dp(corner) * p else 0f
+```
+
+投屏页那边只保留位移（4% 缩放、6% 让开、8dp 抬起），松手弹「重连 / 首页 / 退出」。
+
+### 31.5 这一轮改了什么
+
+| 项 | 1.33 | 1.34 |
+| --- | --- | --- |
+| 首页退桌面 | 自绘：22dp / 14% / 42% / 22dp | **系统窗口动画**（observer，不消费事件） |
+| 圆角 | 我们画的 22dp | **系统给的** |
+| 退桌面背景 | `root` 的纯黑 | **桌面壁纸** |
+| 设置页跟手 | 自绘层叠 18dp | 不变（系统不播，不打架） |
+| 设置页返回 | 跟手 + 再淡入一次 → 闪黑 | **跳过淡入** |
+| 投屏页跟手 | 圆角 12dp（裁不掉画面） | **不设圆角**，只位移 |
+| root 底色 | 写死 `Color.BLACK` | 投屏页黑 / 其余 `Ui.SURFACE` |
+| 返回回调 | 一条 `PRIORITY_DEFAULT` 常驻 | **两条按页面切换** |
+| 版本 | 1.33-1521 / code 36 | 1.34-1604 / code 37 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 31.6 实机验收
+
+```
+① 首页从边缘侧滑 → 整窗缩成圆角卡片、带阴影，背后是桌面壁纸（不是黑），松手回桌面
+② 首页侧滑拖到一半松手反悔 → 卡片弹回原位，无黑边
+③ 首页 → 设置 → 从设置页侧滑返回 → 首页跟手顶上来，全程不闪黑
+④ 设置页侧滑时圆角是 18dp 的卡片，四周露出的不是纯黑
+⑤ 投屏页侧滑 → 画面跟着小幅让开，四个角没有「被啃掉」的直角；松手弹菜单
+⑥ 投屏中在首页侧滑退桌面 → 系统动画正常，回桌面后连接已断开
+⑦ 首页开日志面板 → 返回先关面板（不退出）；关掉后再返回 → 又是系统动画
+```
+
+> 一句话总结：**窗口之外的东西我们画不了，那就别抢系统那支笔。**
+
+---
+
+## 32. 1.35：设置页的层叠照「返回桌面」重做、调试栏真的贴在右上角
+
+两条需求，一条是观感（设置页进出的跟手与圆角），一条是布局（调试按钮的位置）。
+第一条挖出来的还是 **1.34 那次没改干净的地方**：首页那一档交给系统之后，
+设置页这一档仍然沿用了 1.32 的比例和做法，而它和系统那套根本不是同一个东西。
+
+### 32.1 病根：下面那层是半透明的，让开时露出的是窗口底色
+
+1.32 为了让「层叠」看得出来，给**下面那层**（首页）做了两件事：
+
+```kotlin
+u.scaleX = UNDER_SCALE     // 0.92 → 1
+u.alpha  = UNDER_DIM       // 0.75 → 1        ← 这一行是祸根
+```
+
+`alpha = 0.75` 的意思是「首页 25% 透明」。透明透出去的是什么？是**窗口自己的底色**
+（`root`，深色主题下是 `#1A1B20`，跟纯黑差不多）。于是设置页缩到 0.9 让开时，
+四周那一圈露出来的是「被压暗的首页 + 窗口底色」，观感就是**一圈黑**；
+而 0.92 → 1 这个缩放又让那圈黑在卡片还没动的时候就已经存在了。
+
+加上圆角是从 `0` **渐变到 18dp** 的 —— 拖动的头 20%（大概 20dp 的手指行程）里几乎看不到圆角，
+用户摸到的第一感觉就是「圆角不对」。系统的预测式返回不是这样：**手指一动，窗口就是一张
+满圆角的卡片**。
+
+三条对照：
+
+| 用户说的 | 1.34 的实际做法 | 系统（OcarPlay 的观感） |
+| --- | --- | --- |
+| 圆角不对 | 0 → 18dp 渐变，层还缩到 0.9（视觉 16dp） | 一拖就是满圆角，跟着缩放 |
+| 一圈黑 | 下面那层 alpha 0.75，透出窗口底色 | 后面那层铺满、不透明 |
+| 跟手不对 | 位移 30% 屏宽，像「推走」 | 几乎不位移，主要靠缩 |
+
+### 32.2 新比例：跟「侧滑返回桌面」一个量级
+
+```kotlin
+private const val CARD_ROUND_DP = 20    // 圆角，一拖就是满的
+private const val CARD_SHRINK   = 0.10f // 1 → 0.90
+private const val CARD_TRAVEL   = 0.10f // 10% 层宽
+private const val CARD_LIFT_DP  = 16    // 抬起（阴影）
+private const val SHADOW_DIM    = 0.14f // 下面那层被压暗的浓度
+```
+
+```kotlin
+// progressBackSwipe()
+if (page == PAGE_SETTINGS) {
+    v.scaleX = 1f - CARD_SHRINK * p
+    v.scaleY = v.scaleX
+    v.translationX = dir * v.width * CARD_TRAVEL * p
+    v.elevation = dp(CARD_LIFT_DP).toFloat() * p
+    v.alpha = 1f
+    underShadow?.alpha = swipeShadowStart * (1f - p)    // 只褪叠影
+    return
+}
+```
+
+**下面那层不再动**：不缩放、不改 alpha，永远铺满。`scaleX`/`alpha` 在 `beginBackSwipe()`
+里被显式压回 `1f` —— 这样即使上一轮留下过形变也不会带进来。
+
+### 32.3 压暗改走「夹层」
+
+不能调首页的 alpha，那就**在它上面盖一层黑**。三层在 `root` 里的顺序改成：
+
+```
+cast  →  home  →  underShadow  →  settings
+```
+
+`underShadow` 是一块 `MATCH_PARENT` 的纯黑 `View`，只动 `alpha`（0 ↔ 0.14）：
+
+```kotlin
+val sh = View(this)
+sh.setBackgroundColor(Color.BLACK)
+sh.alpha = 0f
+sh.visibility = View.GONE
+underShadow = sh
+rt.addView(sh, MATCH_PARENT × MATCH_PARENT)   // 在 home 之后、settings 之前
+```
+
+它被设置页完全盖住，只有设置页让开的那一瞬间才露出来 —— 这正是「下面那层被压着」的视觉。
+而因为它是**不透明的黑叠在不透明的首页之上**，透出来的仍然是首页，不会透到窗口底色。
+
+### 32.4 进入也要是层叠，不能淡入
+
+1.34 的入场是 `alpha 0 → 1` + 8dp。问题有两层：
+
+1. 淡入的头几帧，新页面还没画上去，露的是窗口底色 —— 这就是「闪黑」；
+2. 只有新页在动、旧页原地不动，读不出「层级」。
+
+现在跟退出配成一对：
+
+```
+进入   新页从下方 28dp 升上来（带淡入）+ 首页压暗到 0.14
+退出   设置页缩成 0.90 圆角卡片让开 + 首页从压暗里亮回来
+```
+
+```kotlin
+private fun enterAnimation(layer: View?, fromBelow: Boolean = true) { ... }
+
+private fun setUnderLayerPushed(pushed: Boolean, dur: Long) {
+    val s = underShadow ?: return
+    s.animate().cancel()
+    if (pushed) { s.visibility = VISIBLE; s.animate().alpha(SHADOW_DIM).setDuration(dur).start() }
+    else        { s.animate().alpha(0f).setDuration(dur).withEndAction { s.visibility = GONE }.start() }
+}
+```
+
+`fromBelow = false` 专门给「从设置页退回首页」用：首页本来就在下面画着，
+再淡入一遍就是 1.34 那个闪黑。
+
+配套改的一行在 `showPage()`：
+
+```kotlin
+// 1.34：p == PAGE_HOME → VISIBLE，其余 GONE  →  设置页下面什么都没有
+homeLayer?.visibility = if (p == PAGE_CAST) View.GONE else View.VISIBLE
+```
+
+首页在「首页」和「设置页」两种状态下都保持可见（只是被盖住），层叠才有东西可露。
+
+### 32.5 松手不再「瞬间复位」
+
+1.34 的 `endBackSwipe(false)` 是：先把形变全部复位，再 `handleBack()` 切页。
+卡片明明已经缩到 0.9、手一松却先弹回满屏再消失，中间那一下很跳。
+
+现在提交时**接着往同一边把卡片抽走**，走完再切页：
+
+```kotlin
+v.animate().scaleX(0.86f).scaleY(0.86f)
+    .translationX(swipeDir * v.width * 0.42f)
+    .alpha(0f).setDuration(200)
+    .withEndAction { resetSwipeLook(v); backCommitting = false; handleBack() }
+```
+
+两个配套细节：
+
+* **`backCommitting` 闸门**。收走那 200ms 里如果又触发一次返回，`handleBack()` 会多跑一遍 ——
+  从设置页回首页之后又退一次，直接退出应用。所以 `endBackSwipe` 改成返回 `Boolean`
+  （true = 「这次我接了，演完自己切页」），`onBackInvoked` 只看返回值：
+  ```kotlin
+  if (!endBackSwipe(false)) handleBack()
+  ```
+* **圆角要单独补间**。圆角不是 View 属性，是 `swipeOutline` 每帧读 `swipeRound` 画出来的，
+  `ViewPropertyAnimator` 管不到。取消手势时用 `ValueAnimator` 把它从当前值降到 0，
+  否则会「卡片弹回原位但还是圆的，最后一下突然变直角」。
+
+### 32.6 调试按钮：钉在真右上角
+
+1.34 的顶栏是个竖直 `LinearLayout`：HUD 一行在上，按钮块在下。于是按钮块**永远**落在
+「HUD 那条水平线之下」的右侧 —— 用户看到的就是「不在右上角」。而预览页没画 HUD，
+对比下来更明显。
+
+换成 `FrameLayout`，两块各贴一个角：
+
+```kotlin
+val topBox = FrameLayout(this)
+topBox.clipChildren = false          // 竖屏时 HUD 要挪到按钮块下面，会超出这块高度
+
+topBox.addView(hd,  LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START))
+topBox.addView(bar, LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncTopArea() }
+```
+
+窄屏（360dp）里九个按钮折成三行，本身就横跨整行，一定会压到 HUD。这时候让 HUD 退到
+按钮块**下面** —— 它只是参数，按钮点得到才是硬要求：
+
+```kotlin
+private fun syncTopArea() {
+    val clash = hd.width + bar.width + dp(12) > area.width
+    hd.animate().translationY(if (clash) bar.height.toFloat() else 0f).setDuration(140).start()
+}
+```
+
+横屏（800+dp）两块放得下，就是并排：HUD 左上、按钮右上，同一行。
+
+### 32.7 这一轮改了什么
+
+| 项 | 1.34 | 1.35 |
+| --- | --- | --- |
+| 设置页跟手缩放 | 缩 10%、让开 30% 屏宽 | **缩 10%、让开 10%**（系统量级） |
+| 设置页圆角 | 0 → 18dp 渐变 | **一拖就满 20dp** |
+| 下面那层缩放 | 0.92 → 1 | **不动**（恒 1） |
+| 下面那层压暗 | `alpha 0.75 → 1`（透窗口底色） | **独立黑夹层 0.14 → 0** |
+| 设置页下方露出 | 被压暗的首页 + 一圈黑 | **完整的首页** |
+| 进入设置页 | alpha 0 → 1 淡入 + 8dp | **从下 28dp 升起 + 首页压暗** |
+| 从设置页回首页 | 淡入（`suppressEnterAnim` 兜） | **不淡入，只褪压暗** |
+| 松手提交 | 瞬间复位再切页 | **接着抽走（200ms）再切页** |
+| 重复返回 | 可能连退两次 | `backCommitting` 闸门 |
+| 圆角弹回 | 一次性归零 | `ValueAnimator` 补间 |
+| 调试按钮块 | 竖直容器里、HUD 下面一行 | **FrameLayout 贴 TOP\|END（真右上角）** |
+| 窄屏 HUD | 被按钮压住 | **自动让到按钮块下方** |
+| 版本 | 1.34-1604 / code 37 | 1.35-1635 / code 38 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 32.8 实机验收
+
+```
+① 首页 → 设置 → 从设置页侧滑：卡片一拖就是圆角，四周露出的是首页（不是黑）
+② 侧滑拖到一半反悔：卡片弹回、圆角跟着收回，全程无黑边
+③ 侧滑一路拖到底松手：卡片往同一边被抽走，接上首页，中间不弹回、不闪黑
+④ 重复快速侧滑两次：只退一页（不会直接退出应用）
+⑤ 首页点「设置」进入：设置页从下方升上来，首页被压暗；退出时反向
+⑥ 投屏页开调试：横屏时 HUD 在左上、九个按钮在右上，同一行
+⑦ 竖屏开调试：按钮块贴右上，HUD 自动移到按钮块下方，两者不重叠
+⑧ 旋转屏幕：HUD 与按钮块的相对位置跟着重算
+⑨ 首页从边缘侧滑退桌面：仍是系统的圆角卡片 + 桌面壁纸（1.34 的行为不变）
+```
+
+---
+
+## 33. 1.36：设置页照 OcarPlay 的样子「整页让开」
+
+用户给了一张 OcarPlay 的实机截图（正在从设置页侧滑回首页），说「应该是这种效果」。
+对着截图量了一下比例，1.35 那一版差得不是一星半点。
+
+### 33.1 截图里量出来的三个数
+
+```
+卡片左边缘              屏宽的 37% 左右（手指大概也拖了这么远）
+圆角                    弧长换算约 26dp
+卡片与后面那页         几乎同尺寸 —— 没有明显缩小
+```
+
+1.35 给的是「缩 10% + 位移 10%」。位移 10% 意味着**拖到底卡片也只让开 36dp**，
+露出来的那一条根本读不出「下面是首页」，观感上就是「页面抖了一下」。这是这一版
+唯一要改的东西。
+
+### 33.2 新比例
+
+```kotlin
+private const val CARD_ROUND_DP = 26
+private const val CARD_SHRINK  = 0.04f    // 1 → 0.96，几乎不缩
+private const val CARD_TRAVEL  = 0.45f    // 45% 层宽，跟着手指把整页推走
+private const val CARD_LIFT_DP = 22
+private const val SHADOW_DIM   = 0.12f
+private const val ENTER_MS     = 260L
+```
+
+`translationX = dir * width * CARD_TRAVEL * progress` —— **和手指 1:1**。
+进度 1 时卡片露出 45% 屏宽，松手再由收走动画补完最后一段。
+
+### 33.3 松手：整页滑出，不再「缩着淡出」
+
+1.35 的收走是 `scale 0.86 + 位移 42% + alpha → 0`。缩着淡出读起来是「化掉」，
+不是「一张纸被抽走」。现在：
+
+```kotlin
+v.animate()
+    .scaleX(0.94f).scaleY(0.94f)
+    .translationX(swipeDir * v.width * 1.02f)   // 整页出屏
+    .alpha(1f)                                  // 不淡出
+    .setDuration(260)
+    .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+```
+
+`alpha` 保持 1 很关键：卡片是滑出去的，离开视野靠的是位移，不是透明。
+
+### 33.4 进入设置页 = 倒放
+
+同一组常量的反向运动：设置页从右侧 `45% 层宽` 滑进来、圆角从 `26dp` 收到 0、
+首页在后面被压暗。仍然**不用淡入** —— 淡入的头几帧新页还没画上去，露的是窗口底色。
+
+```kotlin
+layer.translationX = w * CARD_TRAVEL
+swipeRound = dp(CARD_ROUND_DP)
+layer.animate().translationX(0f).setDuration(ENTER_MS)
+fadeSwipeRound(layer, swipeRound, 0f, ENTER_MS)
+```
+
+两个配套修正：
+
+* **手指一动就掐掉进场动画**。`beginBackSwipe()` 里先 `v.animate().cancel()`，
+  再 `roundAnim?.cancel()` —— 进场动画和跟手抢的是同一组属性，不掐掉的话手指
+  一动就被自己的补间拽回去。
+* **圆角补间单独管**。圆角不是 View 属性，是 `swipeOutline` 每帧读 `swipeRound`
+  画出来的；`roundAnim` 存着那个 `ValueAnimator`，`resetSwipeLook()` 里一并取消，
+  免得「已经复位成直角、又被那个补间拉回圆角」。
+
+### 33.5 这一轮改了什么
+
+| 项 | 1.35 | 1.36 |
+| --- | --- | --- |
+| 跟随位移 | 10% 层宽（≈36dp） | **45% 层宽（≈160dp）** |
+| 缩放 | 1 → 0.90 | **1 → 0.96** |
+| 圆角 | 20dp | **26dp** |
+| 抬起 | 16dp | **22dp** |
+| 松手 | 缩 0.86 + 让开 42% + 淡出 | **整页滑出屏幕（102%），不淡出** |
+| 进入设置页 | 从下方 28dp 升起 | **从右侧 45% 滑进来、圆角收到 0** |
+| 进场途中上手 | 两套动画抢属性 | `beginBackSwipe()` 里先掐掉 |
+| 版本 | 1.35-1635 / code 38 | 1.36-1650 / code 39 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 33.6 实机验收
+
+```
+① 设置页侧滑：整页跟着手指往右走，拖到底时露出将近半屏首页
+② 圆角：手指刚动就已经是 26dp 的圆角，不是从直角渐变
+③ 卡片左侧有一条投影，后面那页看得清、不发黑
+④ 松手（过临界）→ 整页继续滑出屏幕，接上首页，中间不弹回
+⑤ 松手（没过临界）→ 弹回原位，圆角一路收回到直角
+⑥ 首页点「设置」→ 设置页从右侧滑进来，首页同时压暗；退出时反向
+⑦ 进入动画还没播完就上手侧滑 → 不打架，直接接管
+⑧ 首页侧滑退桌面：仍是系统动画（1.34 的行为不变）
+```
+
+## 34. 1.37：层叠的另一半 —— 下面那层也要跟着走
+
+用户看完 1.36 的实机后一句话点破：「不管左侧返回还是右侧返回，上层页面往右走，
+**下层页面也缓慢往右并逐渐从暗变亮**。很多应用都是这个标准效果。」
+
+1.36 把「卡片让开」做对了，但只做了一半：让开之后露出来的那块图是**钉死**的。
+
+### 34.1 1.36 差在哪
+
+```
+下层 scale=1 / alpha=1 / translationX=0     ← 三个属性全程不动
+只把 underShadow 的 alpha 从 0.12 褪到 0    ← 唯一的「变化」
+```
+
+读起来是「上层一张纸滑走，下面那块图钉在原地」。有位移、没有视差，眼睛就不认
+这是两层。另外两处：
+
+* **方向跟着起手边缘**。`swipeDir = if (swipeEdge == EDGE_RIGHT) -1 else 1` ——
+  右侧起手时整页往**左**飞。系统 back 的语义是「内容往右退出」，和手指从哪边
+  起手无关（iOS 也一样）。两个方向都试过的用户一眼就看出来「不对」。
+* **非手势返回是硬跳**。顶栏「‹ 返回」和返回键都走 `showPage(PAGE_HOME)`，
+  没有动画，直接换页。
+
+### 34.2 标准模型
+
+```
+               静止位         跟手（进度 p）              进度 1
+上层 设置页      0        →   +CARD_TRAVEL  × w × p   →  +0.45w
+下层 首页      -0.30w     →   -0.30w × (1-p)          →   0
+叠影 alpha      0.12      →   0.12 × (1-p)            →   0
+```
+
+```kotlin
+private const val CARD_TRAVEL = 0.45f   // 上层：45% 层宽，跟手 1:1
+private const val UNDER_TRAVEL = 0.30f  // 下层：视差，跟着挪 30%
+```
+
+比值 `0.30 : 0.45 = 2 : 3`。给成和上层一样，两页就是硬贴在一起平移（没有层）；
+给成 0，就是 1.36 的「钉死」。0.3 这个量级是 iOS 侧滑返回、也是绝大多数
+Material 应用的手感。
+
+**静止位为什么能是 `-0.30w`**：设置页整屏盖着它，这个位置平时根本看不见。
+一上手就从这儿往右归位，起点天然就是它 —— 所以没有「起手跳一下」。
+它由**进入设置页的动画**放到那儿（见 34.5），不是跟手时才摆上去的。
+
+### 34.3 为什么不会露出空隙
+
+下层跟着右移，直觉上会担心左侧漏出一条底色。算一下：
+
+```
+下层右边界 = w - 0.30w·(1-p)
+上层左边界 = 0.45w·p
+差值       = w·(0.55 - 0.25p)  ≥ 0.30w        （p ∈ [0,1]）
+```
+
+恒为正，且最坏情况还富余 30% 屏宽。**上层的左边缘永远追不上下层的右边缘**，
+所以让开的那一块里始终有下层的像素。
+
+### 34.4 `underShadow` 必须跟着一起走
+
+它是一块独立的 `MATCH_PARENT` 纯黑 `View`，夹在首页与设置页之间（调下层 alpha
+会把窗口底色透出来，1.32 那一圈黑就是这么来的）。它**不代表**首页的位置，只是
+贴在上面的一层膜 —— 所以下层一移，它必须同步 `translationX`，否则上层让开后
+左侧露出来的是「一块没跟着动的黑」。
+
+四处都要同步：`beginBackSwipe` / `progressBackSwipe` / `endBackSwipe`（两端）/
+`enterAnimation`。
+
+### 34.5 三条路径，同一套参数
+
+| 路径 | 做法 |
+| --- | --- |
+| 手势返回 | `begin` 把下层摆到 `-0.30w` → `progress` 按 `(1-p)` 归位 → `end` 接着归到 0 |
+| 顶栏「‹ 返回」/ 返回键 | 新增 `leaveSettings()`：设置页支圆角滑出 102%，首页 `-0.30w → 0`，叠影褪 0 |
+| 进入设置页 | `enterAnimation()` 倒放：设置页 `0.45w → 0`，首页 `0 → -0.30w`，叠影 `0 → 0.12` |
+
+`leaveSettings()` 里把 `suppressEnterAnim = true` 再 `showPage(PAGE_HOME)` ——
+动画已经演完，`showPage` 再淡入一次就是那 200ms 的闪黑。
+
+### 34.6 这一轮改了什么
+
+| 项 | 1.36 | 1.37 |
+| --- | --- | --- |
+| 下层位移 | 0（钉死） | **`-0.30w → 0` 视差** |
+| 下层明暗 | 只褪叠影 | **褪叠影 + 跟着一起位移**（从暗到亮） |
+| 方向 | 跟 `swipeEdge` 取正负 | **恒向右**（与系统语义一致） |
+| 非手势返回 | `showPage` 硬跳 | **`leaveSettings()` 完整播放** |
+| 静止位 | 无（下层在 0） | **`-0.30w`**（被盖住，看不见） |
+| 版本 | 1.36-1650 / code 39 | 1.37 / code 40 |
+| 自测 | 266 项 | 266 项全绿 |
+
+### 34.7 实机验收
+
+```
+① 设置页侧滑（左边起手）：整页往右走，首页也慢慢往右跟上来，同时由暗变亮
+② 设置页侧滑（右边起手）：**同一个方向** —— 整页仍是往右走，不是往左飞
+③ 拖到底：两页都在动，上层让开近半屏，露出的首页是「活的」（跟手、亮着）
+④ 松手确认：上层滑出，下层正好落到 0，切页那一刻不跳
+⑤ 松手反悔：下层退回 -30% 的位置重新变暗，上层弹回
+⑥ 进设置页：设置页从右侧滑入，首页同时往左退半步并变暗 —— 与退出严格互逆
+⑦ 点「‹ 返回」/ 按返回键：与手势同一条曲线，不再硬跳
+⑧ 首页退桌面：仍是系统动画（1.34 起的行为不变）
+```
+
+---
+
+## 35. 1.38：照 Android 设计规范重构 UI、修 HUD、设置改底栏导航
+
+三条需求：① 照着 `android-design-guidelines` 技能（106 条规则 / 10 类）重构整个 UI；
+② 调试模式横屏刚进入时左上角参数正常，切到首页再回去就异常，竖屏一直都异常、显示不全；
+③ 设置页改到底栏导航。
+
+### 35.1 底栏导航（M3 §2.1）
+
+设置从「首页右上角的一颗文字按钮」变成底栏的一项。规范要求底栏 **3~5 个目的地**，
+于是把设置页最底下那组「关于」拆成第三页 —— 正好三个，顺带把设置页缩短三分之一。
+
+```
+首页(HomeScreen) ─┐
+设置(SettingsScreen) ─┼─ 都是「盖在首页上的一层」，层叠返回原样保留
+关于(AboutScreen) ─┘
+投屏页：不是底栏目的地，底栏整块藏起来（画面必须吃满整屏）
+```
+
+新增 `M3Icon.kt`：**手画的 24dp 矢量**。这个 APK 没有 `res/`（见 build.sh），
+拿不到 `@drawable/ic_*`，`android.R.drawable.*` 还是 Holo 时代的造型。
+照 Material Symbols 的几何在 24×24 网格上画，选中实心（`Path.op` 差集挖空）、
+未选中描边（R2.3）。
+
+`Ui.navigationBar()` 的规格：高 80dp、指示器 64×32 圆角 16（secondaryContainer，
+R2.4）、图标 24dp、标签 12sp medium 常显（R2.2）、item 触摸目标 ≥48dp（R6.5）、
+底色 surface-container 不画分割线。
+
+`showPage` / `onNavPick` / `openSub` / `leaveSub`：三个目的地共用同一套转场 ——
+进设置 / 关于仍是「从右侧滑入 + 首页压暗」，回首页仍是层叠退场。
+**不做 tab 之间的瞬间切换**：这两页本来就是压在首页上的，直接换会丢掉层级。
+
+### 35.2 HUD「竖屏显示不全 / 切页后错位」
+
+两个独立根因，都对着一处代码（`syncTopArea`）：
+
+| 现象 | 根因 | 修法 |
+| --- | --- | --- |
+| 竖屏参数显示不全 | HUD 是 `WRAP_CONTENT` 的**单行**等宽字，竖屏 360dp 放不下最长那几行（分辨率 / 帧率 / 键位），顶出屏幕右边被裁 | `maxWidth = 屏宽 - 24dp` + `maxLines = 12`，宁可折两行不被吃掉 |
+| 竖屏显示不全（另一半） | HUD 是用 `translationY` 挪到按钮块下面的，FrameLayout 量高度**只看布局框、不算位移**，多出来那一截被裁 | 冲突时把 `topArea.minimumHeight` 撑到 `bar.height + hud.height` |
+| 横屏切首页再回来错位 | 切页那一帧宽高还是上一页的（全是 0），旧代码直接 `return`，HUD 停在上一次的位移上 | 宽高无效时 `post` 一次下一帧重算（`topRetry` 防自咬）；`showPage` / `applyDebugVisibility` / `onConfigurationChanged` 三处都补 `post` + 200ms 兜底 |
+
+另外 `applyDebugVisibility` 打开调试时先把 `translationY` 归零再重判 ——
+上一轮在竖屏让过位，这一轮横屏就该回到 0。
+
+### 35.3 M3 规范对齐
+
+| 项 | 之前 | 现在 |
+| --- | --- | --- |
+| 触摸目标 | 文字按钮 32dp、底栏无 | 一律 ≥48dp（`minimumHeight` + 胶囊圆角跟着 48 走） |
+| 字号 | 首页标题 26sp、按钮 15sp、提示 13sp、箭头 18sp —— 全不在 M3 的 15 档里 | 归位到 24 / 22 / 16 / 14 / 12 五档，`SP_*` 常量集中管理 |
+| 页头 | 首页 26sp、设置页 22sp + 返回箭头，两页两套 | `Ui.pageHeader()`：64dp、headlineSmall 24 + bodyMedium 14，三页同一规格 |
+| 无障碍 | 状态色点、进度条会被 TalkBack 念「图片」 | `importantForAccessibility = NO`（语义由文字承担，R6.1） |
+| 图标 | 无 | `M3Icon`（filled / outlined 双态） |
+
+调试栏那九个浮层按钮**视觉仍是 34dp**（做太高会挡住画面，用户也明确嫌过它占地方），
+但热区扩到 48dp：`FlowRow.dispatchTouchEvent` 自己做命中测试，向上下各扩 7dp、
+左右各扩 5dp —— 12dp 的缝刚好被两份 7dp 铺满，相邻两行不互偷。
+没用系统的 `TouchDelegate`：它的公开构造一次只带一个矩形 + 一个目标，
+九个按钮要九个热区，而 `addHitRect` 在公开 SDK 里是 @hide。
+
+### 35.4 实机验收
+
+```
+① 底栏三页可切，选中项 filled 图标 + 指示器 + 强调色三样一起变
+② 进设置 / 关于：从右侧滑入、首页压暗；回首页：层叠退场、首页由暗变亮
+③ 投屏页：底栏整块不见，画面吃满整屏
+④ 横屏调试：HUD 左上角、按钮块右上角；窄屏时 HUD 退到按钮块下面且**完整可见**
+⑤ 竖屏调试：参数折行后完整可见，不再被屏幕右边裁掉
+⑥ 横屏进投屏 → 回首页 → 再进投屏：HUD 位置正确，不停在上一轮的位移上
+⑦ 调试按钮：视觉仍紧凑，但边缘那一圈也点得响（48dp 热区）
+⑧ 首页退桌面：仍是系统动画
+```
+
+---
+
+## 36. 1.39：Tab 化（左右滑动）、新色板、层叠返回退役
+
+用户六条：① 三个页面支持左右滑动；② 点击动画跟左右滑动切换的动画一致；
+③ 暗色模式未选中的底栏图标看不清；④ 界面已经改成 tab 了，取消层叠式返回动画；
+⑤ 删除「恢复所有提示」按钮；⑥ 根据新的 skill 重新选择应用配色（亮 + 暗）。
+
+### 36.1 架构：从「页压页」到「平级 tab」
+
+```
+1.38 及以前                          1.39
+root(FrameLayout)                   root(FrameLayout)
+├─ cast(投屏层)                     ├─ cast(投屏层)      GONE ⇄ VISIBLE
+├─ home    ┐ 三层叠着，              ├─ pager(自绘)      MATCH，里面三页并排
+├─ shadow  │ 谁盖谁靠 z-order        │   ├─ 首页(0)
+├─ settings┘                        │   ├─ 设置(1)
+├─ about                            │   └─ 关于(2)
+└─ navbar(底栏)                     └─ navbar(底栏)      常驻，投屏页整块隐藏
+```
+
+新增 `Pager.kt`（约 250 行）：**自绘横向翻页容器**。这个包没有 Gradle、
+没有 androidx 依赖（build.sh 是 kotlinc + d8 直接出包），引不进 ViewPager2，
+所以只做它最核心的那部分：
+
+| 能力 | 实现 |
+| --- | --- |
+| 三页并排 | `onMeasure` 按容器尺寸 EXACTLY 量每个子视图；`onLayout` 把第 i 个摆到 `i×宽` |
+| 跟手拖 | `onInterceptTouchEvent` 方向判定（横移超 slop **且大于**竖移才抢，判给竖滚就再不翻案）；`scrollTo(起点 − dx)` |
+| 甩动 | `VelocityTracker`，超过 `scaledMinimumFlingVelocity` 按速度方向翻页，否则吸附到最近一页 |
+| 落页 | `animateTo()`：260ms `PathInterpolator(.2,0,0,1)`，**点击 / 甩动 / 返回确认三条路共用** |
+| 预测式返回 | `backProgress(p)` 直接把进度写成 scrollX；`settleBack()` 反悔弹回（规范 R2.13） |
+| 旋转 | `onSizeChanged` 按新页宽重排 scrollX |
+
+`ValueAnimator` 的结束回调自己补了一个 `doOnEnd` —— framework 没有
+`withEndAction`，而且必须区分「正常结束」和「被 cancel」（cancel 之后系统也会调
+一次 `onAnimationEnd`，不区分会把错误页码报出去）。
+
+**层叠返回整套删除**：`enterAnimation` / `setUnderLayerPushed` / `beginBackSwipe` /
+`progressBackSwipe` / `endBackSwipe` / `leaveSub` / `fadeSwipeRound` / `resetSwipeLook` /
+`underRestX` / `underBackLayer` / `backSwipeLayer` / `swipeOutline` / `underShadow`，
+以及 `CARD_ROUND_DP` / `CARD_SHRINK` / `CARD_TRAVEL` / `CARD_LIFT_DP` / `UNDER_TRAVEL` /
+`SHADOW_DIM` / `ENTER_MS` 七个常量。它本来是为了解决「页压页」的层级问题，
+而 tab 就是平级的 —— 再留着就是两层动画语言并存。
+
+返回的分流（`handleBack`）：
+
+```
+日志面板开着 → 关面板
+投屏页       → 弹「重连 / 首页 / 退出」（保留 4% 缩放 + 6% 位移的小幅跟手）
+设置 / 关于  → pager.animateTo(0)，与点底栏「首页」同一条曲线
+首页         → quit()（36+ 由系统播预测式返回动画，PRIORITY_SYSTEM_NAVIGATION_OBSERVER）
+```
+
+### 36.2 底栏：暗色未选中图标看不清
+
+**根因不是颜色，是结构**：图标被 `addView` 进了指示器（`ind`），而未选中时
+指示器是 `INVISIBLE` —— INVISIBLE 不测量不绘制，**子视图跟着一起消失**。
+于是未选中项只剩一颗标签，暗色底下栏看起来就是「三个标签 + 一颗图标」。
+
+修法：指示器与图标改成**兄弟层**（`slot` FrameLayout 里并排绝对居中），
+图标常驻，药丸只管自己的底色。选中色同时按 M3 规范归位：
+
+| | 1.38 | 1.39（M3 §2.1） |
+| --- | --- | --- |
+| 选中图标 | primary | **onSecondaryContainer**（它压在 secondaryContainer 药丸上） |
+| 选中标签 | primary | **onSurface** |
+| 未选中图标 / 标签 | onSurfaceVariant | onSurfaceVariant（#C3C6D6 压 #20232D，对比度 9.2:1） |
+
+### 36.3 配色：Material Theme Builder 从种子色生成
+
+按规范 R1.10（色调板必须从种子色生成，不允许手挑色调），用官方
+`material-color-utilities`（pip 安装，Material Theme Builder 的同款算法）
+以 **种子色 #0B57D0**（车联场景的 Azure 蓝）+ **TONAL_SPOT** 风格
+（M3 默认）生成亮 / 暗两套完整方案。动态取色（Material You，Android 12+）
+仍是默认，这套静态色板兜底（R1.1 / R1.11）。
+
+| 角色 | 亮（tone 40 起） | 暗（tone 80 起） |
+| --- | --- | --- |
+| surface | #FAF8FF | #10131C |
+| surface-container | #E9EAF8 | #20232D |
+| primary | #0042A6 | #B2C5FF |
+| on-primary | #FFFFFF | #002059 |
+| primary-container | #5D8DFF | #0063EF |
+| secondary-container | #8F8EB4 | #69698D |
+| on-surface | #181B25 | #ECEDFB |
+| on-surface-variant | #434654 | #C3C6D6 |
+| outline / variant | #616472 / #8E91A0 | #979AAA / #686C7A |
+| error | #98000A | #FFB4AB |
+| success（自定义） | #0B6D3E / 容器 #9EF5BA | #83D89F / 容器 #00522C |
+| warning（自定义） | #8B5000 / 容器 #FFDCBE | #FFB871 / 容器 #6A3C00 |
+
+对比度体检（脚本实测）：暗色 onSurface/surface = 15.97、onSurfaceVariant/
+surfaceContainer = 9.23、onSecondaryContainer/secondaryContainer = 5.24；
+亮色对应 16.31 / 7.84 /（按同法达标）。状态层（8% / 12%）也按新色板的
+on-surface / primary 重新算，不再是写死的白。
+
+### 36.4 删除「恢复所有提示」
+
+关于页排障分组只留「运行日志」。「恢复全部提示」删掉 —— 设置页的三颗
+「允许…提示」开关本来就是它的逐项版本，同一个能力不需要两个入口。
+`AboutScreen.Actions.onResetHints` / `DbgActivity.resetHints()` / `refreshAbout()` 一并删除。
+
+### 36.5 实机验收
+
+```
+① 三页左右滑动：跟手 1:1，甩动翻页，慢拖吸附最近一页
+② 竖滚不被抢：页面里的 ScrollView 正常上下滚（方向判定只给横移）
+③ 点底栏与滑动是同一动画：同 260ms、同曲线
+④ 暗色底栏：三个图标都在，未选中是描边 + onSurfaceVariant
+⑤ 返回（设置/关于）：滑回首页，和点「首页」一模一样；反悔弹回
+⑥ 返回（投屏页）：小幅跟手 + 「重连 / 首页 / 退出」弹窗
+⑦ 首页返回：仍是系统预测式返回动画
+⑧ 亮/暗两套色板：切换主题后整套重算，无残色
+⑨ 投屏页：底栏隐藏、画面吃满整屏；回来 HUD 不错位
+```
+
+---
+
+## 37. 1.40：四条实机反馈修复
+
+1.39 装真机后收回四条反馈，全部落在这一章。没有新功能，四个都是
+「看起来对、用起来错」的账。
+
+### 37.1 横屏点一下调试按钮，HUD 跑到左侧中间
+
+根因是 `syncTopArea()` 的 clash 判据：
+
+```
+旧：clash = HUD宽 + 按钮块宽 + 12dp > 顶栏宽  →  撞了就整体下移
+```
+
+横屏顶栏 800+dp、按钮块限宽 420dp，本该并排放得下。但 HUD 的宽度是
+**跟着文字长的** —— 点一下按钮，参数刷新一次，最长行（分辨率 / 帧率 /
+键位）能顶到近 700dp —— 于是这一次点击就把 clash 判成真，HUD 被
+`translationY` 挪到按钮块下面（约 92dp），正是「左侧中间」。
+
+按宽度分流（`area.width >= dp(600)` 算横屏）：
+
+```
+横屏：HUD 限宽 = 顶栏宽 - 按钮块宽 - 12dp，放不下就折行，永远并排、不下移
+竖屏：维持旧行为 —— 按钮块折成多行横跨整行，HUD 退到按钮块下面
+       （那是参数，按钮点得到才是硬要求）
+```
+
+### 37.2 底栏药丸跟着翻页平移
+
+1.39 的选中态是「落定后 visibility 硬切」，滑动途中底栏是死的。
+1.40 把 Pager 的滚动位置引出给底栏：
+
+```
+Pager.onScrollChanged → onPageScrolled(pos: Float)   // 单位：页，浮点
+NavBar.scrollTo(pos)                                 // 三颗药丸 translationX = (pos-i)*页宽
+NavBar.select(i)                                     // 落定时把没选中的收成 alpha 0
+```
+
+三颗药丸全是同一个 `secondaryContainer`，**重叠区域同色、看不出缝** ——
+视觉上就是一颗药丸从一页中心滑到另一页中心，alpha 全程 1 不参与插值。
+（所以 `select()` 里不能再靠 `INVISIBLE` 切显隐：INVISIBLE 连测量带绘制
+一起省，跟手平移根本出不来 —— 这正是 1.38 底栏图标的同一个坑。）
+
+三条路共用这一套：手指拖（scrollTo 逐帧）、点底栏（`animateTo` 每帧
+scrollTo）、返回滑回首页（`backProgress` 写 scrollX）—— 所以点一下底栏
+看到的也是同一条平移动画，不是另写的一套。
+
+### 37.3 投屏页返回去掉跟手动画
+
+1.39 投屏页返回有跟手缩放（`beginCastBack / progressCastBack / endCastBack`，
+缩 4% + 右移 6%）。但这次返回的产物是「重连 / 首页 / 退出」菜单 ——
+菜单本身就是反馈，手势期间缩放画面纯属多余（用户原话：「因为有选择
+菜单」）。整套删除，松手直接弹菜单；子页的跟手（pager 挪动）保留，
+那是真的在换页。
+
+### 37.4 首页侧滑返回桌面，不再断开 CarLife
+
+1.34~1.39 首页返回挂 `PRIORITY_SYSTEM_NAVIGATION_OBSERVER`：系统播
+back-to-home 动画、**然后 finish Activity** → `onDestroy` → `link.stop()`
+→ CarLife 断开。观察器不消费事件，拦不住这个 finish；而用户从首页
+侧滑返回桌面只是「想回桌面」—— 按 Home 键明明不断，两条路行为不一致。
+
+```
+旧：首页返回 → observer → 系统动画 → finish → onDestroy → 断链
+新：首页返回 → 消费型回调 → moveTaskToBack(true) → 回桌面，链路原样活着
+```
+
+`moveTaskToBack` 和按 Home 键是同一条路：`onPause` 只压视频 ack、
+`onStop` 什么都不做，socket 原样活着；从桌面点图标回来直接接着用。
+`linkWanted` 保持 true，万一后台里对端把会话收了，回前台时
+`openCarPlusIfIdle()` 会补拉 Car+。系统照样播 home 转场动画。
+
+「退出应用」只剩投屏页返回菜单里那一个入口（`quit()`，先礼貌半关再
+`finishAndRemoveTask`）。observer 相关字段与函数一并删除。
+
+### 37.5 实机验收
+
+```
+① 横屏调试模式：连点任意按钮（解码/显示/重连/测音…），HUD 钉在左上不动
+② 竖屏调试模式：HUD 仍让到按钮块下方，参数完整
+③ 左右滑页：底栏药丸跟手平移；点底栏：同一条平移动画
+④ 投屏页返回：画面不动，松手弹「重连 / 首页 / 退出」
+⑤ 首页侧滑返回桌面：有转场动画，回桌面后链路不断（日志无 Disconnect）
+⑥ 从桌面点图标回来：直接接着用，不重新拉起 Car+（链路还活着）
+⑦ 真退出：投屏页 → 返回 → 「退出」，礼貌断开后任务卡消失
+⑧ 设置/关于返回：仍是 pager 跟手滑回首页，反悔弹回
+```
+
+---
+
+## 38. 1.41：五条实机反馈修复
+
+1.40 装真机后收回五条反馈。除第一条是布局方向，其余四条都在
+「返回 / 底栏 / 断链」这三根弦上。
+
+### 38.1 竖屏调试：参数在上，按钮在下
+
+竖屏（约 360dp）按钮块折成多行、横跨整行，一定压到 HUD。1.41 以前的让位
+方向是 **HUD 下移**（参数让按钮），用户要的是反过来：
+
+```
+旧：HUD translationY 挪到按钮块下面 —— 视觉「按钮在上、参数在下」
+新：HUD 钉死第一行，按钮块 topMargin 退到 HUD 下面 —— 「参数在上、按钮在下」
+```
+
+参数是给人读的，就该在视线第一落点；按钮下移后照样点得到。
+让位走 **topMargin** 而不是 translationY：margin 是布局的一部分，
+FlowRow 的热区放大（touchExpandX/Y）按子 View 实际位置算，不认位移 ——
+用 translationY 挪按钮块，热区会停在原地，点下去会错位。
+
+### 38.2 底栏药丸：从「每 item 一颗」改成「共享一颗」
+
+1.40 的药丸是每个 item 里塞一颗、滑动时三颗各挪各的。问题：药丸滑到两个
+item 中间时，**目标 item 的图标是后绘制的兄弟子树，会把药丸盖住**
+（用户报「中间时会被遮挡」）—— ViewGroup 按 child 顺序绘制，
+translationX 挪不出这个顺序。
+
+```
+旧：navbar(LinearLayout) → item[i](slot[ind_i, icon_i], label_i)
+新：navbar(FrameLayout)  → row(item[i](slot[icon_i], label_i))
+                        → indicator（最后 addView，绘制压所有图标之上）
+```
+
+indicator 默认居中（= 中间 item 中心），滑动时只改 translationX：
+`(pos - 中项下标) × item宽`。一个 View 天然连续，没有重叠缝；
+最后绘制，途中谁也盖不住它。select() 只切图标 / 标签颜色，
+药丸位置归 scrollTo 管（首次摆位也走它）。
+
+### 38.3 返回回调按「跟不跟手」拆成两条
+
+用户报「上次只取消了全屏返回首页的跟手，没取消首页返回桌面的」。
+1.40 把所有页面合成一条 `OnBackAnimationCallback`，首页 / 投屏页的
+onBackProgressed 里是空操作 —— 按 Android 规范系统确实不再动窗口，
+但**个别 ROM 对「注册了动画回调却不画」有兜底**，会补播默认跟手。
+
+```
+设置/关于 → 动画回调：progress 喂 pager，页面跟手挪（规范 R2.13）
+其余一切  → 普通回调：连 progress 事件都不派发，跟手在系统侧没有载体
+```
+
+首页 moveTaskToBack 回桌面、投屏页松手弹菜单、面板盖着时关面板，
+全部落在普通回调上。投屏页的 beginCastBack/progressCastBack/endCastBack
+早在 1.40 删除，这里把最后一条可能触发跟手的路也堵死。
+
+### 38.4 链路提升到进程级：Activity 没了也不断
+
+用户报「首页返回桌面还是会断联」。moveTaskToBack 本身不断链，但链路是
+**Activity 实例字段**，onCreate 新建、onDestroy 无条件 stop —— 个别 ROM
+在返回桌面时顺手 finish Activity（或系统杀后台），CarLife 照断。
+
+```
+onCreate：sharedLink 有活的就接盘（七条通道、会话状态原样继承），没有才新建
+onDestroy：quitting（用户点了「退出」）才 stop；否则只 setListener(null)，
+           对象留在进程里，下一个 Activity 原样接着用
+```
+
+中间窗口期（躺在桌面上）链路没有 UI 消费帧，但 socket 活着；
+从桌面点图标回来，新 Activity 重建 decoder / audio 并接回同一条 link。
+「退出应用」仍然只有投屏页返回菜单那一个入口（quit → stop + 任务卡移除）。
+
+### 38.5 手机分辨率的显示顺序跟随投屏方向
+
+比例提示弹窗里「手机 1272×2772」和「投屏 1920×1080」一顺一逆并排读着乱。
+getRealMetrics 给的是当前屏幕方向的原始值，竖持手机就是高×宽。
+
+```
+landscape = videoW >= videoH
+横投屏 → 手机按 宽×高 写（2772×1272）；竖投屏 → 高×宽
+```
+
+ratioText 本来按 max/min 判方向，不用动；日志同步按这个顺序输出。
+
+### 38.6 实机验收
+
+```
+① 竖屏调试：参数在第一行，按钮块在参数下方，点击不错位（热区跟着 margin 走）
+② 横屏调试：HUD 与按钮块并排；点任意按钮 HUD 不动
+③ 滑页全程：药丸连续滑过两个 item 中间，不被任何图标遮挡
+④ 点底栏：同一条平移动画
+⑤ 首页返回桌面：手势期间窗口完全静止（无跟手、无缩放），松手回桌面不断链
+⑥ 从桌面点图标回来：直接接着用，日志有 "Reusing the process-wide session"
+⑦ 投屏页返回：窗口不动，松手弹「重连 / 首页 / 退出」
+⑧ 比例提示：投屏 1920×1080 时手机显示 2772×1272（横排）
+⑨ 真退出：投屏页 → 返回 →「退出」，礼貌断开 + 任务卡消失
+```
+
+## 39. 1.42：五条实机反馈修复 —— 返回体系重做
+
+1.41 装真机后又收回五条，全部集中在「返回」与「底栏」两根弦上，
+外加一条「日志该不该记」。这一版的根因是一个**跨了六个版本的误会**：
+我们一直以为「注册自己的回调」和「系统播动画」是二选一，其实官方给过第三条路。
+
+### 39.1 首页回桌面：`moveTaskToBackCallback` —— 官方早留好的那扇门
+
+用户报「首页返回桌面的跟手动画还是没有」。1.34~1.39 用非消费型观察器
+（`PRIORITY_SYSTEM_NAVIGATION_OBSERVER`）拿过动画，但那个回调**会 finish
+Activity**（1.41 开头分析过）；1.41 改成自己的动画回调，动画彻底没了 ——
+注册回调后系统不播默认动画，而我们的回调在首页又不画。
+
+预测式返回的三档机制（官方文档确认）：
+
+```
+不注册回调            → 系统播默认返回动画 + finish Activity
+注册 PRIORITY_DEFAULT → 系统动画不运行，应用必须自己画（R2.13 的 progress 插值）
+注册观察器(API 36)    → 系统播动画 + finish，仅通知应用
+```
+
+三条路都堵死。直到翻 AOSP 源码才发现 Android 16（API 36）新增的
+`android.window.SystemOnBackInvokedCallbacks.moveTaskToBackCallback(activity)`：
+
+```
+注册它（PRIORITY_DEFAULT）→ 系统播「退桌面」那套预测式动画，
+                           然后 moveTaskToBack —— 不 finish！
+```
+
+源码注释写着「should never be invoked directly」（只能注册用），
+它是 `@FlaggedApi`，flag 没开的 ROM 上调用抛异常 —— try/catch 兜住，
+拿不到就走降级（我们的回调 moveTaskToBack，无动画但目的地对、链路不断）。
+
+### 39.2 子页返回跑去桌面：ColorOS 上动态注册不生效
+
+用户报「设置、关于的返回也是返回到桌面，而不是首页」——1.41 的按页
+unregister/register 在用户机型上**没挂上**：切到设置页后 dispatcher 上
+什么都没有，系统按默认处理 = finish + 回桌面。
+
+证据链：1.40 投屏页的动画回调、1.41 首页的普通回调，**启动时注册的都有效**；
+唯一需要动态注册的 home↔子页切换，恰好就是报障路径。结论：
+动态注册在该 ROM 上不可靠，回调必须**启动时注册一次、永不注销**。
+
+1.42 的返回架构（三条路的目的地都只由已注册的回调决定）：
+
+```
+启动时注册一次，永不注销：
+  我们的回调（动画回调 API 34+）—— 子页 / 投屏页 / 日志面板
+首页额外叠上来（随页面挂/摘，只动这一条）：
+  系统回调 moveTaskToBackCallback —— 首页回桌面（跟手动画 + 不 finish）
+```
+
+同优先级后注册的是 dispatch 目标，所以首页「叠」系统回调即成为目标；
+离开首页摘掉它，我们的常驻回调立刻重新成为目标。所有失败模式都收敛到
+正确目的地：系统回调拿不到 → 首页降级 moveTaskToBack；摘除失败 →
+补注册我们的（双保险）。`onResume` 里也补一次 sync —— 个别 ROM
+会在应用切回前台时重置 dispatcher 上的开关。
+
+### 39.3 底栏药丸垫到图标背后 + 启动摆位
+
+1.41 为治「中间被遮挡」把药丸改成 navbar 最后一个 addView（绘制压住一切），
+用户报「不遮挡了，但看不到图标了」—— ViewGroup 的绘制顺序就是 child 顺序，
+压住药丸的同时也压住了图标。M3 规范的结构本来就是**图标压在指示器上**：
+
+```
+旧（1.41）：navbar → row(items...) → indicator（最后 addView，盖住图标）
+新（1.42）：navbar → indicator（第一个 addView，垫在 row 背后） → row(items...)
+```
+
+另修「打开 APP 后，指示器会指到中间的设置」：药丸默认居中 = 中项中心，
+而首次 select() 在 width==0 时跳过摆位。补一个 `addOnLayoutChangeListener`，
+布局完成后按当前页摆一次。
+
+### 39.4 关于页删「运行日志」，日志改成只在调试模式记录
+
+关于页去掉「运行日志」行（排障面板统一收在设置页「调试」卡片里），
+`AboutScreen.Actions` 随之清空。
+
+用户原话：「平时只有打开调试模式才记录运行日志，否则只有应用崩溃时才记录」。
+给 `AppLog` 加一道 `record` 闸，只挡 logcat 之后的全部动作
+（内存环 / 落盘队列 / 界面推送），logcat 永远打（adb 排障不受影响）：
+
+```
+DbgApp.onCreate   → 读偏好最早设一次（进程内最早时机）
+DbgActivity.boot  → 拿到 Prefs 后校准
+setDebugMode(v)   → 开关切换时同步（打开那一刻开始记）
+```
+
+崩溃记录不走这道闸：[Crash] 自己写 last-crash.txt / stage.txt，
+与调试开关无关 ——「只有崩溃才记录」由它保证。
+
+### 39.5 实机验收
+
+```
+① 首页返回桌面：跟手预测动画（窗口跟着手指缩），松手回桌面
+② 回桌面不断链：从桌面点图标回来直接接着用，日志有 "Reusing the process-wide session"
+③ 设置/关于返回：页面跟手滑回首页（松手滑到底 / 反悔弹回），不到桌面
+④ 投屏页返回：窗口不动，松手弹「重连 / 首页 / 退出」
+⑤ 日志面板盖着时返回：只关面板，页面不动
+⑥ 滑页全程：图标从药丸上掠过（M3 常态），药丸连续不被遮挡
+⑦ 冷启动：药丸指在当前页（首页），不指中间的设置
+⑧ 关于页：没有「运行日志」行；设置页「调试」卡片里还在
+⑨ 调试关：日志面板空、落盘文件不写；adb logcat -s CarLinkMini 仍有输出
+⑩ 调试开：从这一刻起记；崩溃后打开面板，崩溃报告照常置顶
+```
+
+## 40. 1.43：关于页加「关注」、应用有了自己的启动图标
+
+两个功能需求：把抖音 / 小红书账号挂到关于页（点了能跳转），再给应用画一个
+「符合功能、现代化」的图标。后者是这两个版本里唯一动 `res/` 的改动 ——
+这个包从建立起就是零资源（见 build.sh），启动图标一直是系统默认块。
+
+### 40.1 关于页「关 注」：为什么落点是搜索页
+
+账号只有「抖音号 / 小红书号」这种短 ID。两个平台的主页深链都要平台内部的
+sec_uid / user_id，短 ID 构造不出来。**搜索页是唯一拿短 ID就能定位到账号的去处**：
+
+```
+抖音     https://www.douyin.com/search/得闲聊数码      （com.ss.android.ugc.aweme）
+小红书   https://www.xiaohongshu.com/search_result?keyword=得闲聊数码
+                                                      （com.xingin.xhs）
+```
+
+点击先 `setPackage` 钉包名（装了就落在 App 内置页面里，不经浏览器），
+没装再让系统挑浏览器。manifest 里有 QUERY_ALL_PACKAGES，包可见性不构成约束。
+行内把号显示全（`得闲聊数码 · 2223882182`），搜到了也好核对是不是本人。
+
+### 40.2 行首图标：M3Icon 加两个 kind，Ui.row 加一个参数
+
+音符（抖音）与书（小红书）照 M3Icon 既有的 24dp 网格手画 —— 和底栏三颗
+同一套笔触（圆帽圆角、filled/outlined 两态）。行首图标支持加在 `Ui.row`
+的 `icon` 参数上，**位置有讲究**：
+
+```
+row(c, title, sub, value, chevron, icon = null, click = null)
+                                   ↑icon 必须在 click 之前
+```
+
+`click` 几乎总是以尾部 lambda 传入，而尾部 lambda 绑的是**最后一个参数** ——
+1.43 把 icon 加在 click 后面，六个调用点当场全红（lambda 塞给了 icon）。
+顺序倒过来后老调用点零修改。
+
+### 40.3 启动图标：adaptive icon，三层
+
+应用第一次有自己的图标（之前 manifest 没声明 `android:icon`）。
+minSdk 33 → adaptive icon 全量支持，不需要给老版本备 PNG 兜底：
+
+```
+res/drawable/ic_launcher_background.xml   蓝渐变底（种子色 #0B57D0 打底，左上收亮）
+res/drawable/ic_launcher_foreground.xml   白色圆角小屏 + evenOdd 挖出的侧视小车 + 信号弧
+res/drawable/ic_launcher_monochrome.xml   同几何单色版（主题图标层，系统重染）
+res/mipmap-anydpi-v26/ic_launcher{,_round}.xml   adaptive-icon 容器
+```
+
+设计取「**车在屏中**」：白色圆角方块是那块小屏（车机的画面落在本机屏幕上），
+屏上挖一辆侧视小车，右上角两道同心弧是信号 —— 车联小屏四个字都在图里。
+两个实现细节：
+
+- **小车（含两个轮拱）必须画成一条子路径**：轮拱直接长在底边上（底边走到
+  轮位时起一道向上的半圆弧）。早期用圆做 evenOdd 孔，圆的下半截浮在车身外，
+  平白多出两个白疙瘩。
+- **图形收在中心 66dp 安全区**（108 画布的 32..76，四边各留 11），
+  只有信号弧探到右上角 —— 圆形罩下被切掉的也只是一小截，主体不坏。
+
+### 40.4 构建：aapt2 不认 `-S`
+
+给 `aapt2 link` 加 `-S res` 直接被打出用法帮助 —— **`-S` 是老 aapt 的参数**，
+aapt2 的规矩是先 compile 成编译单元、link 时用 `-R` 指过去：
+
+```
+aapt2 compile --dir app/src/main/res -o build/res.zip
+aapt2 link -R build/res.zip --manifest ... -o unsigned.apk ...
+```
+
+`aapt2 dump badging` 现在能读到 `application-icon-160: res/mipmap-anydpi-v26/ic_launcher.xml`，
+说明图标真的挂上了。
+
+### 40.5 实机验收
+
+```
+① 桌面图标：蓝色方砖（ColorOS 方圆形罩），白屏 + 小车 + 信号弧，小尺寸下车形仍可辨
+② 主题图标：系统里开「主题图标」，本应用图标跟着变单色，不留彩色方砖
+③ 关于页：「关 注」分组有两行，行首音符 / 书图标，副标题是「昵称 · 账号」
+④ 点抖音行：装了抖音 → 落在抖音里搜「得闲聊数码」；没装 → 浏览器打开搜索页
+⑤ 点小红书行：同理（com.xingin.xhs）
+⑥ 两个 App 都没装：弹提示「没能打开××」，不闪退
+⑦ 升级安装：覆盖 1.42（同包名同签名），图标从默认块变新图标
+```
+
+## 41. 1.44：七条反馈 —— 图标重画、社交主页补满、画中播放
+
+1.43 的「搜索页落点」和「小屏外框图标」都被这一轮反馈推翻：用户直接给了三个平台的
+真实主页链接，图标也从「渐变 + 外框」改成「纯色 + 无外框 + 车联播放器」。
+外加两条交互改动：**返回桌面缩成画中画接着播**、**设置 / 关于侧滑直接回桌面**。
+
+### 41.1 启动图标：纯色、去外框、收进全圆安全区
+
+1.43 那版是「蓝渐变底 + 白色圆角小屏外框，屏里挖小车」。三条反馈逐一拆：
+
+- **底色纯色即可** —— 背景层从三段渐变改回纯色 `#0B57D0`（MTB 种子色）。
+- **不要套一圈** —— 白色小屏外框整圈去掉，小车直接压在纯色底上。
+- **考虑对全圆的截取适配** —— 自适应图标 108dp 画布，圆形罩安全区是中心 66dp
+  直径，即半径 33 的圆。所有内容收在以 (54,54) 为圆心、半径 33 的圆内
+  （实测最远点 31.4 < 33），圆罩 / 方圆罩都切不坏主体。
+- **要体现出是车联播放器** —— 新图形：侧视小车（车头朝右），**侧窗按 evenOdd
+  挖成一个播放三角**，车和播放器两个意思一个图形说完；白胎蓝毂双轮压在车身
+  底边上，右上角两道同心弧是信号（「联」）。
+
+两个几何细节：
+
+- **轮毂直接画背景蓝 #0B57D0**，叠在背景层上看起来就是镂空的 —— 比 evenOdd
+  孔稳。轮子的下半截在车身外，做成孔会多出两个蓝疙瘩。
+- **monochrome 层没法用蓝毂表示镂空**，轮子改成描边圆环（单色世界里一个环
+  就是胎）；车身 + 播放三角仍是 evenOdd。
+
+### 41.2 社交入口：真实主页、去 uid、补酷安
+
+1.43 的搜索页方案是因为拿不到主页深链；这一轮用户直接把三条链接给了：
+
+```
+抖音    https://www.iesdouyin.com/share/user/MS4wLjABAAAAT1O314XZ-gbhkc5Vx_10HKTFSBfRCVyJhI9YdFaf204
+小红书  https://www.xiaohongshu.com/user/profile/5ba6282c6b58b733daff0893
+酷安    https://www.coolapk.com/u/423329      （新增，账号「得閒」）
+```
+
+- 抖音走 **iesdouyin 分享链**（不是 douyin.com 主页链）—— 抖音 App 对
+  `douyin.com/user/...` 常常不认，分享链是官方给的、装了 App 必落 App 的形态。
+- **uid 全部去掉**：副标题只留账号名（得闲聊数码 / 得闲聊数码 / 得閒），
+  1.43 行内的 2223882182 / 416602104 是给搜索页核对用的，跳真实主页后没意义。
+- openSocial 仍是先 `setPackage` 钉包名（酷安 `com.coolapk.market`），没装让
+  系统挑浏览器；失败弹提示不闪退（1.43 的行为保留）。
+
+### 41.3 行首图标：三家官方标志的迷你复刻
+
+「找正确风格的图标」—— 不手拍了，照官方来。三个平台的标志都从**官方渠道
+实锤**（App Store 官方图标 artworkUrl512 放大 + favicon 解码 + simple-icons
+同源数据交叉验证）：
+
+| 平台 | 官方构图 | 取色 |
+|------|----------|------|
+| 抖音 | 黑底 #0B0B17 + 白音符 + 青 #25F4EE 残影（左上）+ 红 #FE2C55 残影（右下） | 残影偏移照官方 App 图标量的（24 网格约 ±1.2） |
+| 小红书 | 品牌红 #FF2442 方底 + 白字「小红书」 | App Store 图标放大确认就是这三个字 |
+| 酷安 | 品牌绿 #12B768 方底 + 白「CA」 | 酷安 2025 年 V16 起从旧蓝底白字换成了绿底 CA |
+
+行内版的适配：
+
+- **抖音去掉黑底**（行内不铺满，底色跟着卡片主题走）：主音符亮色底用近黑
+  `#0B0B17`、暗色底反白，青红两层残影不动 —— 残影只在音符外沿露一道边，
+  正是官方那个「RGB 错位」的效果。残影顺序不能反：先青后红，主音符最后盖上。
+- **小红书 / 酷安亮暗同一色** —— 红方块、绿方块在白卡片和深卡片上都跳，
+  不用分；字用系统粗体缩到 6.6sp / 11sp，方块本身才是识别点。
+
+### 41.4 实现：M3Icon 三个 kind + 自写 SVG 路径解析器
+
+```
+M3Icon.DOUYIN / XIAOHONGSHU / COOLAPK = 4 / 5 / 6     （1.43 的 MUSIC / BOOK 删除）
+brandBox(色)   24 网格铺满的圆角方（r=5.5），小红书 / 酷安共用
+text Paint     DEFAULT_BOLD + CENTER，baseline = 12 - (ascent+descent)/2
+DOUYIN_NOTE    官方 pathData 常量（simple-icons 同源，抖音 / TikTok 共用一个字形）
+```
+
+这个包没有 Gradle / androidx，拿不到 `androidx.core.graphics.PathParser`，
+`android.util.PathParser` 又是隐藏 API —— **自己写了一个一百行的解析器**
+（`SvgPath`）：M/L/H/V/C/S/Q/T/Z，绝对 + 相对。两个坑：
+
+- **Q/T 和 C/S 各有各的控制点反射**：T 要反射的是 Q 的二次控制点，不能和三
+  次的混用一套追踪变量（抖音音符里 S 接在 C 后、T 接在 Q 后，都出现了）。
+  用两套（qCtrlX/qCtrlY/qOk 与 ctrlX/ctrlY/ctrlOk），并在 M/L/H/V/Z 处理器
+  里把 qOk 一并清掉（新子路径开始时的反射控制点是脏的）。
+- 不支持 A/a（抛异常）—— 用不到；解析算法先用 Python 参考实现渲染验证过。
+
+### 41.5 返回桌面画中画：会话活着就缩成浮窗接着播
+
+需求原话「会话活着时返回 = 缩成浮窗接着播」。manifest 加
+`android:supportsPictureInPicture="true"`；configChanges 已覆盖 PiP 尺寸变化，
+不重建 Activity。判定与流程：
+
+```
+castingLive() = (link?.connectedCount() ?: 0) > 0     —— 用 connectedCount 不用 videoStarted
+                                                          （连上但还没出画面也算活着）
+
+返回手势（handleBack）──┐
+                       ├→ castingLive() && page != PAGE_CAST → enterPip(why)
+Home 键（onUserLeaveHint）┘        否则 → 系统回调 / moveTaskToBack
+
+enterPip：不切页，先播收缩动画（画面还是用户当前那一页）→ enterPictureInPictureMode
+         比例 Rational(videoW, videoH)，没解出画面兜底 16:9
+         拿不到 PiP（ROM 不开 / 参数被拒 / API<26）→ 降级 backToDesktop，目的地照样是桌面
+onPictureInPictureModeChanged(true)：才切 PAGE_CAST + 藏 hud/castBar/hint（24dp 窗口放
+         调试 overlay 只会糊成一片）；展开时恢复 prePipPage + applyDebugVisibility +
+         applyLayerSize(force) 重算 Surface 几何
+inPip 期间：applyOrientation / syncSystemBars 直接 return（横竖屏和系统栏都不折腾）
+PiP 中再返回：moveTaskToBack 回桌面，会话不断
+```
+
+两个容易漏的点：
+
+- **会话死活跳变要补挂返回回调**（自查发现的设计缺口）：连上会话后 dispatcher
+  上还挂着系统回调，返回就不会进画中画。onState / onRoundEnd 里记
+  `wasLive = castingLive()`，ui.post 里发现跳变就补调 `syncBackCallback()`。
+- **`leavingByUs` 守卫**：onUserLeaveHint 分不清「用户按 Home」和「我们跳去
+  别家 App」。openSocial 置位、onResume/onPause 清除 —— 点「关注」行打开
+  抖音不算回桌面，不缩窗。
+
+### 41.6 设置 / 关于侧滑直接回桌面（推翻 1.42 的分流）
+
+1.42 的设计是「子页跟手滑回首页、首页才回桌面」。这一轮反馈要求设置页 / 关于页
+**侧滑也直接返回桌面**。路由表重排：
+
+```
+syncBackCallback: want = (!castingLive() && page != PAGE_CAST && !logPanelOpen()) ? 2 : 1
+                  └ 2 = 系统回调 moveTaskToBackCallback 挂上当 dispatch 目标
+                    1 = 只有我们的回调（会话活着 → 画中画；投屏页 → 菜单；日志面板 → 关面板）
+```
+
+- **没会话的首页 / 设置 / 关于** → 系统 `moveTaskToBackCallback`（API 36+）：
+  预测式返回动画 + moveTaskToBack，**不 finish**（1.41 的教训：finish 会走
+  onDestroy 断掉 CarLife）。拿不到系统回调（API<36 / flag 没开）降级
+  moveTaskToBack，目的地照样对。
+- **投屏页保留「重连 / 首页 / 退出」菜单** —— 非调试模式下投屏页一个按钮都
+  没有，菜单是唯一出口，不进画中画。
+
+ColorOS 上按页动态注册回调不生效（1.41 事故），所以我们的回调仍是**启动时
+注册一次、永不注销**，动态只动系统回调那条；同优先级下后注册的才是 dispatch
+目标，摘除失败时补注册可救回。
+
+### 41.7 构建与实机验收
+
+build.sh：VCODE 47 / VNAME 1.44-1326。check.sh 编译通过（108 classes）、
+build-test.sh 266 项全过（纯逻辑类，UI / 资源改动不影响）。aapt badging 读到
+`res/mipmap-anydpi-v26/ic_launcher.xml`，xmltree 确认
+`supportsPictureInPicture=true`，dexdump 确认 `SvgPath` /
+`enterPictureInPictureMode(PictureInPictureParams)` / `onUserLeaveHint` 均在包内。
+
+```
+① 桌面图标：纯色蓝底（无外框），侧视小车 + 播放三角侧窗 + 双轮 + 信号弧；
+   圆罩 / 方圆罩 / 主题图标三种形态下主体完整（最远点 31.4 < 安全区 33）
+② 关于页「关 注」三行：抖音（音符带青红残影）/ 小红书（红方）/ 酷安（绿方 CA），
+   副标题只有账号名，无 uid
+③ 点三行：分别落抖音 / 小红书 / 酷安 App 内置主页；没装走浏览器打开同链
+④ 会话活着时返回：收缩动画 → 右下角画中画浮窗（跟着画面比例），接着播
+⑤ 浮窗中点「×」或再返回：回桌面，会话不断；点浮窗展开：回到离开前的页面
+⑥ 没会话时设置页 / 关于页侧滑：直接回桌面（系统预测式动画，不 finish）
+⑦ 投屏页返回：仍弹「重连 / 首页 / 退出」，不进画中画
+⑧ 点「关注」跳抖音后按 Home：正常回桌面，不缩窗（leavingByUs 守卫）
+```
+
+## 42. 1.45：六条反馈 —— 设置去重、分辨率顺序、统一图标、抖音短链修好
+
+这一轮的开头是用户报的状态「已经连接上，首页显示已连接，正在等第一帧画面」——
+看起来正常，但它暴露出一个**滞后显示**：第一帧早就上屏了，首页那句话还挂着。
+其余五条都是具体的：设置页去重、首页顺序、分辨率顺序、图标统一、抖音跳不动。
+
+### 42.1 设置页删掉重复的三项
+
+从 1.38 拆出「关于」页开始，设置页就带着「打开应用自动连接 / 屏幕方向 / 画面适配」
+这三行，而首页也有同样三行。同一个设置两个入口，实际后果不是「方便」，是
+**改完一边回另一边看着没变**（那一页没 refresh，或者用户以为改的是另一个开关）。
+
+1.45 把它们从设置页整组删掉，只留首页一个入口：
+
+```
+设置页  外观（主题）→ 投屏（解码方式）→ 调试 → 提示
+首页    状态卡 → 连 接（自动连接）→ 屏 幕（投屏画面 / 手机屏幕）→ 投 屏（方向 / 适配）
+```
+
+- `SettingsScreen.Actions` 相应去掉 `onAutoConnect / onOrientation / onFit`，
+  `autoRow / orientRow / fitRow` 三个字段和 `refresh()` 里的三行一并删除。
+- **「解码方式」留在设置页**：它是纯本机实现细节（本地解码 / media3），
+  首页讲的是「连成什么样」，不该出现第三个开关。
+
+### 42.2 首页「连 接」前移到「屏 幕」之前
+
+上一条的连带：三项里最常动的「自动连接」在首页原本是**第三组、页面最底下**。
+删掉设置页那行之后它就是唯一入口，藏在页尾等于藏起来。
+
+移到「屏 幕」之前 —— 因为它回答的是「要不要连」，而下面两块讲的是「连成什么样」。
+现在的顺序正好是用户的操作顺序：看状态 → 点按钮 → 决定要不要自动连 → 看分辨率 → 调方向。
+
+### 42.3 未连接时分辨率的宽高顺序
+
+断开之后首页回到竖屏，`screenSize()` 报的是 `1264×2780`（竖着），而上面那行
+「投屏画面」是上次的 `1920×1080`（横着）。两行并排，一个竖一个横，看着像两台
+不同的设备 —— 明明说的是同一块屏。
+
+修法是把「手机屏幕」的宽高**摆成和上次投屏同一个序**（数值不变，只换写的顺序）：
+
+```kotlin
+val lw = prefs?.lastCastW() ?: 0
+val lh = prefs?.lastCastH() ?: 0
+if (lw > 0 && lh > 0 && (lw > lh) != (w > h)) {          // 横竖不一致就换序
+    val t = w; w = h; h = t
+}
+```
+
+- 未连接（竖屏）：`1264×2780` → 显示 **2780×1264 · 20:9**，和上次的 `1920×1080 · 16:9` 同向。
+- 已连接（横屏）：`screenSize()` 本来就是 `2780×1264`，这段等于不做事。
+- 没有上次记录（首次安装）：不换 —— 没参照就不该瞎猜。
+- `ratioText` 本身取 `max/min`，比例字符串不受顺序影响。
+
+### 42.4 「正在等第一帧画面」不再说谎
+
+`refreshHome()` 只在状态变化时跑，帧数涨了不会触发它。于是「已连接 → 进投屏 →
+返回首页」这条路上，那句话会一直挂着，而画面其实已经跑了几分钟。
+
+```kotlin
+val framed = renderedTotal() > 0                     // 两个引擎的已上屏帧数之和
+"已连接" + when {
+    !framed                 -> "正在等第一帧画面"
+    videoW > 0 && videoH > 0 -> "画面已就绪 · 1920×1080"
+    else                     -> "画面已就绪"
+}
+```
+
+`renderedTotal()` 是现成的（本地解码 + media3 两路相加，切换引擎时不互相抵消），
+不用新加状态位。
+
+### 42.5 社交图标改成同一套（Arcticons）
+
+1.44 的行首图标是「三家官方标志的迷你复刻」—— 一枚彩色实心、两枚色块白字。
+技术上没错，视觉上一行里像三张不同来源的截图。用户的原话是
+「用统一风格图标，尽量是其他人设计好的统一风格的那种」。
+
+先找现成的统一集（自己画就不叫「别人设计好的」了）：
+
+| 来源 | 结果 |
+|------|------|
+| Remix Icon / Material Symbols | 只有 tiktok，没有小红书 / 酷安 |
+| iconfont 检索 API | 需要登录态，直接挡住 |
+| Iconify 聚合（`api.iconify.design`） | 逐集探测 douyin / xiaohongshu / coolapk |
+| **Arcticons** | **三家全收**：`tiktok` / `xiaohongshu-rednote` / `coolapk` |
+
+Arcticons 是开源的 Android 启动器图标集（一万五千多枚，同一套笔触），三枚都是
+**48 网格线描 + `currentColor` + round cap/join** —— 正是「同一套设计语言」。
+颜色不写死，直接跟行文字走（`tint`），**亮暗自动适配**，比 1.44 分档处理省事。
+
+两个工程问题：
+
+- **路径里有圆弧（A/a），而自写的 `SvgPath` 不支持**。不去动解析器（它现在
+  稳定、有 Python 参考实现对拍过），改成**离线拆分**：`build/arcflat.py`
+  把 A/a 拆成三次贝塞尔、顺手把 48 网格缩到 24 网格，产物是纯 M/L/C/Z 常量。
+  校验：真弧采样点对转换后折线的最大偏差 **0.0029（48 网格）**，
+  与 90° 弧单段三次贝塞尔的径向误差理论量级一致。
+  （中途测到 0.045 是校验脚本自己的 off-by-one —— 密集采样漏了最后一个顶点。）
+- **描边固定 1.4**（24 网格）：比底栏三颗（1.7 / 2.1）细一档。小红书的字形里
+  是「小红书」三个字的线描，照底栏的粗笔画会糊成一片。
+
+`M3Icon` 里三个 kind 合并成一条通路：
+
+```kotlin
+private val douyinPath: Path by lazy { SvgPath.build(SOCIAL_DOUYIN) }
+fun drawSocial(canvas, path) { stroke.strokeWidth = 1.4f; canvas.drawPath(path, stroke) }
+```
+
+### 42.6 抖音跳转失败：短链 + App scheme 双保险
+
+1.44 用的是 `iesdouyin.com/share/user/<sec_uid>` 长链，`setPackage("抖音")` 时打不开
+（抖音不认这个 host），退回浏览器又常常只停在分享落地页 —— 用户看到的就是「跳转失败」。
+用户给的形态是别人的分享链：`https://v.douyin.com/HoWf0eP3Dhc/`。
+
+改成**按候选顺序挨个试**，第一个真起来的算数：
+
+```kotlin
+openSocial(arrayOf(DOUYIN_SCHEME, DOUYIN_URL), "com.ss.android.ugc.aweme", "抖音")
+
+DOUYIN_SCHEME = snssdk1128://user/profile/<sec_uid>   装了抖音就直落本人主页，
+                                                      不经过浏览器、也不依赖 AppLink 授权
+DOUYIN_URL    = https://v.douyin.com/HoWf0eP3Dhc/     没装 App 走浏览器
+```
+
+每条候选都先带包名试一次、再不带包名试一次（系统 AppLink / 浏览器挑一个）。
+1.44 是「一条 URL + 两层 catch」，现在摊平成数组 —— 加平台只要加一行。
+全部失败才弹「没能打开××」，`leavingByUs` 也在这时才复位。
+
+### 42.7 构建与实机验收
+
+build.sh：VCODE 48 / VNAME 1.45-1523。check.sh 编译通过（108 classes）、
+build-test.sh 266 项全过。aapt 读到 versionCode 48 / `ic_launcher.xml`，
+xmltree 确认 `supportsPictureInPicture=true` 仍在。
+
+```
+① 设置页：只剩 外观 / 投屏（解码方式）/ 调试 / 提示 —— 没有自动连接、没有屏幕方向、
+   没有画面适配
+② 首页顺序：状态卡 → 连 接 → 屏 幕 → 投 屏（自动连接在屏幕信息之前）
+③ 断开状态下首页两行分辨率同向：投屏画面 1920×1080 · 16:9 · 上次 /
+   手机屏幕 2780×1264 · 20:9（不是竖着的 1264×2780）
+④ 连上并出画面后返回首页：副标题是「画面已就绪 · 1920×1080」，不是「正在等第一帧画面」
+⑤ 关于页三行图标同一套线描（同一粗细、round cap），亮暗都跟行文字同色
+⑥ 点抖音：装了抖音直落主页；没装 → 浏览器打开 v.douyin.com 短链
+⑦ 点小红书 / 酷安：仍然直达各自主页（这条 1.44 已经是对的，回归确认）
+```
+
+
+## 43. 1.46：启动图标定稿 —— C 方向 + ColorOS 17
+
+1.44 那颗图标是「侧视小车 + 播放三角侧窗」，讲的是"车联播放器"。这一轮用户给了
+现用图标（CarLife 通道那枚：蓝底 + 白 C 环 + 悬在缺口里的细青弧），要求
+**在它的基础上加播放**，并从三个方向里选了 **C**，同时指出两件事：
+
+1. **播放三角没居中**；
+2. **改成 ColorOS 17 风格**。
+
+之后又返工两轮：三角位置从"外框居中"改到用户自己挑的"重心居中"（尖头圆角回到 3.5），
+材质从 ColorOS 光场渐变换成**玻璃**。下面按最终状态写，中间量的数都留着 —— 那些才是
+"为什么最后是这个摆法"的依据。
+
+### 43.1 先把原标的几何量出来
+
+不量就没有"基础"。512px 原图做极坐标扫描（每个角度记录白色 / 青色的径向范围）：
+
+```
+白 C 环   内径 0.40 / 外径 0.66 / 跨度 250°（缺口 110°，正对右侧）
+青  弧    半径 0.53~0.67 / 厚 0.14（约环厚一半）/ 跨度 100°，正悬在缺口里
+配色      蓝 #348CF6 / 白 / 青 #03E3CB
+```
+
+换算到 108 网格（中心 54、安全圆半径 33）：**环中线 26.5、厚 13**。
+这组数字就是后面所有版本的骨架。
+
+顺带读出一个原本没注意的事实：原标里「C 环」和「青弧」是**两件分开的东西**，
+中间有道缝，而且青弧只有环厚的一半、外缘比环还多探出一点。
+
+这条缝一度被当成了设计机会 —— 1.46 前几版把两段平头对接，做成"接上了 = 接通了"
+的一整圈。方向没错，但**代价是把原标的两个特征一起弄丢了**：右段变粗（和环一样 12），
+环也不再是 C。所以最后按用户的要求退回来：右段照原标断开，而且必须比环窄。
+见 43.7。
+
+### 43.2 三角到底偏在哪
+
+1.46 第一版按 `顶点 66 / 底边 42` 摆，以为外框就是 42~66、中心正好落在 54。
+**错就错在这里：顶点坐标 ≠ 画出来的外框。** 圆角会把尖端倒掉一截。
+
+apex 那个角是 53.1°（两条边都指向 42,42 / 42,66），倒圆 3.5 时切点沿边退
+`3.5 / tan(26.57°) = 7.0`，而 Q 段的真实极值点在 `0.25·P0 + 0.5·V + 0.25·P2`
+—— 比顶点还短 4.71：
+
+```
+顶点 66.00 / 底 42.00 → 真实外框 42.00 ~ 62.87
+                        中心 52.43（偏左 1.57）、重心 49.92
+                        左空 8.50 / 右空 11.63（环内缘半径 20.5 → 33.5 / 74.5）
+```
+
+右边空出一道、三角往左靠，就是"没对齐"的来源。改法是按**画出来的外框**居中，
+用 `KEY_DX` 把整枚键右推，dx 由二分求解（`align_key.py`），不是手调：
+
+| 尖头圆角 / 底边圆角 | dx | 真实外框 | 中心 | 左右留白 |
+|---|---|---|---|---|
+| 3.5 / 3.5 | 1.565 | 43.57~64.43 | 54.00 | 10.06 / 10.07 |
+| 1.6 / 3.5 | 0.716 | 42.72~65.28 | 54.00 | 9.22 / 9.22 |
+| 0.9 / 3.5 | 0.402 | 42.40~65.60 | 54.00 | 9.48 / 9.48 |
+
+**但 1.46 定稿走的不是外框居中。** 试过之后用户挑的是「尖头留 3.5 + 重心居中」：
+
+```
+尖头 3.5 / 底 3.5，dx = 4.0791
+真实外框 46.08 ~ 66.95（中心 56.51）、重心 54.00
+左空 12.58 / 右空 7.55
+```
+
+为什么是重心居中心 —— 三角有重量，外框摆正了视觉上仍然偏左。往外框居中再往右让，
+逐档 0.4 做了 5 档（54.4 / 54.8 / 55.2 / 55.6 / 56.0）给他挑，最后落在重心居中。
+这是能接受的上限：再往右右空就跌破 7，三角会贴上环的内缘。
+
+尖头也回到 3.5。中间试过收到 1.6（理由是"3.5 会在 53° 的角上倒掉 4.71、占宽度 22%，
+钝得像被咬掉一口"），但用户看完实图还是要圆的 —— 圆角 3.5 的播放键更接近系统图标的笔触，
+不像素材库里的裸三角。
+
+量它别靠眼睛 —— `measure_key.py` 把 Q 段采样成折线，再用包围盒和鞋带公式算重心；
+`align_key.py` 出一张验收页（红线是环心，黄框是真实外框，还带一根能拖的滑杆）；
+`pick5.py` 出五档横移候选（可点击选中）。
+
+### 43.3 玻璃材质怎么做
+
+先查了两代 ColorOS 的说法，不靠印象：
+
+| 版本 | 关键词 | 对图标意味着什么 |
+|------|--------|------------------|
+| ColorOS 16 | 光场设计 | 扁平基础上加材质与光：渐变、光晕、层次，但不做极限拟物 |
+| ColorOS 17 | 流体设计 / 凝光视效 / 光感描边 | 全域液态与磨砂玻璃、统一大圆角，**给所有桌面图标加一层柔光轮廓** |
+
+"磨砂玻璃"正好和 17 的语言对上，所以 1.46 定稿把材质从"光场渐变"换成了玻璃。
+
+玻璃分三段搭，全部用 vector 能画的东西（**vector 没有模糊，没有 filter**）：
+
+```
+背景层（ic_launcher_background）
+① 色场：对角渐变 #4E9CFA → #0F4FC6 + 底部压深 #0A2E7A
+② 三团光：左上冷白 #D6ECFF（r=26，收到角落）、右上青 #66E8FF、底部回弹 #9AD2FF
+③ 玻璃片：72dp squircle 盖一层白（顶 9% / 中 1.5% / 底 6.5%）
+④ 表面反光：上半部一道垂直淡出到 0 的白（顶 11%），玻璃拟态最认得出的一笔
+⑤ 迎光边：squircle 边线，顶 44% → 腰 4% → 底 12%
+⑥ 光感描边：贴边 10% 白（ColorOS 17 给所有桌面图标加的那层）
+
+前景层（ic_launcher_foreground）
+⑦ 投影：整组下落 1.5 的 15% 深蓝（青弧单独一条，下落 1.2 / 13%）
+⑧ 白 C 环主体：250° 弧 + 对角渐变到 #DAE9F9，**alpha 0.94**（让底下的蓝透 6%）
+⑨ 透射：环上再叠一层蓝渐变（11% / 9% / 13%），方向和背景一致
+⑩ 高光带：24 段圆弧，贴环外侧转折处（r+3.1），1.6 宽，alpha 按 sin^1.45 连续变化
+⑪ 青弧：100° 细弧（厚 6.5，中线 30.0），青渐变 #5CF6E2 → #00BFAB
+⑫ 青弧外侧辉光：两条比弧外缘更靠外的细弧（2.6 / 1.2 宽），只向外发
+⑬ 外缘明暗线：只走白段，上半留白、下半压深蓝（玻璃管背光那一侧）
+⑭ 键：白 → #CFE6FB 对角渐变，不加描边
+```
+
+三个关键判断：
+
+- **玻璃片放背景层，不放前景。** 自适应图标的前景会跟桌面滑动做视差，玻璃片要是进了
+  前景，滑一下就跟着跑，玻璃从色场上滑开了。前景只留环和键。
+- **白环上叠加白高光是无效的。** 一开始给环加"内缘暗线 + 外缘亮线 + 环孔溢光 + 高光带"，
+  结果环里套出两个环中环。白上加白什么都看不出来，**立体感只能靠暗**。
+- **环的 alpha 不能低于 0.9。** 0.94 是"冰白"和"纸白"的分界；再低小尺寸会糊进背景。
+
+另外整组图形收 **0.88**，占 72dp 可见区的 **79%**。1.44 那版顶到 96%，
+ColorOS 的罩形要留呼吸。
+
+### 43.4 十个坑（都栽过一次）
+
+**① 预览必须按 72dp 裁，不是 108。**
+自适应图标是 108 画布、**中间 72 可见**、四周 18 是 bleed。第一版预览按 108 全画布
+加 CSS 圆角，结果"光感描边"看起来像悬在里面的一个方框 —— 因为描边画在 18~90 的
+squircle 上，而预览的罩是 108 的。改成 `viewBox="18 18 72 72"` 之后，描边正好贴边。
+
+**② 两段弧平头对接会留一道浅色接缝。**
+白 250° + 青 110° 两段弧各自抗锯齿，接缝处两条半透明边叠起来比环本身浅一档。
+彩色层不明显，**单色层（同一个黑）一眼就能看到像被划了两刀**。
+当时的解法是整圈用**一条闭合路径**（结尾 `Z` 让首尾变成 linejoin）打底、青段盖上去。
+后来右段改回断开（43.7），整圈打底也就不用了 —— 但那道"接缝比环浅"的现象是真的，
+它解释了一个更普遍的问题：**同色两块拼在一起，接缝永远比本体浅，只有整体一条路径才对。**
+
+**③ vector 画不了模糊，光效得用手法换。**
+凝光扩散是"两层低透明度描边贴着环叠出来"，投影是"同一组路径偏移 + 透明度"。
+硬边缘在 60px 以下看不出来，48 以上反而比真模糊更利落。
+
+**④ 凝光描边不能比环宽太多。**
+一开始用 26 / 18 宽（环厚只有 12），结果**向外溢到环外 44px、向内漏进环心**，
+蓝底上多出一道直边和一片绿雾，看着像"环心被切了一刀"。玻璃版收到 15 / 13.2。
+
+**⑤ 量外框时，直边要先走到切点再画 Q。**
+`measure_key.rtri_pts` 第一版漏了"从上一角的 leave 直走到本角的 enter"这一步，
+直接从 leave 起算 Q 的控制点起点 —— 顶点那段 Q 被算短 1.6，于是第一版结论
+（外框到 61.29、偏左 2.35）也是错的。修正后是 62.87 / 1.57。**诊断工具自己也会错。**
+
+**⑥ 玻璃片必须放背景层。**
+自适应图标的前景层会跟桌面滑动做视差（±10dp 级别）。玻璃片一开始画在前景，
+滑动时它跟着跑，色场留在原地 —— 玻璃从底上滑开了。挪进 background 之后稳定。
+
+**⑦ 白环加"亮"是没用的，还会加成环中环。**
+环上曾经同时有：外缘亮线 + 内缘暗线 + 环孔溢光 + 高光带。白上加白看不出层次，
+四条线各自在环边画出一个小圈，远看像三层甜甜圈。**立体感只能靠暗**：外缘上半留白、
+下半压深蓝，一条线管两个方向；再把其余三条删掉。
+
+**⑧ 整圈描边会做成"相框"。**
+玻璃片的边缘本来用 1.6 外描边 + 2.6 内壁，两个同心圆角方框套在图标里，
+像装了个相框，玻璃感全没了。改成只有上半一道迎光边（顶 44% → 腰 4% → 底 12%）。
+
+**⑨ 高光带的两个端点会露馅。**
+- 一条整弧用 butt cap 收尾，两端是**两刀硬切口**，在白环上像高光带被人剪断了一截。
+- 改成 5 段（0.10 / 0.44 / 0.68 / 0.44 / 0.10）之后变成**一串亮度不同的白块**。
+- 正解是 24 段 + `alpha = 0.72 · sin(πt)^1.45` 连续变化，相邻段差 ~0.07，接缝落进
+  抗锯齿里看不见；指数取 1.45（不是 0.75）是为了让两端真正归零，否则首段还有 14% 的白，
+  留下一个小端头。
+
+**⑩ 表面反光带的渐变要在边界归零。**
+反光带是 `top_band(42)`（squircle 从 18 到 42 那一段）。第一版渐变是斜的
+（18,18 → 52,46），到 y=42 的边界上 alpha 还剩 60%，带子被**硬切了一刀**。
+渐变方向必须垂直于边界（18,18 → 18,42），这样才收得到 0。
+
+### 43.5 一份几何，两处产出
+
+`icon-directions-1.46/gen_coloros.py` 一次算出几何，同时写：
+
+```
+icon-directions-1.46/c-coloros.svg                        预览母版（带 defs 渐变）
+app/src/main/res/drawable/ic_launcher_background.xml     底：渐变 + 柔光 + 描边
+app/src/main/res/drawable/ic_launcher_foreground.xml     图形：白 C 环 + 细青弧 + 键 + 光效
+app/src/main/res/drawable/ic_launcher_monochrome.xml     单色：两条弧（12 / 6.5）+ 键
+```
+
+配套的验收工具（都在 `icon-directions-1.46/`）：
+
+```
+measure_key.py    量 Q 段采样后的真实外框 / 重心，二分求 dx
+align_key.py      → key-align.html   红=环心 54，黄=真实外框，四档横移 + 三档尖头 + 滑杆
+pick5.py          → pick5.html       五档横移候选（54.4~56.0），可点击选中
+render_icon.py    → icon-512.png / icon-1024.png（透明四角）/ icon-sheet.png（浅+深桌面 × 五档尺寸）
+```
+
+好处是预览和装机永远是同一份 —— 不会出现"预览好看、装上不一样"。
+色值只在脚本顶部定义一次（`BG_A` / `BG_B` / `CYAN_TOP` / `GLASS` …），改一行两边都变。
+
+脚本内部用的是**图层描述 + 双渲染器**：`bg_layers()` / `fg_layers()` 返回一串图层
+（fill / stroke + 纯色或渐变 + alpha + translate），`render_svg()` 和 `render_xml()`
+各吐一份。这样 SVG 预览和 Android vector 不可能漂 —— 只有一处几何、一处色值。
+
+**坑**：`render_icon.py` 早先调 `align_key.icon(dx)` 渲染，而那个函数默认圆角还是 3.5，
+于是渲出来的图一直是钝尖、怎么量都对不上 —— 最终产物只准从 `gen_coloros.build_svg()`
+出，别在半路自己重新拼一遍。
+
+### 43.6 构建与实机验收
+
+1.46 定稿（玻璃版）**只更新了三个 drawable，还没有出 APK** —— 用户要求"先给图标，
+满意再生成 APP"。资源已用 aapt2 单独验过：
+
+```
+aapt2 compile --dir app/src/main/res -o /tmp/res.zip   → exit 0
+```
+
+渐变用的是 `<gradient>` 的 `<item offset/color>` 写法（不是 startColor/centerColor/endColor），
+因为环主体有 4 个 stop、反光带需要精确 offset。aapt2 认这套，link 之后会额外生成
+`$ic_launcher_background__0.xml` / `$ic_launcher_foreground__0.xml` —— 那是它为
+「矢量渐变」打的 API 24+ 变体。
+
+出包时 build.sh：VCODE 49 / VNAME 1.46-HHMM。实机看这七条：
+
+```
+① 图标是"一块蓝玻璃"，不是平涂蓝：左上有一团光，底部更深
+② 玻璃表面有一道反光：图标上半部往下淡出的一道白
+③ 环像玻璃管：左上偏白、右下偏冷，环的外缘有一道细高光
+④ 右段青弧**是断开的**：两端各留 5° 的蓝缝，而且只有白环一半粗（6.5 vs 12）
+⑤ 播放键外框 46.08~66.95（中心 56.51），重心压在环心 —— 左空明显比右空大
+⑥ 图标四角有明显留白（图形占 79%），边缘有一道很淡的柔光轮廓（贴边，不是内缩的框）
+⑦ 开「主题图标」：变成单色 C 环 + 细青弧 + 键，还是断的，没有彩色方砖
+```
+
+第 ④ 条是 1.46 最后一轮返工的重点：右段照原标**断开**、并且**窄一半**。
+
+第 ⑤ 条是最容易被当成 bug 的：三角**看着偏右**是对的。外框中心 56.51，
+但重心在 54 —— 播放键的三角形左边是底边、右面是尖，同样的外框位置，重心天然偏左，
+所以必须整体往右让，视觉上才正。
+
+### 43.7 右段退回原标：断开、并且窄一半
+
+装上 1.46 之后用户提了一条：**"右侧那一段跟原来的 CarLife 图标保持一致，做成断开的，
+整个弧的比例也做成跟原图一致，右侧的偏窄。"**
+
+这句话把前几版的一个判断推翻了。之前把白 C 环 250° 和右段 110° 平头对接成整圈，
+理由是"接上了 = 接通了"，画面也更完整。但它同时改掉了原标的两个特征：
+
+| | 原标 | 接成整圈那版 | 现在 |
+|---|---|---|---|
+| 右段厚度 | 0.140（环厚 0.260 的 54%） | 12（= 环厚） | **6.5（= 环厚 54%）** |
+| 右段跨度 | 100°（缺口 110°） | 110°（填满缺口） | **100°** |
+| 与环的关系 | 悬在缺口里，两端各留 5° | 无缝，同一圈 | **两端各留 5°** |
+| 外缘 | 0.675（比环的 0.66 多探出一点） | 与环齐平 | **33.25（环比 32.5）** |
+
+换算方式：把原标的环外径 0.66 对齐到 108 网格的 `R_OUT = 32.5`，倍率 `k = 49.24`，
+于是青弧中线 `(0.535+0.675)/2 × k = 30.0`、厚度 `0.14 × k = 6.9`（取 6.5，
+让厚度比 54% 和白环 12 对得上）。
+
+断开之后有两个地方必须跟着拆：
+
+**① 整圈打底不能用了。** `full_ring()` 是为了消掉两段弧的接缝，现在要的就是缝，
+白段改回 `arc(26.5, 55, 305)` 一条 250° 弧，两端 butt（径向平切，和原标挖扇形的口子一致）。
+
+**② 青弧的所有光效都得按它自己的尺寸重算。** 这一条踩了两个坑：
+
+- **凝光不能用全宽描边。** 沿用环的参数（比弧宽 2.8 / 0.9）时，描边会在弧的**两侧
+  各漏一条亮边**，细弧被包成"白边青条"，和原标那种干净的细弧完全两回事。改成
+  **只向外发**：垫两条半径 33.55 的细弧（2.6 / 1.2 宽），弧本体把内侧盖掉，
+  露出来的只有外面那一线。
+- **高光要按弧宽的比例收。** 原来给环用的"切面高光"是 1.25 宽 / 60% 白，套在 6.5 宽
+  的弧上等于一条横贯弧面的白带 —— 沿中线采样能直接读到 `#91EEE3`（青底被刷白）。
+  收到 0.9 / 26% 才只剩下一点管道感。
+
+顺带做了张 `compare_orig.py` → `compare.png` 的对照页：左边按原标比例重画的扁平版、
+中间新图标、右边两者叠加（红线是新图标的弧心线）。**叠加那一格用来验比例**——
+红线要是没落在蓝弧正中，就说明半径或厚度算错了，不用靠眼睛猜。
+
+单色层也跟着拆成两条 path（12 / 6.5 两个 strokeWidth）。合并成一条会同时丢掉
+粗细对比和中间那道缝 —— 主题图标一开，图标就退化成"C 加一个点"。
+
+### 43.8 比例全部重来：原图实测，不再目测
+
+用户把**原图本体**发过来了（512 方块，`GX.png`），一句话："你搞错原图比例了。"
+对着原图逐像素量完，43.7 那张表里的数全是从截图里看出来的，三处都不对：
+
+| | 1.46 那版 | 原图实测 | 差 |
+|---|---|---|---|
+| 环厚 / 环外径 | 0.369（12 / 32.5） | **0.3975**（67.4 / 169.7） | 环更厚、孔更小 |
+| 环内 / 环外 | 0.631 | **0.6025** | 孔还要再小一点 |
+| 青弧跨度 | 100° | **80.4°**（±40.2°） | 短了近 1/5 |
+| 青弧与环的缝 | 5° | **10.3°** | 缝宽一倍 |
+| 青弧相对位置 | 中线 30.0，外缘比环多探 0.75 | **内缘 = 环中线，外缘 = 环外缘（齐平）** | 它只占环厚的外一半 |
+| 图形占位 | 79%（72 可见区） | **66.3%** | 整体小一圈 |
+
+量法（`icon-directions-1.46/measure_ref.py`）：图心做极点，0.1 px 步长扫半径，
+0.05° 步长扫角度。三条关系是原标的设计，不是巧合 ——
+
+- 青弧**内缘半径 = 白环中线半径**（136.03 vs 135.96）
+- 青弧**外缘半径 = 白环外缘半径**（169.73 vs 169.73，差 0.3%）
+- 青弧厚度 = 环厚 × **0.4997**（一丝不差的一半）
+
+换句话说：原标的右段就是"环厚的外一半"被切出来一段，所以它看着细、但绝不越出
+环的外轮廓。1.46 把它当"独立的一条细弧"摆（还让它探出环外 0.75），方向就错了。
+
+**测量的坑**：白环边缘的抗锯齿（白 ↔ 蓝 35% 混合 ≈ `#7AB4FA`）会被"青"的判据
+吃掉，弧两端凭空多出 10°。青的判据必须卡 `b < 235`，否则量出来的跨度是 100° 而不是 80°。
+
+重算到 108 网格（可见区 72、半宽 36）：
+
+```
+R_OUT  = 0.6628 × 36 = 23.86      R_IN  = R_OUT × 0.6025 = 14.38
+W_RING = 9.48                     R_RING = 19.12
+W_CYAN = W_RING × 0.4997 = 4.74   R_CYAN = R_OUT - W_CYAN/2 = 21.49
+A_WHITE = (50.5, 309.5)           A_CYAN = (320, 400)      两端各缝 10.5°
+```
+
+`gen_coloros.py` 里不再写死任何"看着差不多"的数：`K_IN / K_CYAN_W / MARK_OF_TILE`
+三个比例常量直接从 `ref-geom.json` 抄，其余全部推出来。整体一缩（32.5 → 23.86），
+所有细部尺寸（投影下潜 1.5、高光带宽 1.6、外缘线 1.0、凝光 2.6/1.2）都要乘
+`DS = R_OUT/32.5`，否则高光和投影会显得糊一档。播放键也跟着孔径等比（键宽 =
+1.1707 × 环内半径），尖头圆角因此从 3.5 变成 2.45 —— **相对圆度不变**，形状不会走样。
+
+**验比例的方法换成数据对齐**：新图标 512 预览正好是 72 可见区 → 512（`k = 512/72`），
+于是把 `gen_coloros` 的半径直接乘 k 画在原图的副本上，线压在原图边沿上就说明比例对。
+`compare_ref.py` → `compare-ref.png`，最后那张 11 项的对照表逐项列出新值 / 原图实测。
+
+三个坑：
+
+- **别用 HTML + Chrome 拼对照页。** 三栏图 + 表格用 flex 排，宽度一溢出就被窗口
+  截掉（`1400` 的窗口装 `1432` 的内容，右边那一列直接看不见）。改成 PIL 直接算坐标，
+  画布尺寸也算得准。
+- **PIL 的 `arc` 角度和 SVG 反着。** PIL 0° 在 3 点、顺时针增角；SVG 是逆时针正角。
+  照着 SVG 的角度写 `arc(-a1, -a2)` 会画出大半圈。单色层预览最后还是用真矢量渲。
+- **`%` 又撞中文。** 模板里写 `66.3%` 后面跟着中文括号，`%` 格式化直接抛
+  `unsupported format character '（'`。所有百分号都得写成 `%%`。
+
+### 43.9 材质换成 Material 扁平，端头改圆角，并按自适应图标规范校正尺寸
+
+用户："整体比例保持不变，边缘可以改成圆角。使用 Material 设计风格，符合自适应图标规则。"
+
+这条把 1.46/1.47 的玻璃材质整个退役了。不是风格偏好问题 —— 自适应图标文档里有一句硬规定：
+**"使用边缘清晰的图标。图层不得在图标轮廓周围有蒙版或背景阴影。"** 1.47 那套投影、凝光、
+外缘亮线全部违反这条。Material 的产品图标语言本身也是"扁平、几何、纯色"，两边指向同一个做法。
+
+现在前景层只剩三个实心形状：白 C 环、青弧、环心的播放键，纯色、无渐变、无阴影。
+
+**① 尺寸：47.72 → 48.00dp。** 文档另一句："使用至少为 48x48 dp 的徽标。它不得超过
+66x66 dp。" 原标占位 66.28% 换算过来是 47.72dp，差 0.28dp 卡在门槛下面。取 48.00dp 整
+（放大 0.6%，肉眼不可见）。**比例关系一个都没动**：环内/环外 0.6025、青厚/环厚 0.4997、
+缺口 101°、青弧 80.4°、两端缝 10.3° 全部照旧。
+
+| | 1.47 | 1.48 |
+|---|---|---|
+| 环外径 | 23.86（47.72dp） | **24.00（48.00dp）** |
+| 环内径 / 环厚 | 14.38 / 9.48 | 14.46 / 9.54 |
+| 青弧中线 / 厚 | 21.49 / 4.74 | 21.62 / 4.77 |
+| 材质 | 玻璃（色场 + 玻璃片 + 浮雕 9 层） | **纯色 3 层** |
+| 端头 | 径向平切（原标） | **平切面 + 四角倒圆 2.48** |
+
+**② 圆角怎么做：先试 round cap，结论是不能用。** Material 的线性图形是 round cap，直接
+换上去看着最"标准"，但它会把端头变成半径 W/2 的半圆，沿切线吃掉 W/(2R) 的弧长 —— 环厚
+9.54、中线 19.23 时每端 14.2°。后果是白 C 的**外缘**提前 14° 收掉，视觉上缺口从 101°
+变成 129°，"比例不变"直接破功。（我先把端点按 14.2° 内缩补偿过，包围盒确实没变，但
+外轮廓变了 —— 比例不是包围盒。）
+
+改用 `sector()`：环形扇区，两端保留径向平切面，只把四个角倒圆。倒圆用 Q 近似（和播放键
+同一套手法），起点切向沿圆周、终点切向沿径向，所以接缝处是 C1 连续的，看不出一刀。
+
+半径是并排比出来的（`variants.py` → `endcap-variants.png`，五档 × 300px / 端头 3× /
+48px 实机）：
+
+| 档 | 效果 |
+|---|---|
+| 直角（原标） | 干净，但和 Material 的柔和感不搭 |
+| 0.14 × 带宽 | 几乎看不出圆，等于没改 |
+| **0.26 × 带宽（定稿）** | **端面还剩 4.58，四角明显但端头还是平的 —— 圆角矩形的收口** |
+| 0.34 × 带宽 | 端面缩到 2.9，端头开始像**小旗子** |
+| round cap | 半圆端头，但吃掉 14.2° 外缘，比例失守 |
+
+还有一个细节：内外角**同半径**。Material 的角半径规矩是外角 2dp / 内角 0.5dp（4:1），
+那是给实心字形的四角用的；套到 9.54 宽的笔画端头上，外角吃 2.48、内角只吃 0.24，
+端头会歪成"旗子"。同半径才左右对称。
+
+**③ 三层资源各管一件事。**
+
+- `background`：一条纯色 path 铺满 108。**不画圆角** —— 圆角是启动器 mask 的事，
+  自己画了换机器（圆罩/方圆罩/方罩）就露一圈蓝边。
+- `foreground`：三个实心 path，端面倒圆已烘进 path（不是 stroke，没有 cap 概念了）。
+- `monochrome`：**前景层的黑色副本**，同一份 `fg_layers()` 只换颜色。1.47 时它是手写的
+  独立 path，那种写法迟早跟彩色版漂；现在形状不可能不一致。
+
+**④ 规则自查图** `mask_check.py` → `adaptive-check.png`：像启动器那样把 108 画布整张渲出来、
+从中间裁 72、再套四种罩（圆 / 方圆 / 圆角矩形 / 方），旁边一格标 72 可见区边界、66 安全圆、
+48 徽标框，下面列 8 条规范逐项对照。这比嘴上说"符合规范"有用。
+
+三个新坑：
+
+- **CSS 里的 `%` 也会炸。** `width:100%!important` 在 `%` 格式化的模板里抛
+  `unsupported format character '!'`。这类整页 HTML 干脆别用 `%`，改 `str.replace` 占位符。
+- **Consolas 没有中文。** 表格里拿等宽字体渲染中文，出来一排豆腐块。
+- **整页 HTML 截图会被窗口缩放。** 1360×720 的页面截出 1080×576，量出来的一切都错。
+  每格单独渲一张、再用 PIL 拼版，尺寸才可控。
+
+
+### 43.10 图内光影回来了，配色换成 Google 色阶
+
+用户："根据 Google Play 图标规范，可以在图片内设计阴影和光线。配色也改得更谷歌风格。"
+
+1.48 把光影全砍掉，依据是自适应图标文档那句「图层不得在图标轮廓周围有蒙版或背景阴影」。
+这句话没错，但它管的是**图层轮廓外围** —— 整枚图标投在桌面上的影子 / 蒙版。Google **Play**
+的图标规范反过来说得很明白：**「您可以在图片内设计阴影和光线。」** 两句不冲突，1.48 是我
+把范围读宽了。于是这轮把光和影以"图内"的形式加回来。
+
+**① 边界：所有光影都必须落在 108 画布以内。** 最远的一笔是图形影子，R_OUT + 1.45 =
+25.45dp，离中心还不到半个画布（36dp），离 66 安全圆（33dp）也还有 7.5dp 余量。它是
+"图形落在这块蓝上的影子"，不是"图标落在桌面上的影子"。
+
+**② 背景层：不是纯色了，是"这块蓝被左上来的光洗过"。**
+
+| 层 | 内容 | 为什么 |
+|---|---|---|
+| ① | Blue 600 铺满 108 | 兜底。后面几层都是半透明渐变，有一层实底才保证任何位置都没有透明像素 |
+| ② | 对角 linear：Blue 500 →(0.47) Blue 600 → Blue 700 | 左上受光、右下入暗，重心就往左上走 |
+| ③ | 左上 radial 光斑：Blue 100，中心 34%，r=76 | 光要**集中**，铺满就等于平涂（1.47 踩过） |
+| ④ | 右下 linear：SHADOW 26% → 0 | 角落里再压一道，让图形显得浮着 |
+
+圆角依然不画。**Play 的 512 素材必须是完整正方形**（Play 按 20% 动态加圆角），启动器那边
+另有 mask —— 自己画一次，两边都会多出一圈蓝边。
+
+**③ 前景层：图形先投影，再上渐变。**
+
+- 影子 = 整组形状位移复制，两级：远 `1.45dp / 9.5%`、近 `0.70dp / 13.5%`，色 `#0B3D91`
+  （深蓝，不是黑 —— 黑会把这套蓝压脏）。VectorDrawable 没有模糊，只能靠两层低透明度叠出
+  "贴着浓、往外淡"。远层先画、近层后画，最后才是实体形状，所以影子只出现在图形外圈的
+  1.45dp 里，不会落到别的实体上。
+- 白 C 环走对角：`#FFFFFF → #E8F0FE(Blue 50) → #D2E3FC(Blue 100)`。白在蓝底上"变灰"会脏，
+  变蓝才对 —— 这是这一层唯一需要判断的事。
+- 绿弧整个落在右侧（-40°~+40°），所以走**竖直**渐变：Green A200 → A400 → A700。
+- 播放键同理：纯白 → Blue 50。
+
+配色全部取自 Google Blue 600/500/700/100/50 与 Material Green A200/A400/A700，没有一个是
+"看着差不多"调的。青弧之所以换成绿：Google 自己的双色组合就是 蓝 + 白 + 绿，而 1.48 那个
+青 `#00E3CB` 在 Google 蓝上既不属蓝也不属绿。顺带算了下对比度 —— 品牌绿 `#34A853` 对
+`#1A73E8` 只有 1.47:1，细弧（4.77dp）会糊成一团；`#00E676` 是 2.70:1，撑得住。
+
+**④ 影子轻重是并排比出来的**（`lighting_variants.py` → `lighting-variants.png`，四档各出
+480px + 96px + 48px）：
+
+| 档 | 480px | 48px |
+|---|---|---|
+| A 无影子 | 干净，但图形像贴死的 | 没区别 |
+| B 淡（1.10/0.55） | 几乎看不出 | 没区别 |
+| **C 当前（1.45/0.70，9.5%/13.5%）** | **能看出浮起，又不脏** | **影子基本消失，不糊** |
+| D 重（1.85/0.95） | 像贴纸，白环左下有一圈明显的暗边 | 环外开始有脏边 |
+
+**⑤ Play 的 512 素材换规矩了。** 之前的 `render_icon.py` 给 512 那张套了
+`border-radius:22.5%` —— 那是当年为了"看着像图标"。按 Play 规范这张根本不能上传：素材必须
+是完整正方形、不留透明、不能自己画圆角。现在拆成两张：
+
+- `icon-512.png` = **Play 上传用**：满方、不圆角、不透明（`render_icon.py` 里自带 `verify_play()`
+  量像素：四角 alpha 全 255、尺寸 512×512、角上 RGB 报出来）
+- `icon-1024.png` = 圆角预览，只用来看
+
+三个新坑：
+
+- **`xmlns:aapt` 忘了声明 → `aapt2 compile` 报 `unbound prefix`。** 用到
+  `<aapt:attr name="android:fillColor">` 就必须在 `<vector>` 上补
+  `xmlns:aapt="http://schemas.android.com/aapt"`，报错行号指向的是 path 那行，容易以为路径写错。
+- **`<path android:alpha>` 根本不是合法属性。** 那是 `<group>` 的。写上不报错（aapt2 也不拦），
+  运行时被静默忽略 —— 预览里影子是 9.5% 的淡蓝，装机后变成一整块实心深蓝把图形盖住。
+  现在透明度**一律折进颜色的 alpha 通道**（`#180B3D91` = 9.4%），SVG 和 XML 两个渲染器
+  出来的才是同一张图。
+- **注释里也有 `%`。** 模板串里写「Play 那 20% 动态圆角」，`%` + 空格直接抛
+  `unsupported format character`。注释里的百分号也得 `%%`。
+
+顺带确认了两件容易漏的事：`minSdk 33` → 渐变（API 24+ 的 `aapt:attr`）可以放心用，不需要
+纯色兜底；`monochrome` 层必须 `shadow=False`（主题图标按 alpha 重染，带影子会平白多出一圈
+半透明灰边），但仍然共用同一份 `fg_layers()` 几何。
+
+
+### 43.11 影子换成 45° 长影（Play 上 Excel 那套）
+
+用户发来一张 Play 商店里的 Excel 图标："45 度向右下角的大面积阴影，像这种风格。"
+
+这跟 1.49 的 1.45dp 软影是两种语言：软影是"图形微微浮起"，长影是"图形钉在底上、光从左上
+斜打下来"。既然要照抄风格，先把参考图量了（`measure_shadow_ref.py`），四个结论：
+
+| 量什么 | 结果 |
+|---|---|
+| 底色 | `#119E59`，四角采样完全一致 —— **纯平，没有渐变** |
+| 影子贴边处 | `#00793B` ≈ 底色 × 0.72（相当于黑 28%），比想象中深得多 |
+| 衰减 | 向外 15px 掉到峰值的 1/3，然后拖一条 50px 的淡尾，到方块边缘还剩 ~10% |
+| 边界 | **硬边**，45° 斜线看得见（不是模糊投影） |
+| 形内部 | 格子之间是干净的底色 —— **影子只按外轮廓投，孔洞不进影** |
+
+最后一条决定了做法：影子不是"每个形状各自位移"，而是**外轮廓整体扫出来的**。我们的外轮廓
+正好是一个半径 24 的圆（绿弧外缘与白环外缘齐平），环孔、两道缝、播放键全在圆里面 —— 所以
+一个**圆盘**扫出来就对了，XML 里只有一条 path。
+
+**① 长影的几何**：可见影子 = 圆盘沿 (1,1) 扫到画布边。轮廓是
+
+```
+白 C 上端(309.5°) → 顺时针沿圆弧过 0°/90° → 135° 切点 → 45° 直线打到画布底边
+→ 沿画布右下角 → 45° 直线回到起笔点
+```
+
+两条 45° 线是 `x−y = const`，出入口坐标直接算，不用解方程（`long_shadow_path()`）。
+
+**② 两个坑，都靠大图才看出来**：
+
+- **上边界不能用 45° 切点（315°）起笔。** 那个点落在白 C 的缺口里、什么都没有，影子会在绿弧
+  上方凭空伸出一个尖角 —— 760px 下 2.3dp = 24px，很显眼。改成从**轮廓真正结束的地方**（白 C
+  上端 309.5°）起笔，差这 5.5°，尖角就藏到白 C 的端面后面去了。下边界不用改：135° 那个点上
+  白 C 有料。
+- **沿轴渐变的前 24dp 必须是平的。** 贴着圆的那一圈要整圈一样浓；直接让渐变从圆心开始掉，
+  "图形正下方"和"图形正右方"会一深一浅，一看就假。所以 stops 是
+  `0 → 24dp 全平`，然后 29 / 34 / 40dp 三个点定曲线，到 72 可见区的右下角剩 `LONG_FAR`。
+
+**③ 影子色必须比底色暗得多。** 1.49 的 `#0B3D91` 压在 `#1557B0` 上只暗 13%，做成大面积会
+"看不见"。换 `#031A40`、峰值 0.42，实测贴边处 `#1866CF` vs 底色 `#1A73E8` → 暗 25%，
+和参考图的 0.766 基本对上（沿轴实测：s=26 `#1656AD` → s=50 `#186BD8`，衰减曲线也对）。
+
+**④ 底色试了三种**（`shadow_variants.py` → `shadow-variants.png`，含参考图同尺度对照）：
+
+| 底 | 结论 |
+|---|---|
+| lit（1.49 的对角渐变 + 光斑 + 右下压深） | 和影子的 45° 硬边打架，右下角两重变暗，发浑 |
+| **glow（纯平 + 只留左上光斑）** | **定稿** —— 一个光源配一道影，逻辑干净 |
+| flat（纯平，照参考图） | 最像参考图，但丢了上一轮"图内光"的要求 |
+
+顺带把 lit 那版的右下压深从 26% 压到 10%（`BG_VIGNETTE`）：长影已经负责变暗，两个都开着
+就是糊。
+
+**⑤ 顺带修的旧账**：`icon-512.png` 改成 Play 上传规格（满方、不圆角、不透明），圆角版另出
+`icon-1024.png` 只看。资源 4.7KB / 4 条 path，`monochrome` 不带影子（`shadow=False`），
+aapt2 compile + link 均 exit 0。**APK 仍未出**。
+
+
+
+### 43.11　影子变浅，并且三个部件各自有影
+
+用户：「阴影浅一点，另外，两个圆弧以及播放按钮都要有阴影。」
+
+#### 走了两条错路，记在这里省下一次
+
+**错路一：以为"逐部件长影"可以用分层扫掠批量做。**
+想法很省事 —— 把每个形状沿 45° 复制 N 份、同色叠上去，并集天然就是扫掠，管它什么形状。
+环扇区那种内弧是凹的布尔并集确实算不出来，这招本来是解药。
+
+但它有个致命前提：**一个点被几层盖住，取决于沿 45° 回溯能穿过多厚的料**。
+白环厚 9.54dp（沿 45° 折合 13.5dp），铺 52dp 时约 10 层覆盖 → 浓度 7.6%；
+绿弧只有 4.77dp（折合 5.5dp），铺同样的 52dp 只有 5.5/52 的层 → 累计 **3.7%**，
+画出来等于没有。分色诊断一查，绿色像素 **0** 个。
+
+要让它浓，影长就得缩到 5dp —— 那就不是长影了。**这条路对细部件走不通**，放弃。
+
+**错路二：以为层数够了就没台阶。**
+第一版用 18 层、层距 u^1.7（前密后疏）。浅底诊断图上一圈一圈的同心弧清清楚楚 ——
+近处挤成一堆、远处平均 3.5dp 一层，每层 alpha 差 2.6/255 不算什么，但**边界本身**就是一条
+可见的等值线。改均匀层距 + 40 层才消掉。贴边影从 4 层 → 8 层 → **12 层**同理。
+
+#### 最终结构：两层影叠加
+
+```
+整体长影（1 条 path + 45° 渐变）   ← 负责"大面积、扫到画布边"
+每部件：贴边影 12 层 → 实体        ← 负责"贴着边缘的那几 dp"
+```
+
+- **整体长影**：仍是 `long_shadow_path(R_OUT)` 那条圆盘扫掠，`LONG_PEAK` 从 0.42 **降到 0.18**。
+  它按外轮廓的一个圆算，环孔里不填（圆盘扫掠被实体盖住的部分不算），所以孔的内缘是干净的。
+- **贴边影**：逐部件、各自 12 层，`1-(1-a)^12 = 峰值`：
+  | 部件 | 长度 | 峰值 | 为什么 |
+  |---|---|---|---|
+  | 白环 | 7.0 dp | 0.23 | 基准 |
+  | 绿弧 | 8.5 dp | 0.28 | 只有 4.77dp 宽，同浓度的影在它两侧显得更弱 |
+  | 播放键 | 5.0 dp | 0.24 | 键边缘到孔缘只剩 6dp，再长就翻到白环上 |
+- **顺序必须是「影A → 实体A → 影B → 实体B」**。实体先画就会把后画的影盖掉 ——
+  绿弧的影要落在缺口的地上（白环实体之后），这个顺序不能省。
+- 合成后的浓度：贴边 0.37 → 7dp 外 0.18 → 画布角 0.05。上一版是通篇 0.42，
+  所以贴边略浅、远处明显浅 —— 这才叫"浅一点"。
+
+#### 新的坑
+
+**① 分层扫掠的浓度由"形状厚度"决定，不由层数决定。**
+数学上 `c = 1-(1-peak)^(穿透/L)`，N 只影响平滑度。薄片状的部件再怎么叠也叠不浓。
+
+**② `render_svg_doc()` 只返回片段，不带 `<svg>` 根。**
+诊断脚本直接把它当完整 SVG 塞进 HTML，浏览器整个丢弃，出来两张纯白图 ——
+一度以为是影子没生成。要么自己包 `<svg viewBox>`，要么走 `build_svg()`。
+
+**③ 分色诊断会骗人。** 三个部件的影涂成红绿蓝，重叠处颜色互染，"绿色出现在左边"这种
+读数很可能是混合色的误判。可靠做法是**一次只画一个部件**（`shadow-parts.png`），
+位置对不对一眼就看出来。
+
+**④ 贴边影要在实际尺寸验收，不能在 1024 上验收。**
+12 层铺 8.5dp，在 1024px 放大图上仍能数出细纹；到 240px / 120px 就完全没有，
+48px 只剩一道暗边。**验收以 240 为准**，1024 只用来看材质。
+
+资源：前景 **17.3KB / 40 条 path**（3×12 贴边层 + 3 实体 + 1 整体影），
+`monochrome` 仍然 `shadow=False`。aapt2 compile + link 均 exit 0。**APK 仍未出。**
+
+### 43.12　影子只跟着有圆弧的地方走；抖音换一把钥匙；列表行加长按
+
+三件事，前一件推翻上一版的影子结构，后两件是 Go 之前的老毛病。
+
+#### 一、影子：圆盘扫掠减去两道缝
+
+用户：「基本上差不多了，只是右下角没圆弧的地方应该没阴影。」
+
+上一版（43.11）是「圆盘影 + 每部件 12 层贴边影」。问题出在圆盘：C 的缺口里那两条
+**10.3° 的缝**是真的没料（白 C 上端→绿弧、绿弧→白 C 下端），圆盘看不见缝，
+照样把整片扫到画布角 —— 于是"没有圆弧的地面"上浮着一片影。
+
+中间试砸了两次，记下来：
+
+**① 逐部件各自扫，更糟。** 白环自身带着左侧 180°，它沿 45° 扫出来会**穿过圆心**
+再拉到右下 —— θ=45° 的射线和 225° 的白环共线，缺口里照样有影。而且分两块、
+边缘带台阶（离散副本的包络）。
+
+**② 拿"环带扇区的扫掠"去挖，挖反了。** `long_shadow_path` 描述的是「圆盘往外的那片
+斜坡」，它**不含圆盘内部**（内部是图形自己的地盘）。缝的环带里靠内那半落在 base 之外，
+evenOdd 里"挖"就变成了"加"：缝的 r=16~23 反而比 r>24 更暗，图上像一道划痕。
+判据很简单 —— 渲一张纯影图，沿 45° 量像素，`#031A40` 出现在哪里就是故障点。
+
+**最终结构**（`outline_shadow_path`，一条 path + evenOdd）：
+
+```
+圆盘扫掠（精确弧 + 45° 直线）           <- 整块斜坡
+  − 白 C 上端→绿弧 的弧带（弧 ⊕ 45° 线段）
+  − 绿弧下端→白 C 下端 的弧带
+```
+
+- 挖除区从**外缘弧**（r=24）起，不是从环带扇区起 —— 弧是 1D 的，它扫出来就是一条
+  两端各接一条 45° 线的带（`arc_sweep_path`），整条都落在 base 里，减法才成立。
+- 边界对得上：base 的上边界本来就从白 C 上端（309.5°）起笔，缝的上沿与它重合；
+  下缝那条带挖出来就是一道干净的直边，没有锯齿。
+- 验算：沿 45° 从 r=14 量到 r=46，颜色 `#267AE9 → #1A73E8`，与背景一致 —— 缝里彻底干净。
+
+浓度顺手降了一档（peak 0.30 → **0.24**，远端 0.05 → 0.04）；播放键仍在环孔里留
+5dp 的贴边影（键缘到孔缘只剩 6dp）。资源从 17.3KB / 40 条 path 降到 **10.0KB / 16 层**。
+
+顺带试过「把环孔也挖掉」（透气、键的影更立得住），但孔边会留一圈硬边、跟两道缝的
+挖除区在缺口里交叉成十字，反而碎 —— 留了个 `OUTLINE_DIG_HOLE` 开关，默认关。
+
+#### 二、抖音跳转：换数字 uid 那条 scheme
+
+用户：「抖音跳转不过去，试试 `snssdk1128://user/profile/2223882182?refer=web`。」
+
+从 1.43 起用的是 sec_uid 形式（`.../profile/MS4wLjABAAAA...`）。现在按用户给的形式
+排第一条，sec_uid 与短链依次兜底（不同抖音版本认的形式不一样）：
+
+```kotlin
+arrayOf(DOUYIN_SCHEME_UID, DOUYIN_SCHEME, DOUYIN_URL)
+```
+
+`openSocial` 对每条都先 `setPackage` 再裸发，所以三条实际是六次尝试。
+
+#### 三、列表行：长按等价于点击 + 有界涟漪
+
+用户：「点击或者长按文字，加入涟漪效果。」
+
+- **有界涟漪**（`Ui.rippleIn`）：原来的 `RippleDrawable` mask 传 null，按住后滑出边界，
+  涟漪会铺满整个矩形、盖到相邻行上。现在 mask 用同一个圆角形状，涟漪只在自己那一行里。
+- **长按等价于点击**：长按本来就会让涟漪亮到松手，但松手什么都不发生，手感是断的。
+  现在 `setOnLongClickListener` 里直接调同一个 `click`；长按会消费掉 UP 的 click，
+  所以不会跳两次。
+- 只改了 `Ui.row`（所有可点行：设置页、关于页的抖音/小红书/酷安）。开关行不接长按 ——
+  开关的"长按"没有第二个语义。
+
+### 43.13　绿弧端头贴合白 C 的圆角；环孔内壁补上影子
+
+两条反馈：「左弧线最右段跟右弧线最左段的圆角没考虑进去，导致空了一小段」、
+「左弧线内侧也要有阴影」。
+
+#### 一、"空了一小段"是量出来的，不是看出来的
+
+先把缝的角宽按半径扫了一遍，一秒就看清了：
+
+| 半径 | 白 C 的料止于 | 绿弧的料始于 | 缝（°） |
+|---|---|---|---|
+| 14.5 | 301.08 | 323.47 | 22.39 |
+| 20.5 | 309.50 | 320.00 | **10.50** |
+| 23.5 | 302.88 | 323.12 | 20.24 |
+
+设计缝宽 10.5°，实际只有 r = 20.5~21.5 这 **1dp 宽**的一段成立，两头张成 22° ——
+一个喇叭口。原因是一个简单的加法：
+
+```
+白 C 端头倒圆 → 外缘提前 DRO_W = asin(2.48/21.52) = 6.62°
+绿弧端头倒圆 → 外缘提前 DRO_C = asin(1.24/22.76) = 3.12°
+6.62 + 3.12 = 9.74° ≈ 整条缝的 10.5°
+```
+
+两道圆角"背对背"，加起来正好把缝吃掉。**这是"圆角"这个决定的必然结果**，
+不是哪一步算错了 —— 但它必须补回来，否则看起来就是"两块料中间少了一截"。
+
+#### 二、补法：让绿弧的端面斜过来，贴着白 C 的圆角
+
+试过的三条路：
+
+- **① 把绿弧拉长**（a1 从 320° 挪到 310°）。外缘缝回到 10.5° 了，但端面处只剩
+  0.76° ≈ 0.27dp，视觉上两块粘在一起；而且跨度从 80° 变成 95°，比例就动了。
+- **② 缩小倒圆半径**。两头共吃 9.74°，缩到 0.14 档（1.34dp）也只降到 4.03°，
+  缝还是 14.5°；而且 0.26 这个值是五档并排比出来的，回头改它代价更大。
+- **③ 端面斜过来（定稿）**：外缘往外伸、内缘往里收，斜率由"等距线"决定。
+  **跨度基本不变**（外 84.3°、内 77.5°、平均 80.9°，原图 80.4°）——
+  这不是"把弧拉长"，只是把端面转了个角度。
+
+等距线的算法要注意**白 C 端头是两段拼起来的**，两段法向不同：
+
+| 段 | 半径范围 | 法向 | 等距线的求法 |
+|---|---|---|---|
+| 端面（径向直线） | 16.94 ~ 21.52 | 切向 | 角度 + `gap / r` |
+| 外角圆角（圆弧） | 21.52 ~ 24 | **径向** | 同一个圆心、半径 `RO_W + gap` 的**同心弧**，与 r 圆求交 |
+
+拿 `gap / r` 去套圆角段会差 5° 以上 —— 圆角那段本身是径向走向的，
+角向位移大半变成了切向，投影到法向就没剩多少。这一条试错花了两次。
+
+`gap` 取 **3.94dp**，是原图两个直角端面之间的**法向**距离（`21.6 × sin 10.5°`），
+不是角度。按法向给，通道才是等宽的；按角度给，圆角附近必然宽。
+
+新函数 `arc_band()`：环形带 + **斜端面** + 四个角小倒圆（`rf = 0.70`）。
+倒圆只用来磨尖，它会把外缘最远点各退回 `degrees(rf/r_out)`，所以 0.70 是上限 ——
+按 `K_RO` 的 1.24 来会吃 3.1°，通道在端头附近又张开一次。
+
+#### 三、环孔内壁的影
+
+「左弧线内侧也要有阴影」。先想清楚它该是什么形状：
+
+> 光从左上进来，缺口在**右侧** → 光根本照不进孔。
+> 于是孔里**每一点**沿 -45° 回溯都会先撞到孔壁 —— 整片背光。
+
+所以它**不是**"内弧扫出来的带"（那样会得到一条从左内壁拉到画布角的带子，
+而孔外那截会叠在整体长影上变成一条暗道），而是**整个孔圆盘 + 一条 45° 轴渐变**：
+
+```
+孔内贴内壁实测（r = 13.5，背景 #2379E9）
+  θ=225°（左上）  #2A66B7   暗 26%   ← 最浓
+  θ=180°（左）    #276AC3   暗 21%
+  θ=270°（上）    #2B6BC3   暗 21%
+  θ=0°（右）      #277AE5   暗 2%    ← 挨着缺口，本来就该亮
+```
+
+`HOLE_PEAK = 0.32`，`stops = 0 / 30% / 62% / 100% → 1 / 0.50 / 0.15 / 0`。
+它和整体长影**不重叠**：长影那条是圆盘**向外**的斜坡（`long_shadow_path`），
+本来就不含圆盘内部 —— 之前孔里是纯背景色。
+
+#### 四、连带改的地方
+
+- `gap_wedges()` 的挖除区原来用 `A_WHITE / A_CYAN`（309.5 / 320），那是**倒圆之前**
+  的端面位置。现在白 C 的外缘止于 302.88、绿弧的外缘起于 317.85，挖除区必须跟着走，
+  否则缝里靠外那一段会漏挖、留一条影。
+- `long_shadow_path(..., a_up=W_UP_OUT)`：长影的起笔角同样从 309.5 改成 302.88。
+- 单色层走的是同一个 `fg_layers(shadow=False)`，所以绿弧的新形状自动跟着。
+
+资源：前景 **11.3KB**，`aapt2 compile` + `link` 均 exit 0。**APK 仍未出。**
+
+---
+
+### 43.14　45° 长影改成「三个部件各自按真实轮廓扫」
+
+用户第三次否掉影子：
+
+> 「全错了啊……你自己分析这三个部分，45度去找边缘，左弧内部以及上部的阴影不对，
+> 左弧右下角因为有圆角，你要找圆角右边缘，自己去分析啊。」
+
+先把 1.52 那套（圆盘扫掠 − 两道缝）错在哪儿说清楚 —— 两处，都是结构性的：
+
+1. **圆盘不是形状。** 圆盘的内边界是 r=24 的圆弧，它从 302.88° 顺时针经 0°/90°
+   走到 135°，走的是**右下半边**；长影的内边界必须是形状的**迎光轮廓**
+   （左上那半，`n·d<0` 的点）。所以白 C 的上部、内壁（环孔那一侧）根本不长影 ——
+   用户说的"左弧内部以及上部"正是这里。
+2. **缝被整条挖掉了。** 可缝里本来就该有影：白 C 上端、绿弧下端的影沿 45°
+   就该扫进缝里。挖干净之后缝是一条亮缝，像被剪了两刀。
+
+"45 度去找边缘"的严格含义就是 Minkowski 和 `P ⊕ [0, L·d]`：
+每个轮廓点沿 (1,1) 能追到哪儿，影就到哪儿。白 C 右下外角那个圆角把外缘止点
+从 309.5° 提前到 302.88° —— 影子就从这条弧的**右边缘**起笔，这是用户第三次强调的点。
+
+#### 三次尝试，两次错在"想用一个闭合多边形表达并集"
+
+**① 按轮廓逐边四边形** —— `(p, q, q+d, p+d)`，一条边一个 subpath，nonzero 并集。
+边界是对的（`∂P ⊕ d` 精确），但 `∂P ⊕ d` 比 `P ⊕ d` **少一块**：形状内部那部分
+扫不过去。渲出来右下角一道 45° 白槽 —— `_sh_full.png` 里 bbox 内 **5363** 个纯白像素，
+手算绕向 `(81.2, 80.2)` 处 winding = 0，而 `(78, 77)` 是 1。
+
+**② 逐点平移后整体闭合 / 按 `n·d` 切段** —— 前者在变号处必然折返一次，
+nonzero 环绕数在那里归零，渲出一条白线（从白 C 上端直拉到画布角）；
+后者各段绕向随轮廓位置变化，nonzero 正负相消，只剩"轮廓被加粗一圈"，什么都没扫出去。
+
+**③ 副本法（定稿）** —— 把**形状本身**挪 `L·d` 复制一堆副本，全部拼进同一条 path。
+不需要判 `n·d` 的符号，也不需要算解析边界：扫掠内部自然被前几个副本填满，
+迎光轮廓、缝里的影、四个圆角全都自动正确。能拼一条 path 的前提是
+`sector()` 与 `arc_band()` 绕向一致（内弧正走、外弧反走），否则环与弧在缝里的
+重叠会正负相消。
+
+#### 间距不能想当然
+
+`OUTLINE_STEP` 一开始沿用 1.51 的 1.8dp。副本并集**永远 ⊆ 真扫掠**，
+缺的是离散化内凹，深度 ≈ `h²/(8R)`，R 是当地曲率半径：
+
+| 位置 | R | h=1.8 | h=0.9 |
+|---|---|---|---|
+| 白 C 外缘 | 24.00 | 0.017dp | 0.004dp |
+| 白 C 端头倒圆 | 2.48 | 0.163dp | 0.041dp |
+| 绿弧端头倒圆 | 0.70 | **0.580dp**（1024 下 5.5px，边界能数出台阶） | 0.145dp |
+
+按最坏曲率定 `h = 0.9`：59 份副本 / 118 条 subpath / 28.4KB。
+
+#### 验收（1024px，按 viewBox 18 18 72 72 换算后采样）
+
+| 点（108 网格） | 颜色 | 判读 |
+|---|---|---|
+| 环外·正上 (54,26) | `#3D88EC` | 无影 ✓ 迎光侧 |
+| 环外·正左 (28,54) | `#3382EA` | 无影 ✓ |
+| 环外·正下 (54,82) | `#1960BF` | 有影 ✓ 背光侧 |
+| 环孔·左上内壁 (44,44) | `#2E6DC3` | 有影 ✓（1.52 是纯背景） |
+| 环孔·右下 (62,62) | `#1C5FBA` | 有影，且更暗是底色 vignette，不是影变浓 |
+| 影·正右 (84,54) | `#1A61BF` | 与正下方**同浓度** |
+| 影·正下 (54,86) | `#1960C0` | ← 前 24dp 平的判据，轴一歪这里就差一档 |
+
+#### 连带改的地方
+
+- `arc_band(...)` 加 `dx / dy`。偏移必须在**生成坐标**时加：往 pathData 字符串里
+  加偏移会把 `A` 命令的 rx/ry/rot 一起改掉。
+- 删掉 `ring_outline_pts` / `band_outline_pts` / `sweep_path` / `_signed_area` /
+  `gap_wedges` / `arc_sweep_path` / `hole_shadow_layer` / `circle_path` /
+  `_dirv` / `_arc_pt`，以及 `HOLE_PEAK` / `HOLE_STOPS` / `OUTLINE_DIG_HOLE`。
+  **环孔不需要单独一层**：白环前十几个副本（沿 45° 走 10dp 就盖住 r<14.46 的孔）
+  已经把孔填满，那层是"圆盘减缝"路线的补丁，路线一换就没有立足点。
+- 播放键保留 5dp 贴边影：它自己的长影会一路扫到画布角，在孔里再压一层，读起来脏。
+  贴边影的作用是"键浮在孔上"，不是投影。
+
+资源：前景 **36.5KB**（影子 28.4KB），`aapt2 compile` + `link` 均 exit 0。
+
+**出包（1.47）**：`VCODE 49 → 50`、`VNAME 1.46 → 1.47`。
+`CarLinkMonitor-1.47-0103.apk`，3,347,701 字节，`versionCode=50 / versionName=1.47-0103`。
+装机后 APK 里能看到 `ic_launcher_foreground.xml`（32.4KB 二进制）/ `background` /
+`monochrome` + 四段渐变子 drawable + `mipmap-anydpi-v26/ic_launcher{,_round}.xml`。
+
+## 44. 1.48：桌面快捷方式与大图标、抖音改走网页长链、撤掉长按
+
+起因是一条提问：「能否适配 ColorOS 的大图标？还是需要 ColorOS 本身适配？像微软 To Do
+这种是可以的。」顺着查下去，牵扯出快捷方式、label 长度、以及抖音跳转的老问题。
+
+### 44.1 大图标是桌面画的，应用侧只剩一件事能做
+
+ColorOS 16 的 Flux 桌面：长按图标 → 拖**扩展角标**（或底部边缘）→ 1×2 / 2×1 / 2×2，
+放大后点图标里的 **+** 还能塞应用快捷方式。只有这三档，没有连续缩放。
+
+**应用侧没有任何申报接口** —— 没有 meta-data、没有单独的大图标资源位，桌面从
+PackageManager 拿到的还是同一个 Icon。所以「适配大图标」在 Android 上没有对应的口子。
+
+能不能好看，只取决于桌面**能不能重新渲染**这个图标：
+
+| 图标形态 | 桌面放大到 2×2 时 |
+|---|---|
+| 自适应图标（我们，1.43 起） | 两层都能拿到，按新尺寸重画，任意尺寸清晰 |
+| 单层位图 | 只能放大位图；糊了改走「圆形居中 + 背景模糊」兜底 |
+
+一加社区对没适配应用的吐槽原话就是「拉伸后他图标中间就是个圆形然后背景就采用模糊
+处理」，正好是第二种。我们 1.43 起就是满方自适应（背景铺满 108、前景 48dp 在 66
+安全圈内），所以这一层**不用改**。
+
+预览：`icon-directions-1.46/large_icon_preview.py` → `large-icon-preview.png`。
+1×2 与 2×1 是「背景层铺满 + 前景按短边等比居中」，**不拉伸** —— 拉伸会把 C 环压成
+椭圆，任何桌面都不会这么画。
+
+### 44.2 三条 static shortcut
+
+既然大图标的 + 是给快捷方式留的位置，2×2 里除了一个变大的图标什么都没有就没意义了。
+加三条：**开始连接 / 设置 / 关于**。
+
+- `res/xml/shortcuts.xml` + `<meta-data android:name="android.app.shortcuts">`。
+  全应用只有一个 Activity，三条都 `targetClass` 直指它，靠 extra
+  `ocar.shortcut` 区分落点（`connect` / `settings` / `about`），不必再声明 alias。
+- **`android:shortcutShortLabel` 必须是字符串资源引用**，不能写内联字面量 ——
+  为此新建了 `res/values/strings.xml`（工程此前没有 values 目录，label 一直写在 manifest 里）。
+- `DbgActivity.onCreate` 里 `boot()` **之后**才 `applyShortcut(intent)`（showPage 要摸
+  pager / navBar，它们是在 buildUi 里建的），且内部再 `ui.post` 一帧：pager 还没过第一次
+  layout，`setPage` 在宽度 0 时会跳过。
+- **`launchMode="singleTop"` + `onNewIntent`**。不接 onNewIntent，快捷方式只在冷启动
+  那一次生效；而 standard 模式下应用在后台时点快捷方式会再起一个实例，旧实例只是 stop
+  没有 destroy —— 解码器、七通道监听、日志落盘全成了两份。singleTop 只在「栈顶是自己」
+  时复用，不像 singleTask 那样重写任务栈，画中画与返回路由都不受影响（manifest 里那条
+  「不要 singleTask」的结论仍然成立）。
+- 图标用 **Material Symbols**（`settings-outline-rounded` / `info-outline-rounded` /
+  `play-arrow-rounded`，Apache 2.0，24 网格），单色 `#FF1A73E8`。**第一版手画过「三条
+  推子」当设置**，24dp 下三横三竖糊成一张网，弃用。
+- 预览：`preview_shortcuts.py` → `shortcut-icons.png`（浅色 / 深色两行）。这里踩了一个
+  坑：Android 的 `#AARRGGBB` 塞进 SVG 会被读成 `#RRGGBBAA`，`#FF1A73E8` 变成不透明的
+  品红 —— 预览里第一眼以为画错了色，其实是转换脚本的问题，XML 本身一直是对的。
+
+### 44.3 label 去掉版本号
+
+`车联小屏 1.47-0103` → `车联小屏`。大图标下名字显示得更大、更容易被截断，而版本号在
+关于页由 `Ver.VERSION` 显示，本来就不该占位置。
+
+### 44.4 撤掉长按（1.52 加的）
+
+1.52 把列表行的长按绑成了「等价点击」，本轮用户判定「不搭」，撤掉。现在长按什么都不做，
+就是 Material 列表行的默认语义。
+
+**点击涟漪保留** —— `rippleIn()` 的有界 mask 解决的是「按住后滑出边界，涟漪铺满整个矩形
+甚至盖到相邻行」，跟长按无关。
+
+### 44.5 抖音：跳过去主页是空的
+
+1.52 排第一的 `snssdk1128://user/profile/2223882182?refer=web` 能唤起 App，但落地页空白。
+原因不是 scheme 写错，是**抖音把 uid 加密了**：对外只暴露 `sec_uid`，外部拿数字 id 拼的
+profile 路由它能认、却取不到内容。抖音开放平台论坛上是同一个症状，官方给的解法是走
+`get-user-profile` 接口拿带签名的跳转串 —— 那需要 access_token 和服务端，我们这个应用没有。
+
+换成 **`https://www.douyin.com/user/<sec_uid>`**（1.48 起排第一），三条理由：
+
+1. **不依赖短链**。`v.douyin.com/<code>/` 是分享体系发的码；这个长链是账号本身的地址。
+2. **两端都能落**。装了抖音时 `www.douyin.com` 被它的 App Links 接管、直接进 App 内主页；
+   没装就是浏览器打开同一个主页，不会停在分享落地页。
+3. 短链 302 的目标是 `iesdouyin.com/share/user/...` —— 正是 1.45 记录的「setPackage 时
+   抖音不认的 host」，也就是说短链在 App 里根本进不去。
+
+**短链接会不会失效**：本轮实测**仍然有效**（302 → iesdouyin 分享页，`sec_uid` 参数与我们
+写死的一致）。但它属于分享体系：账号改名/改设置、原分享被删、平台回收，都可能让它失效，
+而这个失效我们这边完全看不见。所以降为最后一道兜底，不再当主力。
+
+`sec_uid` 抽成 `DOUYIN_SEC_UID` 常量，`DOUYIN_WEB` / `DOUYIN_SCHEME` 都由它派生，只维护一个值。
+最终顺序：`DOUYIN_WEB` → `snssdk1128://user/profile/<sec_uid>` → 数字 uid 的 scheme → 短链。
+
+**`openSocial` 改成两轮**（先全部钉包名，再全部裸发）。原来是「每条各试两次」：
+
+```kotlin
+for (u in uris) if (tryOpen(u, pkg) || tryOpen(u, null)) return   // 旧
+for (u in uris) if (tryOpen(u, pkg)) return                       // 新：第一轮
+for (u in uris) if (tryOpen(u, null)) return                      // 新：第二轮
+```
+
+旧写法里，第一条候选只要被**浏览器**接住，后面几条 App scheme 就永远轮不到 —— 加了网页
+长链之后这个缺陷会直接吞掉整条抖音兜底链。
+
+### 44.6 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- `aapt2 compile` + `link` 均 exit 0；`aapt2 dump xmltree` 能把三条 shortcut 的
+  `shortcutId` / `extra` 逐条读出来。
+- 三枚快捷方式图标深色浅色都过了一眼：`shortcut-icons.png`。
+
+**APK 未出（VCODE 待 +1）。** 下一节出包。
+
+## 45. 0.1 出包：版本号重新起算
+
+用户一句「出包，版本号0.1」—— 版本号从 1.4x 这条线上**重新从 0.1 起算**。
+
+### 45.1 三处一起改
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `build.sh` `VCODE` | 50 | **51** |
+| `build.sh` `VNAME` | `1.47-$(date '+%H%M')` | **`0.1`**（不再带时刻后缀） |
+| 产物文件名 | `CarLinkMonitor-1.47-0103.apk` | `CarLinkMonitor-0.1.apk` |
+
+构建时刻没有丢：`Ver.STAMP` 仍精确到分钟，写在关于页和启动日志第一行。之所以敢把
+`-HHMM` 从版本名里去掉，是因为 1.48 起桌面图标名不再带版本号（44.3），版本名只出现在
+APK 文件名和关于页；同一天出多个 0.1 的情况靠 STAMP 区分就够了。
+
+### 45.2 一个必须同时改的坑：build.sh 会把版本号写回图标名
+
+`build.sh` 第 2 步原本是「版本号进应用名 —— 桌面图标名自己会变，一眼就能确认装没装对」：
+
+```python
+s2 = re.sub(r'android:label="车联小屏[^"]*"',
+            'android:label="车联小屏 %s"' % vname, s)     # 旧
+```
+
+44.3 刚把 label 改成只留「车联小屏」，但**这一步会在每次构建时把它重新拼回
+「车联小屏 0.1」** —— 手动改 manifest 是徒劳的，下一次出包就被覆盖。所以这一步改成
+**幂等归一化**：
+
+```python
+s2 = re.sub(r'android:label="车联小屏[^"]*"', 'android:label="车联小屏"', s)
+```
+
+无论上一个包在 manifest 里留下什么后缀，都压回「车联小屏」。步骤编号和 `[1/6]` 的顺序
+不变，只是语义从「写入」变成「纠正」。
+
+**教训**：版本号出现在几个地方，就得在同一处收口。只改 manifest 不改脚本，等于没改。
+
+### 45.3 出包结果
+
+```
+package: name='com.taksss.carlinkmonitor' versionCode='51' versionName='0.1'
+application-label:'车联小屏'
+launchable-activity: name='com.taksss.carlinkmonitor.DbgActivity'
+```
+
+- 产物 **`CarLinkMonitor-0.1.apk`**，**3,352,091 B**，已复制到仓库根。
+- `apksigner verify` 通过，证书 SHA-256 `bc748e46…56a3b` —— 与 1.47 **同一把签名**，
+  可以直接覆盖安装。
+- `aapt2 dump xmltree res/xml/shortcuts.xml`：三条 `shortcutId` = `connect` / `settings`
+  / `about`，`shortcutShortLabel` 全是资源引用（`@0x7f0300xx`，即 44.2 说的硬要求），
+  `targetClass` 都是 `DbgActivity`。
+- 资源体积：`ic_launcher_foreground.xml` **32,428 B**（影子 28.4KB）、`background` 764 B、
+  `monochrome` 1,380 B，另有三段渐变子 drawable + 三枚 `ic_sc_*.xml`（780 / 1,956 / 1,028 B）。
+- R8 那一串 `kotlinx-metadata-jvm cannot write metadata for future compiler versions`
+  是**警告不是错误**：R8 版本比 kotlinc 2.1.20 旧，读不了 2.1 版 metadata，只在
+  「保留元数据」的时刻发出提醒，产物照常生成、dex 正常合并。1.47 出包时同样有，不影响。
+
+### 45.4 装机后要看的三件事
+
+1. **图标名**是「车联小屏」（不带版本号），长按能出来三条快捷方式；ColorOS 16 Flux
+   桌面可以把它拖成 1×2 / 2×1 / 2×2，放大后点 **+** 能塞进去这三条。
+2. **抖音**：现在第一顺位是 `https://www.douyin.com/user/<sec_uid>`，装了抖音应当被
+   App Links 直接接进 App 内主页（不再空白）；没装才是浏览器。
+3. **长按列表行**不再有任何反应（1.52 的等价点击已撤），但**点击**的涟漪还在，
+   且按住后滑出边界不会溢到相邻行。
+
+## 46. 0.1 之后：撤涟漪、撤快捷方式、重修抖音、固化调试开关
+
+0.1 装机后一轮四条反馈，其中三条是**回退** —— 都是上一两版为「桌面大图标」和
+「列表手感」加的东西，实测不搭。
+
+### 46.1 抖音：点了没任何反应（真 bug）
+
+现象比 1.47 那次更严重：1.47 是「跳过去主页空白」，0.1 是「根本没反应」。
+
+**根因在 `setPackage` 用在了 https 上。** 1.48 把 `https://www.douyin.com/user/<sec_uid>`
+排第一，而 `openSocial` 的两轮都会给它钉包名：
+
+```kotlin
+for (u in uris) if (tryOpen(u, pkg)) return    // pkg = com.ss.android.ugc.aweme
+```
+
+`startActivity` **是成功的** —— 抖音确实声明了 `www.douyin.com` 的 App Links，
+`tryOpen` 返回 true，我们以为跳成了。但 App 收下这个 intent 之后并不认这种链接形态，
+页面什么都不加载。用户看到的就是「没反应」，而我们这边连错误分支都没进。
+
+**修法：第一轮只给 App scheme 钉包名，https 一律裸发。**
+
+```kotlin
+for (u in uris) if (!u.startsWith("http") && tryOpen(u, pkg)) return   // 钉
+for (u in uris) if (tryOpen(u, null)) return                          // 裸发
+```
+
+钉包名只适合 `snssdk1128://` 这种**私有 scheme** —— 那本来就是 App 自己声明的路由。
+https 要交给系统的 App Link 机制去挑：抖音在、且用户允许它打开支持的链接，就进 App；
+否则落浏览器。两种结果用户都能看到内容，不会再出现「收了 intent 但不干活」。
+
+候选顺序跟着调整：`snssdk1128://user/profile/<sec_uid>`（钉包名）→ https 长链（裸发）
+→ 数字 uid 的 scheme → 短链。`openSocial` 的注释里写清了为什么，免得下轮又改回去。
+
+### 46.2 撤掉列表行的涟漪（1.52 加的）
+
+`Ui.row` 里 `row.background = rippleIn(...)` 整行删掉，`rippleIn()` 函数本身也没有
+调用者了，一并删除。**点击仍然可用**（`isClickable` / `setOnClickListener` 都在），
+只是不再有水波纹 —— 这就是 Material 列表行的默认语义，长按也是。
+
+没动的地方：`switchRow` 的 `ripple()`、底栏 item、picker 弹窗、按钮的 `ripple()` /
+`pillBg()` —— 那些是按压状态层，不是 1.52 引入的列表行涟漪。
+
+### 46.3 撤掉桌面快捷方式与 ColorOS 大图标适配（1.48 加的）
+
+删的东西：
+
+| 文件 / 代码 | 说明 |
+|---|---|
+| `res/xml/shortcuts.xml` | 三条 static shortcut 定义 |
+| `res/values/strings.xml` | 专门为 `shortcutShortLabel`（必须是资源引用）建的，连目录一起删 |
+| `res/drawable/ic_sc_{connect,settings,about}.xml` | 三枚 Material Symbols 图标 |
+| manifest `<meta-data android:name="android.app.shortcuts">` | 声明 |
+| manifest `android:launchMode="singleTop"` | 只为快捷方式加的，回到 standard |
+| `DbgActivity.onNewIntent` / `applyShortcut` / `EXTRA_SHORTCUT` / `SHORTCUT_*` | 落点逻辑 |
+| `icon-directions-1.46/large_icon_preview.py`、`preview_shortcuts.py` 及两张 png | 预览脚本 |
+
+删 `applyShortcut` 时踩了一次自己的坑：`old_string` 只覆盖到 `when` 的第一条分支，
+剩下的 `}` 留在原处，把 `boot()` 撑成了两个 —— kotlinc 直接语法错。**删函数要么
+整段删干净，要么先删调用再删定义**，不要按"改到哪算哪"来。
+
+`res/` 下 `xml/` 和 `values/` 两个目录都空了，`rmdir` 掉 —— 留空目录没有意义。
+
+**大图标本身不需要我们做什么**（44.1 查过：应用侧没有接口，只取决于图标能不能被
+重新渲染，而我们是满方自适应图标）。撤掉的只是为它配套的快捷方式。
+
+### 46.4 调试模式：默认关，用户打开后不自动关
+
+代码里本来就没有"自动置回 false"的调用（`setDebug(false)` 只有一个调用点：设置页
+开关），但有两处**会让它看起来像自己关了**，一并加固：
+
+1. **`setDebug` 改用 `commit()`**。`apply()` 是异步落盘：刚打开调试模式就被系统杀掉
+   （或用户立刻划掉），这次写入可能没落到文件里，下次启动读到的还是 false ——
+   表现就是「打开过的调试模式自己关了」。一次开关的写入量微不足道，同步等这一下更稳。
+   工程里其它偏好保持 `apply()`，不动。
+2. **偏好文件名只有一个真相来源**。`DbgApp` 原来自己
+   `getSharedPreferences("cldbg-prefs", ...)` 硬编码，而 `Prefs.FILE` 也写着一份。
+   一旦哪边改了名，Application 读到的永远是默认值 false，Activity 里那次校准读的
+   又是对的 —— 现象会变成「时好时坏」，比稳定复现更难查。现在 `DbgApp` 走
+   `Prefs.debugOf(this)`，`FILE` 从 `private` 改成 `const val`。
+
+规则写进 `Prefs.debug()` / `DbgActivity.setDebugMode` 的注释：**唯一的写入点是用户
+在设置里切的那个开关**，重启、断开、切页、进画中画都不关。
+
+### 46.5 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- `aapt2 compile` + `link` 均 exit 0；`dump badging` 里
+  `application-label:'车联小屏'`，`dump xmltree res/xml/shortcuts.xml` 报
+  `failed to find file` —— 资源确认已不在包里。
+- 全工程 grep `@xml/shortcuts` / `@string/` / `ic_sc_` / `shortcuts` 无残留引用。
+
+**APK 未出。** 抖音那个改动要装机验证（装了抖音 → 点「抖音」应直接进 App 内主页；
+没装或禁了 AppLink → 落浏览器），确认后再出 0.2。
+
+## 47. 0.1 之后第二轮：抖音回到 1.47 的打头项、提示开关跟随、多指操控
+
+装机后又一轮三条。前两条是 bug，第三条是功能。
+
+### 47.1 抖音：回到 1.47 那条能进 App 的候选
+
+用户实测对比很干脆：**「1.47 点击抖音会进入 APP，0.1 没任何反应」**。
+
+这反过来印证了 46.1 的判断：0.1 把 `https://www.douyin.com/user/<sec_uid>` 排第一、
+还给它 `setPackage("com.ss.android.ugc.aweme")`，`startActivity` 是**成功**的
+（抖音声明了 `www.douyin.com` 的 App Links），所以 `tryOpen` 返回 true、后面的候选
+一条都没轮到 —— 而 App 收下 intent 之后并不认这种链接形态，页面什么都不加载。
+**失败被伪装成了成功**，这才是它比 1.47 的「主页空白」更难查的原因。
+
+1.47 排第一的是**数字 uid 的 scheme**（`snssdk1128://user/profile/2223882182?refer=web`），
+用户确认它能进 App。所以顺序回到它打头：
+
+```
+① snssdk1128://user/profile/<数字 uid>?refer=web   钉包名   ← 1.47 实测能进 App
+② snssdk1128://user/profile/<sec_uid>             钉包名
+③ https://www.douyin.com/user/<sec_uid>           裸发     ← AppLink / 浏览器
+④ https://v.douyin.com/HoWf0eP3Dhc/               裸发     ← 最后兜底
+```
+
+`openSocial` 保持 46.1 的规则：**第一轮只给非 http 候选钉包名，https 一律裸发**。
+钉包名只适合私有 scheme；https 交给系统的 App Link 机制去挑落点。
+
+进 App 之后主页是不是空的仍由抖音自己决定（它把 uid 加密了，只对外暴露 sec_uid）——
+至少"能进去"，兜底链也能落到浏览器看到内容。
+
+### 47.2 三个提示开关不跟随「不再提醒」
+
+**现象**：投屏时点了提示弹窗上的「不再提醒」，再进设置页，那三个开关还停在旧值。
+
+**根因**：`showPage()` 只对 `PAGE_HOME` 调了 `refreshHome()`，**没有对
+`PAGE_SETTINGS` 调 `settings?.refresh(p)`**。设置页是常驻 layer，切回来不会重建，
+界面上就一直是上一次刷新的值。而 `SettingsScreen.refresh()` 本身写得没错
+（`setToggle(hintRow.toggle, !p.hideResHint())` 三个都在），三个弹窗的「不再提醒」
+按钮写 prefs 也都没错 —— 差的只是"什么时候刷"。
+
+**修法**：`showPage` 里补一段，进设置页就按当前 prefs 重画：
+
+```kotlin
+if (p == PAGE_SETTINGS) {
+    prefs?.let { settings?.refresh(it) }
+}
+```
+
+这类"常驻 layer + 外部可改的状态"都要在**进入时**刷，不能指望构造时那一次。
+`refresh()` 里有 `binding` 标志防回环，重复调是安全的。
+
+### 47.3 多指操控
+
+先说硬限制，它决定了实现形状：**CarLife 的 TOUCH 协议只有一个触点**。
+
+`CarlifeTouch.body()` 是 protobuf `{ 1: x, 2: y }` —— 两个 int32 字段，**没有
+pointer id**；车机侧的状态机还是「DOWN 之后才允许 MOVE/UP，重复 DOWN 抛
+`duplicate down`」（反编译依据 `io.carplus.rootless.secured.f6`）。所以多指**不可能
+原样透传**：既没有第二个点可以发，同时发两个 DOWN 车机直接抛异常。
+
+唯一可行的是**识别多指手势、翻成单指事件序列**。落地四种：
+
+| 手势 | 判定 | 发出去的事件 |
+|---|---|---|
+| 双指轻点 | 位移 < 24dp 且时长 < 500ms | `DOWN` + `UP`（中点） |
+| 双指长按 | 位移 < 24dp 且时长 ≥ 500ms | `DOWN`，停 500ms 再 `UP` |
+| 双指滑动 | 中点位移 ≥ 24dp | `DOWN` + 一串 `MOVE` + `UP`，**实时转发** |
+| 三指及以上 | 忽略 | 什么都不发 |
+
+几个设计取舍：
+
+- **触点取两指中点**，不是某一根手指 —— 双手指操作时中点比任何单指都稳。
+- **滑动态一旦判定就立刻补发 DOWN**，后面的 MOVE 实时转发（仍走 16ms 节流）。
+  要是不实时，滑动会"抬手才动"，手感是断的。
+- **点/长按整段都不发**，等抬手按形态补完整一串。否则 DOWN 先出去、手指再抖两下，
+  车机上就变成一次拖拽。
+- **第二指落下会取消正在进行的单指手势**（补一个 UP）。协议只有一个触点，
+  不能让两个并发"按住"同时存在。
+- 阈值按 dp 给（`MULTI_SLIDE_DP = 24f`），比单指的点击容差宽松：双指同时按住时
+  手指的微小抖动更容易攒出位移，卡太紧会把长按误判成滑动。
+- 断开连接时 `releaseGesture()` 也管多指滑动态 —— 那同样占着一个"按下"的触点，
+  不补 UP 的话对端会一直停在按住，重连后表现为"画面不跟手"。
+
+没做设置开关：多指与单指是同一套语义的两种触发方式，不改变车机能做的事，
+先默认生效；真有人不习惯再收进设置。
+
+### 47.4 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 编译期踩了一个小坑：工程里的 `dp(v: Int)` 吃 Int 不吃 Float，而 `dist()` 返回
+  Float —— 阈值直接用 `resources.displayMetrics.density * MULTI_SLIDE_DP` 算成
+  Float，省掉一次转换。
+
+**APK 未出。** 这一轮要装机看的：① 点「抖音」能不能进 App；② 投屏时点「不再提醒」
+再进设置页，三个开关是否跟着变；③ 双指轻点 / 长按 / 滑动在车机上是否各自成立。
+
+## 48. 0.1 之后第三轮：偏好同步落盘、撤多指、抖音随新包再验
+
+用户拿着 0.1（VCODE 51）又报三条。查构建记录先发现一个事实：**46、47 两轮的修复
+全在源码里，一个都没进过包** —— 用户装机测的一直是 01:50 那个 0.1。三条反馈因此
+全部对上旧包的状态，逐条对完再改。
+
+### 48.1 调试模式 / 三个提醒：退出再打开就还原
+
+**现象**：设置里打开调试模式、关掉三个提示，退出 App 再打开，调试变回关、
+三个提示变回开 ——「就算我在退出去已经关掉了」。
+
+**根因**：`SharedPreferences` 的 `apply()` 只**同步改内存**，落盘扔给后台线程。
+用户改完设置立刻退出（返回桌面 / 划掉 Recent），后台那次写可能还没发生进程就没了，
+下次启动读到的还是旧值。0.1 包里 `setDebug` 用的正是 `apply()`（改 `commit()` 是
+02:23 才进的源码，没进包），三个 `setHide*Hint` 从 1.42 起也一直是 `apply()`。
+四个开关恰好都是「用户切完就退出」的场景，所以四条一起还原。
+
+**修法**：`Prefs` 里**所有** setter 一律 `commit()` 同步落盘，理由写进类文档。
+这些写入都发生在一次点击上，量微不足道；同步等这一下换来「改完就一定在」。
+
+### 48.2 抖音：还是没反应 —— 因为修复没进包
+
+0.1 包的候选顺序是「https 长链排第一 + 全量钉包名」，`startActivity` 成功但抖音
+不认那种链接形态 —— 失败被伪装成成功，后续候选一条都轮不到（46.1 / 47.1 已分析）。
+47.1 定稿的顺序（数字 uid 的 scheme 打头、只给非 http 钉包名）与 1.47 用户实测
+「能进 App」的行为一致，但那个改动只活在源码里。这一轮随新包出，装机再验。
+
+若仍无反应：设置里打开调试模式 → 点抖音 → 运行日志里能看到四条候选各自的尝试
+记录（`AppLog` 的记录闸跟着调试开关走），按日志定位是哪一条静默成功。
+
+### 48.3 多指：撤掉，恢复 1.47 的单指处理
+
+用户原话：**「既然多指触控无效，直接不用做任何处理。」**
+
+47.3 那套手势翻译整体删除 —— `multiActive` 等六个状态、`centroid()` / `dist()` /
+`finishMulti()`、`MULTI_SLIDE_DP` / `MULTI_LONG_MS`、`ACTION_POINTER_DOWN/UP` 两个
+分支、`releaseGesture()` 里的多指段，全部回退到 1.47 的三段式：`onRootTouch` 只认
+`ACTION_DOWN/MOVE/UP/CANCEL`，第二根手指起的所有事件走 `else` 被忽略。
+
+「协议只有一个触点」的结论仍然成立，只是不再投入；哪天车机侧真支持了再捡回来。
+
+### 48.4 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 52**（VNAME 仍 `0.1`，构建时刻看 `Ver.STAMP`）。
+- 装机验证清单：① 设置里开调试模式、关三个提示 → 退出重开，四个值都应保持；
+  ② 点「抖音」应能进 App；③ 单指点击 / 滑动 / 长按手感回归 1.47。
+
+## 49. 0.1 之后第四轮：开关不闪了、抖音不落空白页、分辨率行字色统一
+
+VCODE 52 装机后一轮三条。前两条是上一轮修复的「后半截」—— 值终于存住了、
+抖音终于能进了，但各差一口气。
+
+### 49.1 按钮状态：先显示默认，再闪一下到正确
+
+**现象**：偏好重启后能保持了（48.1 的 commit() 生效），但每次进设置页 /
+开屏，开关先显示默认状态（调试关、三个提示开），再「拨」一下到正确状态。
+
+**根因是双重**的：
+
+1. **行用硬编码默认值构建**。`SettingsScreen` / `HomeScreen` 的 init 里，
+   `switchRow(..., false)`、`switchRow(..., true)`、`row(..., "跟随系统")`
+   全是写死的默认值，构造完事再靠 `refresh(p)` 改过来。
+2. **`refresh()` 里的 `setChecked` 会播动画**。`M3Switch.setChecked(v)` 默认
+   `notify=true`，且**上屏后**（width != 0）走 `animateTo()` —— 180ms 的
+   拇指拨动动画。页面已经布局完再 refresh，用户看到的就是开关自己「拨一下」。
+
+`M3Switch` 里本来就有对策（`width == 0` 时直接到位不播动画），但 refresh 的
+时机常常在首帧布局之后，兜不到这条。
+
+**修法：构造函数收下 `Prefs`，行按真实值构建。**
+
+```kotlin
+internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions)
+internal class HomeScreen(c: Context, p: Prefs, private val a: Actions)
+```
+
+`debugRow = Ui.switchRow(c, "调试模式", null, p.debug())`、三个提示行
+`!p.hideXxxHint()`、主题 / 解码两行直接填 `Prefs.themeName(...)` /
+`Prefs.decoderName(...)`；首页的自动连接 / 屏幕方向 / 画面适配同理。
+`Ui.switchRow` 设初值走的是 `setChecked(checked, false)`（不回调、不上屏
+不播动画），所以构造期填真值是干净的。`refresh()` 保留 —— 它现在只应对
+「弹窗上点了不再提醒再进设置页」这种外部改动，常见路径下 `setToggle` 比一遍
+`isChecked()` 发现没差，整个函数空转。
+
+### 49.2 抖音：能跳了，但跳过去是空的
+
+VCODE 52 把数字 uid 的 scheme 排第一（47.1 按 1.47「能进 App」回退的），
+用户实测结论：**能跳转，落地页空白**。这和 44.5 的记录完全一致 ——
+抖音把 uid 加密了，对外只暴露 sec_uid，外部拿数字 id 拼的 profile 路由
+它能认、却取不到内容。三轮实测（1.47 / 1.52 / 0.1）同一个结果，不是偶发。
+
+**数字 uid 的 scheme 移出候选列表**，顺序改为：
+
+```
+① snssdk1128://user/profile/<sec_uid>   钉包名（第一轮）
+② snssdk1128://user/profile/<sec_uid>   裸发（第二轮）  ← 1.45 实测直落主页走的就是这条
+③ https://www.douyin.com/user/<sec_uid> 裸发            ← App Link / 浏览器
+④ https://v.douyin.com/HoWf0eP3Dhc/     裸发            ← 分享短链兜底
+```
+
+1.45 的验收记录「点抖音：装了抖音直落主页」就是 sec_uid scheme **裸发**
+走通的 —— 钉包名时抖音没有匹配的 activity，`startActivity` 抛异常，
+`openSocial` 第一轮失败后第二轮裸发，系统才把它送进抖音。两轮结构正好
+两种落点都覆盖。空白页比打不开更糟（用户原话「跳过去是空的」），
+所以不再为了「至少能进 App」保留数字 uid 那条；要真正落内容得走开放平台
+get-user-profile 的带签名跳转串（access_token + 服务端），这个应用没有。
+
+### 49.3 手机屏幕行：字色跟其他行不一样
+
+**现象**：首页「屏 幕」分组里，手机屏幕那行的分辨率文字颜色 / 粗细
+看起来和别的行不一样。
+
+**根因**：`HomeScreen.setResolutions()` 给两行的值**单独设了字色** ——
+非「上次」的设成 `Ui.TEXT`（比行默认亮一档），「上次」的留 `Ui.DIM`。
+而 `Ui.row` 构造时所有行的值本来都是 `DIM`。字重其实是全站一致的
+（`label(..., medium)` 同一个参数），差的只有颜色。
+
+**修法**：去掉两处 `setTextColor` 覆盖，一律用行默认的 DIM，和其他行
+一模一样。「上次」的信息文字里已经带了（`· 上次` 后缀），不靠颜色也分得清。
+
+### 49.4 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 53**（VNAME 仍 `0.1`，构建时刻看 `Ver.STAMP`）。
+- 装机验证清单：① 开屏 / 进设置页，开关与值应一次到位、不再拨动；
+  ② 点「抖音」应落在抖音内的本人主页（不是空白页）；
+  ③ 首页两行分辨率文字与其余行同色。
+
+## 50. 0.1 之后第五轮：出包前先混淆（R8）、抖音收敛成单条用户短链
+
+VCODE 53 装机后一轮两条。
+
+### 50.1 抖音：全部候选实测落空，改用用户指定的短链
+
+前四轮挨个试过的候选，没有一条能让用户看到内容：
+
+| 候选 | 结果 |
+|------|------|
+| sec_uid 的 scheme（钉包名） | 抖音没有匹配的 activity，抛异常 |
+| sec_uid 的 scheme（裸发） | 能进 App，落地页空 |
+| https 长链（App Link 接管） | 落地页空 |
+| 数字 uid 的 scheme | 能唤起抖音，落地页空白（三轮实测一致） |
+
+用户这轮直接指定 `https://v.douyin.com/jedVEHFUkuA/`。候选数组收敛成**单元素**，
+走 `openSocial` 第二轮裸发（https 不进第一轮钉包名，见 46.1 的分析），
+由系统 App Link 决定送进抖音还是浏览器。其余三条常量留档在
+`DbgActivity` 的伴生对象里，文档各自注明「不在候选列表」，
+要恢复改 `onDouyin` 的数组即可。
+
+### 50.2 出包前加混淆：dex 步骤从 D8 换成 R8
+
+用户要求「先对代码进行混淆再生成 apk」。工程没有 Gradle，但
+build-tools 35 的 `d8.jar` 里同时带着 `com.android.tools.r8.R8` 入口类 ——
+不用额外下载工具链。`build.sh` 第 4 步换成：
+
+```bash
+java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 \
+  --min-api 33 --release \
+  --lib "$ANDROID_JAR" \
+  --pg-conf proguard-rules.pro \
+  --pg-map-output build/mapping.txt \
+  --output build/dex build/app.jar libs/jar/*.jar
+```
+
+一次到位三件事：压缩（不可达代码整段删）、混淆（类/字段/方法改名）、
+优化（full mode 全套）。APK 从 3,347,701 B 降到 **1,357,045 B**。
+
+**standalone R8 不解析 manifest**（AGP 才会自动生成四大件的 keep），
+所以 `proguard-rules.pro`（工程根，随仓库走）分四类手写：
+
+1. **manifest 组件** —— `DbgApp` / `DbgActivity` 按全类名钉死
+   （manifest 里写的就是全类名，系统按名字实例化，重命名 = 开机即崩），
+   再加四大件和 View 构造器的通配兜底；
+2. **反射入口** —— 重点是 `M3Deps`：它启动时按名字 `Class.forName`
+   点名一整串 media3 / collection / guava / kotlin 类，名字一动就误判「缺件」，
+   静默退回本地解码器（日志只有一行 Dependency check failed，极难查）；
+   `LiveLoadControl` 被它按「类名 + 方法名」反射解析，整类保留；
+   guava 的 `AbstractFuture` 静态初始化按字段名反射，`com.google.common.util.concurrent.**`
+   整包保留；
+3. **标准保留项** —— 枚举 `values()/valueOf()`（同时防 full mode 的枚举拆箱）、
+   native 方法、`SourceFile,LineNumberTable`（保行号，崩溃日志才排得动）；
+4. **`-dontwarn`** —— 输入 jar 里不存在的类。D8 不查缺类所以以前遇不到，
+   R8 full mode 每条 missing class 都直接失败。实际踩到三个：
+   `org.jetbrains.annotations.*`（fetch-deps.sh 没拉 org.jetbrains:annotations，
+   CLASS 保留期运行时不读，无害）、`kotlin.annotations.jvm.UnderMigration`
+   （media3 的 @NonNullApi 元注解引用，stdlib jar 里没有）、
+   `androidx.media3.**`（media3 的库 R 类要 AGP 才生成，引用它的是下载通知
+   那条本应用不用的路径）。
+
+**映射表**：`--pg-map-output build/mapping.txt`（本轮 10.4MB），
+日志里出现 `a.b.c()` 这类混淆名时拿它 retrace 还原。build.sh 会检查它存在，
+缺失只告警不中断。
+
+### 50.3 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**（自测跑在混淆前的 classes 上，覆盖不到
+  混淆产物 —— 运行期风险以装机验证为准）。
+- 出包 **VCODE 54**（VNAME 仍 `0.1`）。
+-  dex 核验：`DbgActivity` / `DbgApp` / `LiveLoadControl` / media3 关键类名保留；
+  `Ui` / `Prefs` 等已改名；新短链在 dex 里、旧短链已不在。
+- 装机验证清单：① 能正常启动、进投屏（混淆后首要确认开机和三页切换）；
+  ② 设置里选「Media3 硬解」时启动自检通过（日志 `Dependency check passed`，
+  没有退回本地解码）；③ 点「抖音」落短链指向的页面。
+
+## 51. 0.1 之后第六轮：源码目录 java → kotlin，重出 VCODE 55
+
+没有功能改动的一轮，把 Java 时代的目录名收拾干净：
+
+- `app/src/main/java/` → `app/src/main/kotlin/`（41 个 `.kt`，0 个 `.java`）
+- `test/java/` → `test/kotlin/`（仍混着一个 `SelfTest.java` 入口，javac 不挑目录名）
+
+Kotlin 约定 Kotlin-only 工程的源码根是 `src/main/kotlin/`。这次改动零功能影响：
+kotlinc 不要求目录结构与包名对应、R8 规则按包名匹配、manifest 的 package 声明
+独立于目录——重命名前后产物大小逐字节一致（1,357,045 B）就是证明。
+
+跟随改动的路径引用 5 处：`check.sh` 的 `SRC_DIR`、`build.sh` 的 Ver.kt 注入路径
+与 `SRC_DIR`、`build-test.sh` 的源码/测试目录变量。结构说明同步；
+1986 / 2000 两处是历史章节记录，保留原样。
+
+`build.sh` 第 [3/6] 步与 `check.sh` 的 javac 过渡分支现在彻底空转（注释里本就
+写了「全迁完自然空转」），未删除，下轮可清理。
+
+验收：`check.sh` 108 classes；`build-test.sh` 266 通过 / 0 失败；`build.sh`
+全链路通过，出包 **VCODE 55**（VNAME 仍 `0.1`）。
+
+## 52. 0.1 之后第七轮：补 R8 点名类keep（media3 自检误报）、小红书加 scheme 候选
+
+VCODE 55 装机后两条，都冲着上一轮加的 R8 来。
+
+### 52.1 「media3 依赖不全」——R8 把点名类改名了
+
+**现象**：设置里把解码方式切成 media3，弹「media3 依赖不全，只能用本地解码」。
+加混淆之前的版本没有这个问题。
+
+**根因**：`M3Deps` 的依赖自检是**按类名 `Class.forName` 点名**——`CRITICAL` 里 18 个类
+加 `m3Version()` 的 `MediaLibraryInfo`、`loadControlHoles()` 的 `LoadControl`。
+上一轮写 `proguard-rules.pro` 时按包名保了 `androidx.media3.**` /
+`androidx.collection.**` / `androidx.annotation.**` /
+`com.google.common.util.concurrent.**`，但 `CRITICAL` 里有**三个类不在这些包里**：
+
+| 类 | 属于 | 上一轮的规则 |
+|----|------|------------|
+| `com.google.common.collect.ImmutableList` | guava **collect** 包 | 只保了 util.**concurrent**，collect 没保 |
+| `kotlin.Unit` | kotlin-stdlib | stdlib 也是 R8 的输入 jar，同样被改名/删掉 |
+| `kotlin.enums.EnumEntries` | kotlin-stdlib | 同上 |
+
+实测三个原名在 dex 里全部消失（引用跟着一起改，所以**运行不崩**，只是按名点不到）
+——`forName` 三个全失败 → 自检误报「依赖不全」→ 拒绝切 media3。
+这正是 50.2 标的风险「名字一动就误判缺件」，只是当时漏了这三个。
+
+**修法**：`proguard-rules.pro` 里补一份 **`M3Deps.CRITICAL` 的镜像清单**，
+18 个类逐个 `-keep`（大部分已被包级规则覆盖，显式写全防止以后调包级规则时再漏），
+注释里写明「改 CRITICAL 时这里同步加」。
+
+### 52.2 小红书跳转失效——设备侧深链失效，加 scheme 候选
+
+**现象**：同一条 https 链接「之前正常、这个版本失效」。
+
+**先排除自家问题**：URL 字符串、`onXiaohongshu` 调用链、混淆映射表全部核验完好
+（映射里 `onXiaohongshu():2003 -> onClick`，R8 只是把接口调用内联进点击 lambda），
+`openSocial` 两轮逻辑与加 R8 之前逐字一致。也就是说**代码侧行为和上一个好用的
+版本没有区别**，失效发生在设备侧：小红书 App 升级后不再认
+`www.xiaohongshu.com/user/profile/<id>` 这种 App Link 形态——和 44.5 抖音空白页
+同一类问题（App 收了 intent 但不认链接，页面什么都不加载，失败被伪装成成功）。
+
+**修法**：加一条 App 私有 scheme 候选排在 https 前面：
+
+```
+① xhsdiscover://user/<user_id>   钉包名（第一轮）   ← 走 App 自己的深链路由，绕开 App Link
+② xhsdiscover://user/<user_id>   裸发（第二轮）
+③ https://www.xiaohongshu.com/user/profile/<user_id>  裸发   ← 原候选，兜底
+```
+
+scheme 钉不上（无匹配 activity）就落回原来的 https，最坏情况等于现状。
+
+**若仍失效**：设置里打开调试模式 → 点小红书 → 运行日志里 `Open 小红书 -> …` 能看到
+两条候选各自的走向（`no handler for …` 是哪一轮没人接），拿日志来定位。
+
+### 52.3 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 56**（VNAME 仍 `0.1`）。
+- dex 核验：`Lcom/google/common/collect/ImmutableList;`、`Lkotlin/Unit;`、
+  `Lkotlin/enums/EnumEntries;` 三个原名回归；`xhsdiscover://user/…` 新候选在。
+- 装机验证清单：① 设置里切 media3 应直接切过去、不再弹「依赖不全」；
+  ② 投屏用 media3 出画正常；③ 点「小红书」进 App 内本人主页。
+
+## 53. 0.1 之后第八轮：没开调试就不提醒「去 Car+ 点连接」
+
+VCODE 56 装机后一条：**没开调试的话，不需要提醒在 Car+ 里点一次「连接」。**
+
+### 53.1 根因：操作指引走了「不受开关约束」的那条路
+
+`goCarPlus()` 拉起 Car+ 成功后提示「在 Car+ 里点一次『连接』，然后按返回键
+切回本应用」，走的是 `notifyUser()` → `alert()`。而工程里两条提示出路
+分工是明确的：
+
+| 出路 | 语义 | 调试关时 |
+|------|------|---------|
+| `hint()` | 过程说明 / 操作指引，排障语境 | 不显示（1.29 起） |
+| `notifyUser()` → `alert()` | **失败**，必须让人知道 | 照显示（toast 兜底） |
+
+这条「去点一次连接」是拉起成功后的**下一句操作指引**，不是失败 ——
+Car+ 已经被拉到前台，正式用户看到它出现就够了，「去点连接」是排障
+语境下才需要的。1.29 定 hint 只跟调试开关走时，它被留在了 alert 侧。
+
+### 53.2 修法
+
+```kotlin
+if (CarPlusLauncher.launch(this)) {
+    hint("在 Car+ 里点一次「连接」，然后按返回键切回本应用")   // ← 原 notifyUser
+} else {
+    notifyUser("拉起 Car+ 失败，日志里有原因")                 // 失败，保持
+}
+```
+
+`goCarPlus()` 是三条路的汇点（首页「去 Car+」按钮、自动连接自动拉起、
+重连），改一处全覆盖。同一函数里另外两条 ——「本机没有 Car+」和
+「拉起 Car+ 失败」—— 是失败，继续走 `notifyUser()`，调试关时也照提示。
+`notifyUser` 的注释同步改成「只有失败走这里」，免得以后再把指引挂上去。
+
+### 53.3 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 57**（VNAME 仍 `0.1`）。
+- 装机验证：① 调试关时点「开始连接」/走重连，Car+ 被拉到前台，
+  不再弹「去点一次连接」；② 调试开时该指引照旧在投屏页胶囊里出现；
+  ③ 没装 Car+ 时「本机没有 Car+」提示不受影响。
+
+## 54. 0.1 之后第九轮：关于页补「构建」行，让每包自证身份
+
+VCODE 57 交付后，用户**原话重报**了第 53 章刚修的那条：「没开调试模式的话，
+点击连接后不需要弹出 在 Car+ 里点一次『连接』……的通知」。
+
+### 54.1 先证明修复就在交付的包里
+
+全工程扫一遍，这句话只有一处出口（`goCarPlus()` 成功分支），53 章已从
+`notifyUser()` 改成 `hint()`；`hint()` 首行就是 `if (prefs?.debug() != true) return`，
+调试关时**任何页面都不会显示**（首页连 toast 兜底都没有——`hint` 不像 `alert`
+那样回落 toast）。时间链佐证：源码 20:27 改定 → class 20:36 编译 →
+APK 20:37 打包，交付的 VCODE 57 确实含修复。结论：用户看到的是 ≤56 旧包
+的行为（那条路在首页是 toast 弹出）。
+
+### 54.2 为什么会反复拿旧包说新事：版本不可分辨
+
+`Ver.VERSION` 恒为 `0.1`，关于页版本行只有这两个字；构建时刻 `Ver.STAMP`
+只出现在三个地方——崩溃报告、启动日志（`★ CarLink Monitor started, build …`）、
+`DbgApp` 的进程起始日志，**全都要求调试模式开着才看得到**。于是
+VCODE 56 / 57 在用户眼里长得一模一样，装了旧包也无从知晓。
+
+### 54.3 修法：关于页加「构 建」一行
+
+```kotlin
+ver.addView(Ui.row(c, "版本", null, Ver.VERSION, false, click = null).view)
+Ui.divider(ver, c)
+ver.addView(Ui.row(c, "构建", null, Ver.STAMP, false, click = null).view)
+```
+
+`STAMP` 精确到分钟、每包唯一；关于页是调试关着也能看到它的唯一界面。
+以后报问题先对这一刻：版本行对 VNAME，构建行对「我交付时说的时间」。
+
+### 54.4 验收
+
+- `check.sh`：41 kt → **108 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 58**（VNAME 仍 `0.1`）。
+- 装机验证：① 关于页「构 建」行显示 `2026-10-25 20:xx`（与本轮交付时刻一致）；
+  ② 确认装的是新包后，调试关 + 点「开始连接」：Car+ 照旧被拉到前台，
+  但不再弹「去点一次连接」——若仍弹，拿关于页构建行的时间来对。
+
+## 55. 0.1 之后第十轮：状态栏保活、连接状态提示、重连/退出按钮
+
+用户原话：**「增加状态栏保活，提示连接状态，同时带重连、退出按钮。」**
+
+### 55.1 为什么需要它：进程被掐一次，七条 TCP 全没
+
+CarLife 会话自 1.41 起是**进程级**的（`sharedLink`）：按 Home 回桌面、
+Activity 被系统收走，链路都不断。但只要进程被 ColorOS 当「后台应用」
+掐一次，一切归零。前台服务 + 常驻通知是应用层唯一能正大光明赖着不走的
+办法 —— 系统会永远把这个进程当成「用户看得见的东西」养着。
+
+新增 `KeepAliveService`（前台服务），通知内容：
+
+```
+┌──────────────────────────────────────┐
+│ [icon] 投屏中 · 1920×1080 · 16:9      │   ← 标题就是连接状态
+│        点通知回到应用                 │   ← 副标题
+│        [ 重连 ]  [ 退出 ]             │   ← 两个按钮
+└──────────────────────────────────────┘
+```
+
+状态文案跟着链路走（`onState` / `onRoundEnd` / `reconnect` 实时同步）：
+「等待 Car+ 连接」→「正在连接 3/7」→「投屏中 · 1920×1080 · 16:9」，
+自动重连时「自动重连中 · <原因>」。分辨率只在 SPS 真给过尺寸时才进标题
+—— 协商值和「上次」会被误读成当前画面大小。
+
+### 55.2 Service 与 Activity 的分工：Service 不碰链路
+
+链路、解码器、UI 全在 `DbgActivity` 上，Service **只管通知**：
+
+- 状态由 Activity 推过来（`update()`），Service 只画文字；
+- 「重连 / 退出」点击后：Activity 活着就经弱引用直达
+  （`notifyReconnect()` / `notifyExit()`）；被收走了才走兜底 ——
+  重连 = 带 extra 拉起 Activity（`onNewIntent` 里接），
+  退出 = 服务自己断掉进程级链路（`DbgActivity.dropLinkForExit()`）。
+
+弱引用挂载点在 `onStart`，**故意不在 `onStop` 摘**：按 Home 回桌面时
+Activity 只是停下，通知按钮还该直达它（`quit()` 在后台也能
+`finishAndRemoveTask()`）；只有 `onDestroy` 才摘，让后续点击走兜底。
+
+启动/停止规则跟着「用户到底要不要连着」走：
+
+| 时机 | 动作 |
+|------|------|
+| `startSession()`（点开始连接 / 自动连接 / 重连复位） | 启动保活 |
+| `quit()`（退出）/ `stopConnect()`（主动断开） | 停止 + 撤通知 |
+| `onDestroy` 且 `quitting` | 双保险撤通知 |
+| 按 Home / Activity 被收走 | **不动**（这正是保活的意义） |
+
+### 55.3 踩到的坑
+
+1. **没有 R 类**。这个工程没有 AGP，kotlinc 期不存在 `R` ——
+   `R.drawable.ic_notify` 直接 unresolved，还连带把整条 builder 链
+   全变成 error type。改用 `resources.getIdentifier("ic_notify", …)`
+   按名字查资源表拿真 id，`applicationInfo.icon` 兜底。
+2. **前台服务类型**。targetSdk 36 要求 `startForeground` 带类型，
+   Android 14 起与 manifest 声明不一致直接抛。选 `mediaPlayback`
+   —— `dataSync` 在 Android 15+ 有每日 6 小时累计上限，超时挂起；
+   mediaPlayback 没有，且语义就是「后台持续解码播放视频」。
+3. **兜底退出不撤通知 = 划不掉的孤条**。`setOngoing(true)` 的通知
+   不会随 `stopSelf()` 消失，`onExit` 兜底路径必须显式
+   `stopForeground(STOP_FOREGROUND_REMOVE)`。
+4. **通知小图标与启动图标同源**。`build/gen_notify_icon.py` 读
+   `ic_launcher_monochrome.xml` 的三条 path，用 VectorDrawable 的
+   group 变换（scale 0.62 + translate 20.52）缩到 24dp 网格 ——
+   外径 14.9dp，不动 pathData 里的任何数字（弧命令标志位也不会被误改）。
+5. **通知运行时权限**。Android 13+ 没有 `POST_NOTIFICATIONS` 常驻通知
+   不显示（服务照跑），`onCreate` 里弹一次系统申请，用户不给也不强求。
+
+### 55.4 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 59**（VNAME 仍 `0.1`）。
+- dex 核验：`KeepAliveService` 类名保留（manifest 实例化，
+  proguard-rules.pro 已加显式 keep）。
+- 装机验证清单：① 点「开始连接」后状态栏出现常驻通知，文案随
+  连接进度变（等待 → n/7 → 投屏中 · 分辨率）；② 按 Home 回桌面，
+  投屏继续、通知在；③ 点通知「重连」应断开旧会话并重新拉起 Car+；
+  ④ 点「退出」应断链、关应用、通知消失；⑤ 不想要通知时在系统设置里
+  关掉本应用通知权限即可，功能不受影响。
+
+---
+
+## 56. 0.1 之后第十一轮：通知的「重连 / 退出」与界面按钮同源，退出即通知消失
+
+用户原话：
+
+> 下拉通知的重连、退出作用保持跟APP内的一致，也就是点重连就发起重连，
+> 点退出就退出APP。通知跟随APP退出而消失。
+
+第 55 章交付的通知是「能显示、能点」，但**点了不生效**。根因不在按钮
+本身，而在「界面把 handle 交给服务」那一步失败了。
+
+### 56.1 根因：挂载点挂在一个还不存在的实例上
+
+原来 `DbgActivity.onStart` 里：
+
+```kotlin
+fun attachHost(a: DbgActivity) {
+    instance?.host = WeakReference(a)   // ← instance 此刻是 null
+}
+```
+
+`startForegroundService` 只是把 Intent **排进主线程消息队列**；Service 的
+`onCreate` 要等当前这条 Activity 消息（onCreate→onStart→onResume）整段处理
+完才会执行。于是 `onStart` 里挂载时 `instance` 必然还是 null，`instance?.`
+把这次挂载静默吃掉了 —— **宿主引用永远是 null**。
+
+后果正好是用户看到的两条：
+
+| 通知按钮 | 实际走的路径 | 用户看到 |
+|---------|------------|---------|
+| 重连 | 兜底：`startActivity` 带 extra 拉起 Activity（后台启动可能被 ROM 拦） | 没反应 / 隔一会儿才回到应用 |
+| 退出 | 兜底：`dropLinkForExit()` 断链、撤通知，**但不执行 `finishAndRemoveTask`** | 链路断了、通知没了，**应用界面还开着** |
+
+### 56.2 修法
+
+1. **挂载点搬到伴生对象**。`host` 从实例字段改成 `companion object` 里的
+   静态槽位，`attachHost` / `detachHost` 不再依赖 `instance` —— 先挂上，
+   服务什么时候创建都能读到。
+2. **按钮 = 界面按钮的同一个入口**，Service 里不做第二套语义：
+
+   | 通知按钮 | Service 派发 | 界面按钮 |
+   |---------|-------------|---------|
+   | 重连 | `notifyReconnect()` → `reconnect()` | `smallButton("重连") { reconnect() }` |
+   | 退出 | `notifyExit()` → `quit()` | `smallButton("退出") { quit() }` |
+
+   退出这条尤其重要：`quit()` 里才有 `releaseGesture()`、半关等待、
+   `finishAndRemoveTask()`、`KeepAliveService.stop(this)` 这一整套。
+3. **`alive` 标志**。弱引用的 referent 在 Activity `onDestroy` 之后、
+   被 GC 之前仍能 `get()` 出非 null —— 往那儿派发，`quit()` / `reconnect()`
+   一样落空。新增 `DbgActivity.alive`（onCreate 置 true、onDestroy 开头置
+   false），服务只认「活着」的宿主：
+
+   ```kotlin
+   private fun liveHost(): DbgActivity? {
+       val a = host?.get() ?: return null
+       return if (a.alive) a else null
+   }
+   ```
+4. **退出兜底也清任务卡**。界面真没了时，`dropLinkForExit()` 之后再用
+   `ActivityManager.appTasks` 逐个 `finishAndRemoveTask()` —— 「退出」就应该
+   从最近任务里消失，不留一个点开白屏的空壳。
+5. **`wanted` 闸门**。`stop()` 置 false、`start()/update()` 置 true，
+   `onStartCommand` 开头丢掉「已经停过之后才到的残留 Intent」。没有这道闸，
+   退出瞬间还在队列里的 `ACTION_UPDATE` 会把服务重新拉起来，状态栏就又冒出
+   一条划不掉的孤条 —— 这是「退出后通知还在」的第二条成因。
+6. **`quit()` 的 `link == null` 早退分支补 `stop()`**。这条分支绕开了
+   quit 主体，以前会留着一条「已断开」的常驻通知。
+7. **状态推送收成唯一入口 `pushKeepAlive()`**。退出 / 主动断开是「先撤通知、
+   再后台断链」，而断链过程里链路仍会回调 `onState("已断开")` —— 那一下如果
+   照常推过去，`update()` 会把 `wanted` 置回 true，刚撤掉的通知立刻复活。
+   现在 `quitting || !linkWanted` 时一律不上屏；`update()` 在「实例还在但
+   `wanted == false`」时也只丢弃、不复活。
+
+### 56.3 通知为什么必然跟着退出消失
+
+`setOngoing(true)` 的前台通知**不会因为 `stopSelf()` 自己走**，必须显式
+`stopForeground(STOP_FOREGROUND_REMOVE)`。现在这条路径收敛成一处：
+
+```
+界面「退出」 ─┐
+             ├→ quit() → KeepAliveService.stop(this)
+通知「退出」 ─┘              ├ wanted = false        （挡住残留 Intent）
+                            ├ stopForeground(REMOVE)（撤掉常驻通知）
+                            └ stopSelf + stopService（服务真退）
+                            ↓
+                     onDestroy: alive = false → detachHost
+                     （quitting 时再 stop 一次，幂等）
+```
+
+「主动断开」（`stopConnect`）走同一条 `stop()`；按 Home 回桌面**不走**，
+链路与通知都保留 —— 那正是保活的意义。
+
+### 56.4 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 60**（VNAME 仍 `0.1`，1,361,213 B）。
+- dex 核验：`Ignore stale start` / `finish app tasks failed` /
+  `Notification exit: dropping` 均在包内；三大组件全类名保留；
+  `DbgActivity.class` 常量池含 `pushKeepAlive` / `alive`，
+  `KeepAliveService.class` 含 `liveHost` / `wanted`。
+- 装机清单：① 投屏中下拉通知，点「重连」→ 应断开旧会话、拉起 Car+、
+  通知标题变「重连中…」再变回「投屏中 · 分辨率」；② 点「退出」→
+  断链、应用关闭、**通知立刻消失**；③ 按 Home 回桌面 → 链路与通知都在；
+  ④ 应用已从后台被系统收走时点「退出」→ 通知消失、最近任务里无残留空壳。
+
+---
+
+## 57. 0.1 之后第十二轮：抖音换主页长链、通知去进度、退出后通知必须消失
+
+用户三条：
+
+> 抖音链接改成 https://www.douyin.com/user/MS4wLjABAAAAT1O314XZ-gbhkc5Vx_10HKTFSBfRCVyJhI9YdFaf204
+> 应用退出后，那个通知还在显示。另外，通知显示的进度跟APP进度不一致，干脆不显示进度好了。
+
+### 57.1 抖音：短链 → 主页长链
+
+`DOUYIN_URL` 从 `https://v.douyin.com/jedVEHFUkuA/` 换成
+`https://www.douyin.com/user/<sec_uid>`（= 常量 `DOUYIN_WEB`，由
+`DOUYIN_SEC_UID` 派生，账号本身不变就不会失效）。短链改名 `DOUYIN_SHORT`
+留档 —— R8 会把没人引用的常量删掉，要换回来改 `DOUYIN_URL` 一行即可。
+
+https 候选仍然只走 `openSocial` 的第二轮**裸发**（第一轮只给非 http 钉包名，
+见 46.1）：送进抖音还是浏览器由系统 App Link 决定，钉包名会把「App 不认这个
+链接形态」伪装成成功。
+
+### 57.2 通知不再显示进度
+
+原来的标题带 `正在连接 3/7`、副标题带 `3/7 通道`、投屏中还叠分辨率。问题是
+**通知的刷新走系统通道**（LOW 渠道还会被合并/延后），和界面上的计数天然不同步，
+两个数字对不上反而让人以为连接出问题。
+
+现在只报阶段，一律不带数字：
+
+| 状态 | 标题 | 副标题 |
+|------|------|--------|
+| 等待 Car+ | `等待 Car+ 连接` | `点通知回到应用` |
+| 建链中 | `正在连接…` | 同上 |
+| 已连满 | `投屏中` | 同上 |
+| 重连中 | `重连中…`（按钮字变「重连中…」） | 同上 |
+| 已断开 | `已断开` | 同上 |
+
+### 57.3 退出后通知残留：三条加固
+
+1. **`onTaskRemoved()`** —— 用户从最近任务划掉卡片时回调（服务还活着才会来）。
+   在用户心里这就是「退出应用」：断链 + 撤前台 + cancel + stopSelf。这个信号
+   比在 `onDestroy` 里猜 `isFinishing` 干净得多 —— 个别 ROM 在「返回桌面」时
+   也会 finish Activity，用 `isFinishing` 判会把 1.41 修好的「回桌面不断链」
+   又搞坏。
+2. **`stop()` 里加 `NotificationManager.cancel(NOTIF_ID)`**。状态更新走的是
+   `notify()` 而不是每次都 `startForeground`，个别 ROM 会留下一个「不与前台
+   服务绑定」的副本，只撤前台撤不掉 —— 这正是「应用退出了通知还在」。
+3. **`onDestroy` 再兜一次**：`stopForeground(REMOVE)` + `cancel`，覆盖
+   「实例被系统回收、没走 stop()」的路径。
+
+### 57.4 什么情况通知该留、什么情况该走
+
+| 用户动作 | 链路 | 通知 |
+|---------|------|------|
+| 点「退出」（界面或通知按钮） | 断 | **消失** |
+| 从最近任务划掉卡片 | 断 | **消失** |
+| 主动「断开」连接 | 断 | **消失** |
+| 按 Home / 返回回桌面 | 不断（保活） | **保留** |
+| 进画中画 | 不断 | **保留** |
+
+最后两行是保活的本意：投屏要在后台继续跑，通知就是那个「正在投屏」的可见凭证。
+
+### 57.5 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 61**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：`https://www.douyin.com/user/MS4wLjABAAAA…RCVyJhI9YdFaf204`
+  完整在包内；`Task removed by user` / `stop requested: foreground removed`
+  在包内；短链已被 R8 作为未引用常量删除（留档在源码）。
+
+---
+
+## 58. 0.1 之后第十三轮：抖音改回短链、设置页加「画中画」开关
+
+用户两条：
+
+> 还是改回之前的短链接吧，长链接点击会跳转浏览器，短链接跳转抖音APP。
+> 另外，设置中加入画中画的开关，默认打开，放投屏那一类。
+
+### 58.1 抖音：长链退回短链（实测结论）
+
+上一轮换成 `https://www.douyin.com/user/<sec_uid>` 后，用户实测**会跳浏览器**；
+短链 `https://v.douyin.com/jedVEHFUkuA/` 才落进抖音 App。
+
+原因在 App Link 的注册方式：短链是**分享体系发的码**，抖音为它注册了跳转规则；
+账号主页的长链是普通 https 页面，装了 Chrome 的机器上由浏览器的 intent-filter
+抢走 —— `openSocial` 第二轮是**裸发**（不钉包名），系统挑谁都算「成功」，
+我们这边无法干预。要钉包名又会把「抖音不认这个链接」伪装成成功，更糟。
+
+所以 `DOUYIN_URL` 恢复到 `DOUYIN_SHORT`，长链 `DOUYIN_WEB` 继续留档。
+
+**编译期坑**：`const val DOUYIN_URL = DOUYIN_SHORT` 要求 `DOUYIN_SHORT`
+**先声明** —— Kotlin 的 const 初始化不能向后引用另一个 const，写反了直接报
+`variable 'DOUYIN_SHORT' must be initialized`（不是运行期才炸）。
+
+### 58.2 设置 → 投 屏 → 画中画（默认开）
+
+新增 `Prefs.pip()` / `setPip()`（键 `pip`，默认 `true`，照例 `commit()` 同步落盘），
+设置页「投 屏」分组里排在「解码方式」下面一行 `Ui.switchRow`。
+
+关掉之后的行为（三处守卫，缺一不可）：
+
+| 位置 | 开（默认） | 关 |
+|------|-----------|-----|
+| `enterPip()` | 缩成浮窗 | 直接 `backToDesktop()`，会话不断 |
+| `onUserLeaveHint()`（Home/多任务） | 进浮窗 | 什么都不做，正常退后台 |
+| `syncBackCallback()`（返回手势路由） | 会话活着 → 我们接管转 PiP | 改为交给系统回调 → **纯回桌面 + 预测式返回动画** |
+
+第三条是这次顺手改的：只把 `enterPip` 挡掉的话，返回仍由我们接管、走
+`moveTaskToBack`，没有预测式动画，手感和别的应用不一样。既然画中画关了
+「回桌面」就是唯一归宿，不如直接让系统回调去播那个动画。
+
+`pipOn()` 在 `prefs` 未就绪时返回 **true** —— 不能因为一次时序问题让老用户
+突然失去浮窗（保持 1.44 以来的行为）。
+
+### 58.3 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 62**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：短链 `https://v.douyin.com/jedVEHFUkuA/` 在包内；长链
+  `https://www.douyin.com/user/` 已被 R8 当未引用常量删掉（符合预期）；
+  设置行「画中画」、日志 `Picture-in-picture:` / `PiP disabled in settings` 在包内。
+- 装机清单：① 关于页点抖音 → 应直接进抖音 App（不再跳浏览器）；
+  ② 设置 → 投 屏 → 看到「画中画」且默认开着；③ 关掉它，投屏中按返回/Home →
+  直接回桌面、不出现浮窗，通知仍在、链路仍在；④ 再打开它，行为恢复浮窗。
+
+---
+
+## 59. 0.1 之后第十四轮：通道从七条改成六条（删掉 9440）
+
+用户对照公开资料复核后指出：
+
+> 根据其他公开资料，只有 6 通道，将 9440 去掉。
+>
+> | 端口 | 通道 | 帧头 |
+> |------|------|------|
+> | 7240 | CMD（握手/控制） | 8 字节 |
+> | 8240 | VIDEO（H.264 裸流） | 12 字节 |
+> | 9240 | MEDIA（媒体 PCM） | 12 字节 |
+> | 9241 | TTS（导航语音 PCM） | 12 字节 |
+> | 9242 | VR（语音识别，暂不消费） | 12 字节 |
+> | 9340 | CTRL（触摸/硬按键） | 8 字节 |
+>
+> ⚠️ 不存在 9440 端口；7241~7244 也不存在（早期资料猜测，已从实现移除）。
+
+### 59.1 这条「多出来的通道」造成的实际症状
+
+9440 从来没连上过（Connection refused），但当时的实现是**只对 CMD 的失败做
+重试与中止**，其余通道连不上只打一条 warn 就往下走 —— 所以流程看起来完全正常，
+坏的是**计数**：
+
+| 位置 | 原来算出来的 | 真实情况 |
+|------|------------|---------|
+| 首页进度条 | 七段（`CarlifeChannel.entries.size`） | 永远差最后一段不亮 |
+| 状态副标题 | 「已连 6/7」 | 通道早就齐了 |
+| 断开日志 | `half-closed 6/7, peer EOF 6/7` | 分母本身就是错的 |
+| **「投屏中」判定** | `connected >= total` → 6 >= 7 永假 | **状态永远停在「正在连接」** |
+
+最后一行才是重点：因为 `all` 永远为假，`onState` 里那条
+`connected >= total` 的分支从来没走进过，界面上「投屏中」这个状态
+实际上是不可达的。删掉这条幽灵通道，`entries.size` 变成 6，六条全连上
+才真的等于「全部就位」。
+
+### 59.2 改法：删声明，其余全靠 `entries.size` 自动跟随
+
+```kotlin
+enum class CarlifeChannel(port, headerSize, maxBody) {
+    CMD(7240, 8, 0x7fff),
+    VIDEO(8240, 12, 0x200000),
+    MEDIA(9240, 12, 0x200000),
+    TTS(9241, 12, 0x200000),
+    VR(9242, 12, 0x200000),
+    TOUCH(9340, 8, 0x7fff);      // ← 原来是 TOUCH(...);  DATA(9440, 8, 0x7fff)
+}
+```
+
+**只有枚举里那一行需要删**。计数、进度条、文案、断开统计全部由
+`CarlifeChannel.entries.size` / `CHANNEL_COUNT` 派生：
+
+```
+CarlifeChannel.entries.size
+  └─ CarlifePlusLink.CHANNEL_COUNT
+       ├─ notifyState(…, ok, CHANNEL_COUNT) → 「已连接 n/t」
+       ├─ 断开日志 half-closed n/t / peer EOF n/t
+       ├─ DbgActivity：状态副标题「已连 n/t」、日志、通道满判定
+       └─ HomeScreen.setChannels()：进度条段数（Array(total)）
+```
+
+这正是当初把端口写进枚举、而不是散落成 `const val PORT_DATA = 9440` 的理由 ——
+删一条通道是**一行**的事，不是十处 grep。
+
+同时把散在 10 个文件里「七通道 / 七条 socket / 七个监听端口」的注释
+统一改成「六」，免得下次读代码的人再被旧注释误导。
+
+### 59.3 自测同步
+
+`SelfTest.testChannels()` 里两条断言原本把 9440 钉在案上：
+
+```java
+check("七条通道齐全", CarlifeChannel.values().length == 7);
+check("按端口能反查", CarlifeChannel.ofPort(9440) == CarlifeChannel.DATA);
+```
+
+改成：
+
+```java
+check("六条通道齐全", CarlifeChannel.values().length == 6);
+check("按端口能反查", CarlifeChannel.ofPort(9340) == CarlifeChannel.TOUCH);
+check("9440 不存在（早期资料的猜测端口）", CarlifeChannel.ofPort(9440) == null);
+```
+
+**反查断言换成 TOUCH 而不是直接删掉**：`ofPort()` 是这条链上唯一还按端口
+反查的地方，删了就没覆盖了。另外补一条正向断言「9440 必须查不到」——
+把「不该存在」这件事也钉进自测，比只写在注释里可靠。
+
+### 59.4 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**267 通过 / 0 失败**（新增 1 条 9440 断言）。
+- 出包 **VCODE 63**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- 产物核验（`javap -c` 反查编译产物，dex 里端口是 int 常量、grep 字符串无效）：
+  `CarlifeChannel` 的静态初始化是 `bipush 6` + `7240 / 8240 / 9240 / 9241 /
+  9242 / 9340` 六个端口，**没有 9440**，也没有 `DATA` 常量字段。
+
+---
+
+## 60. 0.1 之后第十五轮：整体回退第 59 章，恢复七通道（保留 9440）
+
+用户：
+
+> 撤销上个版本的所有改动，还是改回 7 通道的说法，多出来的 9440 不影响，
+> APP 正常运行的。
+
+### 60.1 回退范围
+
+第 59 章把 9440（DATA）从枚举里删掉了，连带着把「七」的文案全改成「六」、
+把自测里两条断言也改成了六条。这一轮**整体回退**：
+
+| 位置 | 59 章（六条） | 现在（回到七条） |
+|------|-------------|----------------|
+| `CarlifeChannel` | 六个常量，`TOUCH` 收尾分号 | `TOUCH(9340,…)` + `DATA(9440, 8, 0x7fff)` |
+| 类头注释 | 「本机六通道」+ 删 9440 的说明 | 「本机七通道」，端口清单含 `DATA 0x24e0` |
+| `CarlifeFrame` | 「8 字节头（CMD / TOUCH）」 | 恢复 `（CMD / TOUCH / DATA）` |
+| 各文件零散注释 | 六条 socket / 六条通道 / 六个端口 … | 全部恢复成「七」 |
+| `SelfTest.testChannels` | `length == 6`，`ofPort(9340)`，额外一条 `ofPort(9440) == null` | `length == 7`，`ofPort(9440) == DATA`，删掉那条 null 断言 |
+
+回退后自测从 267 项回到 **266 项**（多出来那条就是第 59 章加的 9440 断言）。
+
+### 60.2 为什么留着 9440 是对的
+
+这一条**不影响主流程**，因为连接是「尽力而为」的：
+
+```kotlin
+for (ch in CarlifeChannel.entries) {
+    if (ch == CarlifeChannel.CMD || !running) continue
+    if (connect(ch, true)) ok++ else AppLog.w("CarLife+", "$ch failed to connect")
+}
+```
+
+只有 **CMD** 的失败会重试并最终中止（它是握手的唯一出入口）；其余通道失败只打一条
+warn 就继续。所以 9440 连得上就多一条通道，连不上也只是日志里多一行 warn ——
+用户实测「APP 正常运行」。
+
+### 60.3 留下的那条注释
+
+`CarlifeChannel` 类头留了一段说明，写明「公开资料有时只提到六条，但 9440 保留、
+不要再删一遍」，附上这一轮的回退记录。理由很实际：删它要连带改枚举、自测断言和
+十来个文件里的计数文案，而收益是零 —— 下次再有「资料说只有六条」的念头时，
+这段注释能省掉一整轮返工。
+
+### 60.4 验收
+
+- `check.sh`：42 kt → **110 classes**，OK。
+- `build-test.sh`：**266 通过 / 0 失败**。
+- 出包 **VCODE 64**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- 产物核验（`javap -c`，dex 里端口是 int 常量，grep 字符串无效）：
+  静态初始化 `bipush 7`，端口 `7240 / 8240 / 9240 / 9241 / 9242 / 9340 / 9440`，
+  `DATA` 常量字段回来了。
+
+---
+
+## 61. 0.1 之后第十六轮：编码分辨率按 hypercar 的档位吸附（0x18007 不再写死 1920×1080）
+
+用户：
+
+> 看一下 hypercar 是如何将车机端分辨率写为 CarLife 默认分辨率的，并将它迁移到我们这边。
+> 不需要增加选项，因为用户可以手动改成其他分辨率，自适应跟拉伸还是有用的。
+
+### 61.1 hypercar 的做法（读源码得到的结论）
+
+它扮演 HU（车机），分辨率从**车机 `/info`** 拿，然后走三步：
+
+```
+/info displays[0] {width,height}
+  → 按宽高比吸附到 CarLife 档位        rust-core/src/airplay.rs:275-303
+       aspect >= 2.4 → 1920×720（24:9）
+       否则          → 1920×1080（16:9）
+  → 规整：宽封顶 1920、宽高向 16 取整    rust-core/src/carlife.rs:1441 safe_carlife_encoder_size
+  → VIDEO_ENCODER_INIT 0x18007 下发     rust-core/src/carlife.rs:900-925
+  → 手机在 0x10008 回报**实际**尺寸，以它为准（画布 / 触摸坐标都跟着换）
+```
+
+关键实测结论（它文档里写死的）：公版 CarLife **只吃这两种比例**，中间值会被它自己
+乱夹 —— 请求 `2400×1080` 得到的是 `1920×720`（比例从 2.22 掉到 2.67，画面横向压扁）。
+所以「尽量贴住屏幕」是错的，**先吸附到档位，剩下的比例差交给显示端**才对。
+
+### 61.2 我们这边对应的位置
+
+我们扮演车机侧，声明分辨率的唯一出口就是 `0x18007`
+（= CarLife 的 `VIDEO_ENCODER_INIT`，载荷 `{1:宽, 2:高, 3:帧率}`）。原来是：
+
+```kotlin
+reply(MSG_ENCRYPT_READY, Pb.videoFormat(1920, 1080, 30), "encrypt ready + video format")
+```
+
+写死 1920×1080 等于假定「车机屏幕永远是 16:9」。我们没有真车机，**车机屏就是这台手机
+的屏**（现场是 2780×1264，2.20:1），所以按它的真实宽高比吸附才对得上。
+
+新增 `EncodeSize.kt`（纯逻辑，可单独自测），`CarlifePlusLink` 加一个可设的
+`encodeSize`，由 `DbgActivity.onCreate` 把 `screenSize()` 交进去：
+
+```
+screenSize() getRealMetrics            // 竖着量也行，内部按长边/短边算比例
+  → EncodeSize.snap(w, h)              // 2.4 分界，两档吸附
+  → CarlifePlusLink.setCarScreen()     // 记一条日志：屏幕 → 档位（含 was …）
+  → 0x18007 载荷用这个值
+```
+
+### 61.3 与 hypercar 故意不同的两处
+
+| 点 | hypercar | 我们 | 为什么 |
+|---|---|---|---|
+| 16 对齐 | `safe_carlife_encoder_size` 把 `1080` 取整成 `1088` | 档位常量**原样发出** | 1080 正是 CarLife 自己的默认值；编码器本来就按 1088 补边再裁（我们的解码日志一直是 `输出格式 1920x1088 crop=1920x1080`）。改成 1088 只会让比例从 1.778 飘到 1.765，换不来稳定性 |
+| 尺寸来源 | 车机 `/info` | 本机 `getRealMetrics()` | 我们没有真车机，自己就是车机 |
+
+16 对齐那条规则没删、写进注释留档：将来若要声明**非档位**尺寸（比如用户自定义），
+`744/16 = 46.5` 这类值会让 `MediaCodec.configure()` 静默失败（握手全过、8240 一帧不出）。
+
+### 61.4 顺带补上「以实际值为准」的日志
+
+`0x10008` 里手机报的是**它实际采用的**尺寸，可能被编码器夹过。原来只打一行
+`Peer video format …`，现在会比对请求值：
+
+```
+Peer video format 1920x1080@30, as requested (the real size still comes from SPS)
+Peer video format 1920x720@30  - we asked 1920x1080, the peer clamped it
+```
+
+不一致时画面尺寸/触摸坐标都跟着实际值走，没有这条日志就只剩「比例怎么突然变了」。
+
+### 61.5 没有新增任何设置项
+
+按用户要求：不加选项。想换分辨率仍然走**手动**那条路（Car+ 自己的设置），
+档位吸附只负责「默认该报什么」。两个档位之间剩下的比例差，由投屏页的
+**自适应 / 拉伸**吸收 —— 那两颗按钮本来就干这个。
+
+本机的实际结果（可对照日志）：屏幕 `2780×1264`（2.20:1 < 2.4）→ **16:9 档
+1920×1080**，与改动前同值；只有 ≥2.4:1 的宽屏才会变成 24:9 档 `1920×720`。
+
+### 61.6 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**274 通过 / 0 失败**（新增 8 条档位断言；`EncodeSize` 加进
+  `LOGIC` 列表，否则自测编译器不认识它）。
+- 出包 **VCODE 65**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：`Encoder size for 0x18007` / `16:9 档` / `24:9 档` /
+  `the peer clamped it` 均在包内。
+- 装机清单：① 连接时日志应有
+  `Encoder size for 0x18007: screen 1264x2780 (aspect 2.20) -> 1920×1080（16:9 档）`；
+  ② 接着是 `Peer video format 1920x1080@30, as requested`（若显示
+  `the peer clamped it` 说明 Car+ 又夹了一次，把那行发我）；
+  ③ 画面比例与之前一致，自适应/拉伸照旧可用。
+
+---
+
+## 62. 0.1 之后第十七轮：0x18007 直接报屏幕原生尺寸（不再吸附 1920 档位）
+
+用户：
+
+> 现在不是公版 CarLife，实测 HyperCar 运行后，默认分辨率是屏幕分辨率。
+
+### 62.1 上一轮的前提被实测否掉了
+
+第 61 章照 hypercar 的旧结论实现「按宽高比吸附到两档」：
+
+```
+aspect ≥ 2.4 → 1920×720（24:9）
+否则          → 1920×1080（16:9）
+```
+
+那条结论成立的前提是**公版 CarLife 只吃这两档、中间值会被它自己夹歪**。但现场的
+Car+ 不是公版：hypercar 在它上面跑起来，**默认输出的就是屏幕分辨率**，并没有被夹回
+1920。也就是说我们是在替对端「提前自我限制」—— 在 2780×1264 的屏上主动声明
+1920×1080，纯属白丢一截清晰度，对端完全吃得下。
+
+### 62.2 改法：只做朝向归一 + 偶数对齐
+
+`EncodeSize` 删掉档位常量与 `ULTRA_ASPECT` 分界，`snap()` 现在只有三步：
+
+```
+snap(sw, sh)
+  ├ 拿不到屏幕（< 320×240）→ 兜底 1920×1080（= 改动前的行为）
+  ├ 朝向归一   max → 宽，min → 高（竖屏 1264×2780 也认）
+  └ 偶数对齐   down 取偶（4:2:0 要求宽高偶数，向下不越界）
+```
+
+本机结果：`1264×2780` → **`2780×1264`**，与屏幕 1:1。
+
+**不做 16 对齐**（hypercar 的 `safe_carlife_encoder_size` 会做，`1080 → 1088`）：
+我们是车机侧，真正配置编码器的是 Car+ 自己，声明值只是「我希望多大」，它内部该补边
+就补边（我们的解码日志一直是 `输出格式 1920x1088 crop=1920x1080`）。替它提前取整只会
+让比例漂一点，换不来稳定性。
+
+只留一个 `MAX_EDGE = 4096` 的兜底：超了按比例缩回（手机屏不可能到，纯挡异常入参）。
+
+### 62.3 日志
+
+```
+Encoder size for 0x18007: screen 1264x2780 (aspect 2.20) -> 2780×1264（2.20:1） [native]
+```
+
+- `[native]` 表示原样透传；`[even-aligned]` 表示被偶数对齐改过（奇数屏宽才会出现）
+- 后面接 `0x10008` 的比对：`Peer video format 2780x1264@30, as requested`；
+  若出现 `the peer clamped it`，说明 Car+ 那边还有二次夹取，那行日志发回来
+
+### 62.4 比例差还是交给显示端
+
+用户明确不加设置项。声明值与屏幕一致时画面 1:1；若用户自己在 Car+ 里改成别的
+分辨率，比例差由投屏页的**自适应 / 拉伸**吸收。
+
+### 62.5 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**276 通过 / 0 失败**（10 条新断言：2780×1264 / 2560×1080 /
+  2732×794 原样透传、竖屏归一、奇数向下取偶、1080 不被写成 1088、4096 上限、
+  小值抬下限、拿不到屏幕兜底）。
+- 出包 **VCODE 66**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：`Encoder size for 0x18007` / `[native]` / `[even-aligned]` /
+  `the peer clamped it` 在包内；`16:9 档`、`24:9 档` 已随吸附逻辑一起消失
+  （符合预期，R8 无引用即删）。
+- 装机清单：① 日志应为 `-> 2780×1264（2.20:1） [native]`；
+  ② 紧接着 `Peer video format 2780x1264@30, as requested`；
+  ③ 画面比上一版更清晰（不再被我们自己压到 1080p），自适应/拉伸照旧可用。
+
+---
+
+## 63. 0.1 之后第十八轮：补上 hypercar 的 16 宏块对齐 + 解密 0x10008 看清对端实际值
+
+用户（附完整连接日志）：
+
+> 屏幕分辨率是 2772x1272，但打开后，Car+ 的分辨率设置，还是显示 1920*1080（默认）。
+
+### 63.1 日志给出的三个事实
+
+```
+11:05:57.966 I/CMD: Encoder size for 0x18007: screen 1272x2772 (aspect 2.18) -> 2772×1272（2.18:1） [native] [was 1920x1080]
+11:06:00.372 I/CMD: TX 0x18007 encrypt ready + video format 2772x1272@30 body=16B encrypted
+11:06:00.549 I/DBG: SPS reports 1920x1080 (touch coordinates are mapped onto it)
+11:06:00.598 I/DEC: Output format 1920x1088 crop=1920x1080
+```
+
+1. 我们**确实**把 `2772×1272` 发出去了（载荷 16B 密文，明文 8B）；
+2. 手机端回的 SPS 仍是 `1920x1080`，解码输出 `1920x1088 crop=1920x1080`；
+3. `0x10008`（VIDEO_INIT_DONE）的 body 是 **16B 密文**，我们一直当明文解析 →
+   `parseVideoFormat` 返回 null → **「手机实际采用多大」这条信息从来没显示过**，
+   只能靠 SPS 反推。
+
+### 63.2 漏了 hypercar 的一半
+
+第 61 章读了 hypercar 的 `rust-core/src/carlife.rs`，只搬了 `airplay.rs` 那段
+「按宽高比吸附档位」，**漏掉了同一个文件里的 `safe_carlife_encoder_size`**：
+
+```rust
+const CARLIFE_ENCODER_MAX_WIDTH: u32 = 1920;   // 公版 CarLife 实测只支持 1920 宽（2026-10-28）
+
+fn safe_carlife_encoder_size(w, h) -> (u32, u32) {
+    // 宽度封顶 1920、等比缩回
+    // 向最近的 16 取整（+8 再整除）
+    sw = ((((sw + 8) / 16) * 16).clamp(320, MAX_W)).max(320);
+    sh = ((((sh + 8) / 16) * 16).clamp(240, MAX_H)).max(240);
+}
+```
+
+它注释里的理由很直白：**`2560×744`（744/16 = 46.5）这类非宏块整数会让手机端
+`MediaCodec` 静默失败 / 不采纳**。
+
+第 66 版（VCODE 66）我们发的是 `2772×1272` —— 宽 173.25 个宏块、高 79.5 个。
+正好踩在这条上。这也解释了为什么**之前一直没暴露**：VCODE 65 及更早发的是
+`1920×1080`，与 Car+ 自己的默认值恰好相同，看起来「生效了」其实根本没验证过。
+
+### 63.3 本轮改动
+
+1. **`EncodeSize` 补 16 宏块对齐**（与 hypercar 逐位一致的 `(v + 8) / 16 * 16`）：
+
+   ```
+   snap(1272, 2772) → 2768×1280     （宽 173 宏块、高 80 宏块）
+   ```
+
+   仍然**不封顶 1920 宽** —— 现场是 Car+ 不是公版 CarLife，2K 屏上主动降到
+   1080 宽是纯损失。若真超出对端能力，它会回报实际值，我们照实际值走。
+
+2. **解密 `0x10008`**（新增 `cmdPlain()`）：加密从 `0x18007` 起生效（我们发过
+   `0x18052 CONTENT_ENCRYPTION=1`），所以手机的 `0x1004b` / `0x10008` 回包都是
+   AES/ECB 密文。现在先解密再解字段，日志里终于能看到：
+
+   ```
+   Peer video format 2768x1280@30, as requested (the real size still comes from SPS)
+   Peer video format 1920x1080@30 - we asked 2768x1280, the peer clamped it
+   ```
+
+   解不出来时打一条 warn 并回落到 SPS，不再静默。
+
+3. **`0x18007` 明文 hex 单独打一行**：加密后日志里只剩「16B encrypted」，
+   想核对载荷本身（字段号 / varint 编码）没有别的入口。
+
+   ```
+   0x18007 plaintext 08d01510 800a181e8f8f... = {1:2768, 2:1280, 3:30}
+   ```
+
+4. **`0x1004b`（eligibility）也解密打印**：它一直是个加密短包，内容是资格/权限位，
+   之前当二进制丢掉了。
+
+### 63.4 关于「hypercar 上默认就是屏幕分辨率」
+
+把 hypercar 的代码从头到尾捋了一遍，它**没有任何**写 Car+ 配置的动作（没有
+`shared_prefs`、没有 `wm size`、没有 `settings put`），分辨率只有一条出口：
+`0x18007`。而这条出口上的值会被它自己的 `safe_carlife_encoder_size` 夹到
+**≤1920 宽**、并向 16 对齐。
+
+也就是说按代码它请求的是 `1920×1088` 这个量级，不会超过 1920。所以「hypercar
+默认屏幕分辨率」这条，需要确认一下具体是在哪里看到的（它自己的设置页 / Car+ 的
+分辨率设置 / 画面观感），否则两边的口径可能对不上。
+
+**能确认的一点**：Car+ 的分辨率设置项如果本身是个用户偏好（默认 1920×1080），
+我们作为 HU 只能「请求」，改不了它的设置 —— 那需要读写别的应用的私有配置，
+非 root 做不到。
+
+### 63.5 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**275 通过 / 0 失败**。
+- 出包 **VCODE 67**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：`[16-aligned]` / `0x18007 plaintext` / `eligibility, decrypted` /
+  `has no usable {w,h,fps} after decrypting` 在包内；`[even-aligned]` 已随偶数
+  对齐一起消失。
+- 装机后重点看这四行（发我即可定位）：
+
+  ```
+  Encoder size for 0x18007: screen 1272x2772 (aspect 2.18) -> 2768×1280（2.16:1） [16-aligned]
+  0x18007 plaintext 08d0151080 ... = {1:2768, 2:1280, 3:30}
+  Peer video format ...（这一版才有）
+  SPS reports ...
+  ```
+
+## 64. 0.1 之后第十九轮：1920 宽是 Car+ 的硬上限 → 改成「1920 内等比换算」（本机 1920×880）
+
+用户（附完整连接日志）：
+
+> 还是不行。是在 Car+ 的设置页看到的，也就是 CarLife 段拿到 CarPlay 报的分辨率了。
+
+（上一轮的现场是 `2768×1280` 已被 16 对齐、也确实发出去了，但 `0x10008` 回
+`1920×1080`、SPS 也是 `1920×1080`。）
+
+### 64.1 先把 hypercar 那条链路读清楚
+
+用户猜测「hypercar 通过 CarPlay 通道拿到车机分辨率，再写进 CarLife 手机端」。
+逐行读完 `D:/Softwares/Documents/GitHub/hypercar`，结论是**一半对**：
+
+| 环节 | 真实实现 |
+|---|---|
+| 尺寸从哪来 | `airplay.rs` 处理接收端 `GET/POST /info` 时取 `displays[0].width/height`（真车就是车机自己的屏），写完打一条 `分辨率来源 = 车机下发` |
+| 怎么传给 CarLife | 同一个 `Arc<Mutex<(u32,u32)>>` 句柄：`engine.rs` 里注释「与 CarLife 层共用：/info 报到车机真实尺寸后写入，手机回报实际值后再覆盖」，握手 Phase 5 在 `carlife.rs` 里取它发 `0x18007` |
+| 有没有写手机端 | **没有**。线协议里 HU 侧没有「屏幕尺寸」字段（`proto_hu_info_payload` 的 `CarlifeDeviceInfo` 只有 os/manufacturer/model/release/btaddress/btname）；全仓无 `shared_prefs` / `wm size` / `settings put` |
+| CarPlay 通道本身 | 只用于 `displays[].uuid`、`features` 位图、HID 触摸空间（触摸坐标要从 HID 像素空间换算到编码空间），**不承载尺寸协商** |
+
+所以「跨协议搬尺寸」是真的，但**没有任何一步能把尺寸写进 Car+ 的配置**——HU 只有
+`0x18007` 一个出口。
+
+### 64.2 而且 hypercar 自己也认了这条上限
+
+它 2026-10-28 的提交把上限从 2560 改回 1920：
+
+```rust
+const CARLIFE_ENCODER_MAX_WIDTH: u32 = 1920;   // 公版 CarLife 实测只支持 1920 宽（2026-10-28）
+```
+
+`airplay.rs` 那一段也从「透传原生尺寸」改成「吸附两档」（比例 ≥2.4 → `1920×720`，
+否则 → `1920×1080`），`docs/NEGOTIATION-GAPS.md` 里留着两次实测：
+
+- 26.4：`VIDEO_ENCODER_INIT 2400x1080` → **夹到 1920×1080**（`prepareCast 1920x1080@320dpi`）「这属正常」；
+- 835 行：请求 `2560x752` → **压到 1920x720**。
+
+它 App 里「实际分辨率以车机 /info 回报为准——连上后会自动改成车机原生尺寸」这句话
+是吸附改动**之前的旧文案**，代码已经不这么做。用户「hypercar 上默认就是屏幕分辨率」
+的印象，大概率来自这句或 10-28 之前的版本。
+
+另外查到它还有一条**完全不同的通道**（`app/.../CarLifeCastHostBinder.kt`）：冒充
+`com.baidu.carlife.mixing.aidl.ICarLifeCastManager` 宿主，回答 CarLife 的
+`carlife_encode_format` 询问（`Bundle{width,height,i-frame-interval}`）。但那是小米
+CarWith 那条路（现已归档），且它在本包里硬编码 `1920×1080`；公版 CarLife / Car+
+自渲染模式根本不会 bind 这个宿主。**我们这条 TCP 路线用不上它，也不值得为它去改
+启动方式**（要额外带 `bindPackageName`/`bindClassName` 拉起 Car+，风险远大于收益）。
+
+### 64.3 本轮改动：把比例缩进 1920，而不是把尺寸推过 1920
+
+既然 `宽 > 1920` 的请求会被**整档回落默认**（比例一起丢），那就由我们先缩：
+
+```
+snap(2772, 1272) → 1920×880     宽封顶 1920，高按屏幕比例算（880 = 55 宏块）
+snap(2560, 1080) → 1920×816
+snap(1920, 1080) → 1920×1080    本来就在 1920 内 → 原样（标准档不凑成 1088）
+snap(1280, 720)  → 1280×720     小屏不放大
+snap(0, 0)       → 1920×1080    兜底不变
+```
+
+三个细节：
+
+1. **等比用原始屏幕算，不用对齐后的值**：`1272 × 1920 / 2772 = 881`（对齐后是 880），
+   先缩放再对齐，比例误差 0.1%，肉眼不可见；
+2. **标准档不参与 16 对齐**：`1080` 不是 16 的倍数，但它是所有编码器都认的档，
+   凑成 `1088` 只会凭空多 8 行黑边 —— 新增 `isStandardHeight()` 挡住这一步；
+3. **仍然不做「用户能在 App 里改分辨率」的设置项**（用户明确不要）：比例差要改就
+   去 Car+ 里手动改，我们只保证「请求的比例跟屏幕一致」。
+
+日志跟着改（`[16-aligned]` 之外多一档）：
+
+```
+Encoder size for 0x18007: screen 1272x2772 (aspect 2.18) -> 1920×880（2.18:1） [width-capped 1920] [was 1920x1080]
+0x18007 plaintext 08800f10f006181e = {1:1920, 2:880, 3:30}
+Peer video format 1920x880@30, as requested (the real size still comes from SPS)
+SPS reports 1920x880
+```
+
+### 64.4 这一版要验证什么
+
+1. `0x10008` 回的是 `1920×880` 还是又被打回 `1920×1080`？
+   - 回 `1920×880` → 说明 Car+ 只卡**宽度**，高度自由 → 画面 1:1、无拉伸，收工；
+   - 仍回 `1920×1080` → 说明它只认 `1080 / 720` 两个标准档 → 这条路到头了，只能
+     在投屏页做等比显示（上下留黑边）或接受拉伸，届时再定。
+2. Car+ 设置页那行「分辨率」会不会跟着变成 `1920×880`（能变说明它显示的是
+   **HU 请求值**，不变说明显示的是它自己那档偏好）。
+
+### 64.5 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**278 通过 / 0 失败**（`testEncodeSize` 从 8 条断言扩到 11 条：
+  `1920×880`、比例误差 <1%、`2560×1080 → 1920×816`、`1920×1080`/`1280×720` 原样）。
+- 出包 **VCODE 68**（VNAME 仍 `0.1`，构建时间见关于页「构 建」行）。
+- dex 核验：`width-capped` 在包内（`isStandardHeight` 被 R8 改名，属正常）。
+- 装机后重点看三行：
+
+  ```
+  Encoder size for 0x18007: screen 1272x2772 (aspect 2.18) -> 1920×880（2.18:1） [width-capped 1920]
+  0x18007 plaintext 08800f10f006181e = {1:1920, 2:880, 3:30}
+  Peer video format ... / SPS reports ...
+  ```
+
+## 65. 0.1 之后第二十轮：1920 不是上限，缺的是 0x18052 里的 DISABLE_RESOLUTION_OPTION
+
+用户（附 CarPToCarL 的完整运行日志）：
+
+> 前面说错了，要参考的是 https://github.com/jjuugk/CarPToCarL 这个项目才对，可以自适应分辨率。
+
+前面三章（62/63/64）全在同一个错误前提上打转——「宽超 1920 就被 Car+ 压回默认」。
+**这个前提是错的**：1920 不是协议上限，而是引擎「按宽度分档」的结果，而那个分档开关
+在握手时的一条特征配置里，我们一直只填了加密位。
+
+### 65.1 CarPToCarL 的日志说明了什么
+
+它的现场（2760×1256 的车机屏 = 比亚迪 DiPlay）：
+
+```
+CARLIFE: 主动推送 98386 特征配置（CONNECT_TYPE=5，I 帧间隔=20 帧，
+         DISABLE_RESOLUTION_OPTION=1 分辨率直通，MEDIA_LYRIC_SUPPORT=1 歌词）
+CARLIFE: 主动推送 98311 视频编码初始化 2760x1256@60
+CARLIFE: 手机确认编码参数 2760x1256@60（申请 60fps），启动推流
+CARLIFE: 码流真实分辨率 2760x1256（原 0 x 0，谈好档位 2760x1256）
+```
+
+三个关键事实：
+
+1. **`98386` 就是我们的 `0x18052`**（98386 = 0x18052），同一个 proto：`{1:count, 2:repeated{1:key,2:value}}`；
+2. 里面必须带 **`DISABLE_RESOLUTION_OPTION=1`**。它注释写得很直白：
+   逆向手机引擎 `FeatureConfigManager.excute()` 证实这一项会把 `useVehicleResolution` 置 true，
+   引擎**不再按宽度把 98311 报的尺寸分档**，直接用 `宽×高` 编码（不开时 1412 会被压成 1280×720）；
+3. **2760 和 1256 都不是 16 的倍数**，照样被原样采纳 —— 我们第 63 章从 hypercar 抄来的
+   「16 宏块对齐是硬要求」也是错的，那条只是 hypercar 自己不放心加的保险。
+
+所以第 64 章那句「1920 是硬上限，只能把比例缩进 1920」属于误判：我们发 1920×880 能被采纳，
+不是因为 1920 是上限，而是**我们自己把宽写成了 1920**。
+
+### 65.2 本轮改动
+
+**① `0x18052` 从「只报加密」改成真正的特征配置**（`Pb.featureConfig()`）：
+
+```kotlin
+m["CONTENT_ENCRYPTION"]      = 1
+m["DISABLE_RESOLUTION_OPTION"] = 1   // ← 本轮的关键
+```
+
+只加这一项，**不加**参考实现里的另外三条，理由写在代码注释里：
+
+| 参考项 | 我们不加的原因 |
+|---|---|
+| `CONNECT_TYPE=5` | 它自己的注释写「实测 5 恒定 20fps」，是影响**帧率档位**的，与分辨率无关，不该和本轮变量混在一起 |
+| `I_FRAME_INTERVAL=20` | 只影响 I 帧密度（码率/自愈速度），原生分辨率下密 I 帧反而增负担 |
+| `MEDIA_LYRIC_SUPPORT=1` | 歌词要 Car+ 真推歌词才有意义，不是本轮目标 |
+
+顺带把 `sendCapability(flag)` 也切到同一个构造函数 —— 这条路径以前能「只发加密位」，
+将来谁调用它就会把分辨率开关丢掉，属于埋雷。
+
+**② `0x18007` 改回报屏幕原生尺寸**（`EncodeSize`）。现在只剩两个动作：
+
+```
+朝向归一（长边当宽） → 8 对齐（向下）
+snap(2772, 1272) → 2768×1272    本机；2772 = 4×693，不是 8 的倍数，向下丢 4 像素
+snap(2760, 1256) → 2760×1256    本来就是 8 的倍数 → 原样
+snap(1920, 1080) → 1920×1080    标准档不动
+snap(0, 0)       → 1920×1080    兜底
+```
+
+**为什么留 8 对齐、废掉 16**：参考实现证明 16 不是协议要求；而 8 只丢最多 7 像素
+（相对 2772 是 0.25%），能避开个别 MediaCodec 对非 8 倍数宽度的挑剔。`MAX_W=1920`、
+`align16`、`isStandardHeight` 全部删除，不再有人能把宽偷偷压回去。
+
+### 65.3 这一版要验证什么
+
+装机后看四行（顺序即握手顺序）：
+
+```
+0x18052 plaintext 080212 16 0a12 "CONTENT_ENCRYPTION" 1001 121d 0a19 "DISABLE_RESOLUTION_OPTION" 1001  (57B)
+Encoder size for 0x18007: screen 1272x2772 (aspect 2.18) -> 2768×1272（2.18:1） [8-aligned]
+0x18007 plaintext 08d01510f809181e = {1:2768, 2:1272, 3:30}
+Peer video format 2768x1272@30, as requested  /  SPS reports …
+```
+
+- `0x10008` 回 `2768×1272`、SPS 也是 → 通了：画面 1:1、零拉伸，Car+ 设置页那行也应变成 2768×1272；
+- 仍回 `1920×1080` → 说明压它的不是引擎的档位表，而是**厂商 mix 适配层**
+  （`MediaFormatUtils.setVendorEncoderParams` → `carlife_encode_format`；本机是 OPPO/一加，
+  参考实现 `CarLifeCastHostBinder` 里那条 `ICarLifeCastManager` 就是同一层东西，包里硬编码 1920×1080）。
+  到那一步才需要动投屏页的等比/拉伸取舍，在此之前别再动 HU 侧。
+
+### 65.4 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**283 通过 / 0 失败**（`testEncodeSize` 断言改为「不封顶 1920 / 8 对齐 /
+  2760×1256 原样」；`testCapability` 新增 4 条盯 `DISABLE_RESOLUTION_OPTION` 与条目数）。
+- 出包 **VCODE 69**（VNAME 仍 `0.1`）。
+- dex 核验：`DISABLE_RESOLUTION_OPTION` 在包内 ×2，`width-capped` 已消失（旧分支删除生效）。
+
+## 66. 0.1 之后第二十一轮：改分辨率后的三处死锁（等待 / 触摸 / 竖屏）+ 对齐降到偶数
+
+用户（附 VCODE 69 的成功日志：`Peer video format 2768x1272@30, as requested`、
+`SPS reports 2768x1272`、首帧上屏，分辨率这条线**已经通了**）：
+
+> 1、车联界面手动更改分辨率，车联小屏只会等待，而手机端由于没连蓝牙，不会主动触发重连
+> 2、手动触发重连后，车机端显示需要确认修改分辨率，但触控失效了
+> 也就是如果车联用的是默认档位，就用手机分辨率，如果是手动档位的话，就用本来的
+> 3、屏幕方向选竖屏的话，默认档位协商分辨率也变成竖屏
+
+外加一条上一轮的追问：**为什么要求是 8 的倍数？**
+
+### 66.1 先回答「8 的倍数」
+
+答案是：**协议里没有这个要求，那 8 是我自己加的保险，而且我给它的证据站不住。**
+
+| 粒度 | 真实依据 | 结论 |
+|---|---|---|
+| 16（宏块） | H.264 宏块 16×16，但边缘靠 padding + SPS `frame_crop` 裁 | **不需要**。反证就在手边：`1920×1080` 的 1080 ÷ 16 = 67.5，全球投屏都在用 |
+| 8 | 少数硬编码器内部按 8×8 搬块，个别老分支会出绿边 | 经验性保险，**没有规范依据** |
+| 2 | YUV 4:2:0 的色度平面宽高是亮度的一半，**奇数会出半像素 / 色度错位** | 唯一有真实依据的一条 |
+
+第 65 章拿 CarPToCarL 的 `2760×1256` 否掉 16 对齐时**把话说满了**：`2760 = 8×345`、
+`1256 = 8×157`，两个数恰好都是 8 的倍数 —— 那条证据只能证明「16 不是要求」，
+证明不了「8 不是要求」。而 8 对齐在本机的代价是 2772 → 2768，每帧白少 4 列。
+
+所以 [EncodeSize] 的对齐粒度改成 **`ALIGN = 2`**：保住唯一有真实依据的 4:2:0 约束，
+本机 2772 是偶数 → **一个像素都不丢**。
+
+### 66.2 问题 1：Car+ 改完分辨率就不监听了，我们只会干等
+
+根因不在我们这边：**在 Car+ 里手动改分辨率，它会把 CarLife 服务收掉，然后等车机来连**
+（真实场景里手机靠蓝牙发现车机、主动发起会话）。我们这条 127.0.0.1 回环没有蓝牙，
+它就永远不 bind 那七条端口 —— 我们的重连循环只能一直打印
+`CMD port not up yet, still waiting (attempt N)`，界面上就是「等待 Car+ 监听端口…」。
+
+修法：两个方向都补上。
+
+1. **重连时主动催 Car+**。`CarlifePlusLink.connectAll` 等不到端口时按 1.4s / 5.6s / 17s / 42s
+   回调新的 `Listener.onNeedCarPlus(round, attempt)`；界面层收到就 `startActivity`
+   把 Car+ 拉起来（它一起来就会重新 bind 端口），**节流 6 秒**，避免反复抢前台。
+2. **断流判定收紧**。`VIDEO_STALL_MS` 从 30s → 20s：Car+ 若只是把推流收掉、socket 还活着，
+   20 秒就能自愈；实测最长 IDR 间隔约 11 秒，仍有一倍余量，不会把「画面真的静止」误判。
+
+```
+Round 3: nobody is listening on the CarLife ports (attempt 8) — bringing Car+ back to the foreground so it re-binds them
+```
+
+### 66.3 问题 2：确认框点不到 —— 触摸只认 SPS，而那时根本没有 SPS
+
+这是本轮最关键的一条，链路是这样的：
+
+```
+我们发 0x18007(2772×1272) → Car+ 发现和它自己的设置不一致 → 弹「需要确认修改分辨率」
+→ 用户点之前它一个视频帧都不发 → videoKnown 永远是 false
+→ onRootTouch 里 `if (!videoKnown) { 丢弃 }` → 那一指被整段吃掉 → 确认框永远点不到
+```
+
+修法：**画面尺寸不再只有 SPS 一个来源**，新增 `pictureSize()` 三级回退：
+
+```
+SPS（最准） > 0x10008 协商值（握手就有） > 我们请求的 0x18007 值
+```
+
+`TouchMap.toVideo` 是**线性**映射，只要画面层矩形对，触点按相对位置就能命中，
+所以握手值完全够用。同时把画面层（`applyLayerSize` / `healLayerSize`）和画中画比例
+（`pipRatio`）全部切到同一个 `pictureSize()` —— 之前它们各自用
+`if (videoKnown) videoW else 16`，会和触摸算出两套坐标，点在画面中央的按钮可能落到别处。
+
+### 66.4 「默认档位用手机分辨率，手动档位用本来的」
+
+Car+ 的分辨率设置有两档语义，我们无法读它的 SharedPreferences，但可以从**结果**反推：
+
+```
+默认档位 → 采纳我们报的尺寸（0x10008 / SPS 都等于请求值）
+手动档位 → 坚持它自己的（回的尺寸 ≠ 请求值，并弹确认框）
+```
+
+于是加 `peerOwnFormat` 学习：
+
+- `onVideoInit`（`0x10008`）与 SPS 到达时都调 `notePeerSize(w, h)`；
+- `w×h` 与 `snap(屏幕)` 不一致 → 记为「对端自有档位」，**下一次握手直接报它**，
+  于是不再冲突、不再弹确认框（日志：`Car+ has its own resolution profile, following it ...`）；
+- 一致 → 清掉记忆（说明它是默认档位，跟着我们走）；
+- 用户按「开始连接」/「重连」时调 `relearnSize()` **清掉记忆重新试探** —— 他的动作
+  通常意味着「我刚在 Car+ 里改过设置」，包括把分辨率改回默认档位（不重新试探就会一直
+  沿用旧档位、白丢分辨率）。
+
+### 66.5 问题 3：竖屏档要报竖的
+
+`EncodeSize.snap` 以前有一句「朝向归一：长边当宽」，本机 1272×2772 会被报成 2768×1272。
+横着用时没事，但**设置里的「屏幕方向」选竖屏**时投屏页是竖的（1272×2772），
+手机却按横屏编 —— 竖着看就是裁切 / 变形。
+
+改法：**方向由调用方决定，snap 只做上下限 + 偶数对齐**。新增
+`DbgActivity.encodeScreenSize()`：取物理长/短边 → 按设置档位排宽高顺序
+（横屏 → 长×短，竖屏 → 短×长，自动 → 跟随当前窗口方向）。三处触发：
+
+```
+onCreate（建 Activity）
+onConfigurationChanged（转向后）
+设置里改「屏幕方向」（select 完立刻算，不等 requestedOrientation 生效）
+```
+
+```
+Encoder size for 0x18007: screen 2772x1272 (aspect 2.18, landscape) -> 2772×1272（2.18:1） [native]
+Encoder size for 0x18007: screen 1272x2772 (aspect 2.18, portrait) -> 1272×2772（0.46:1） [native]
+```
+
+### 66.6 这一版要验证什么
+
+1. **Car+ 里把分辨率从默认改成某个手动档位**：
+   - 小屏应在 20 秒内自己进入重连（不用你手动点），并且日志出现
+     `nobody is listening on the CarLife ports ... re-binds them`；
+   - 车机上弹「需要确认修改分辨率」后，**这一次点得动**；
+   - 点「取消」保持它的档位后，下一轮握手日志应是
+     `Car+ has its own resolution profile, following it ...` 且**不再弹框**。
+2. **把 Car+ 改回默认档位 → 按一次「重连」**：应回到 `[native]` 并报手机屏幕尺寸
+   （日志 `Re-probing the encoder size: forgetting the peer's own profile 1920x1080 ...`）。
+3. **设置 → 投屏 → 屏幕方向 → 竖屏**：`0x18007` 应变成 `{1:1272, 2:2772}`（明文 hex
+   `08f80910d415181e`），画面竖向铺满、不裁不变形。
+
+### 66.7 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**286 通过 / 0 失败**（`testEncodeSize` 扩到 15 条：横/竖都不翻转、
+  `ALIGN == 2`、`2773×1273 → 2772×1272`、`2760×1256` 原样、`1080×1920` 原样）。
+- 出包 **VCODE 70**（VNAME 仍 `0.1`）。
+- dex 核验：`peer-own profile` / `even-aligned` / `own resolution profile` /
+  `nobody is listening on the CarLife ports` / `Picture size unknown` 各 1 处，
+  旧的 `8-aligned` 已归零。
+
+## 67. 0.1 之后第二十二轮：确认框吃掉的是**整块**触摸，不是坐标偏了
+
+用户（附 VCODE 70 的完整日志）：
+
+> 可以自动重连了，重连之后画面有在动，但还是点不了确认修改分辨率的按钮。
+> CarPtoCarL 修改后没出现这个问题。
+
+追问后得到两个关键回答，这一轮的方向完全是靠它们定下来的：
+
+1. 那个「需要确认修改分辨率」的框 **就在投屏画面里**（不是手机系统弹窗，也不是切到
+   Car+ 才看得到）；
+2. 投屏时点画面里**其它任何地方**（Car+ 的图标、按钮）也**全都没反应**。
+
+第 2 条把「坐标算偏了一点」整条排除掉了：偏了会是「点歪」，不会「全死」。
+
+### 67.1 日志里能确认的事
+
+```
+TOUCH DOWN -> (83,2738) event #1
+TOUCH UP   -> (83,2738) event #2
+TOUCH DOWN -> (69,2707) event #3
+…
+```
+
+- 报文是发出去的（DOWN/UP/MOVE 都有，AES 密文，`encrypted`）；
+- 坐标落在画面内（画面 1272×2772，y=2738 是底部，正好是对话框按钮常待的位置），
+  映射没偏 —— 画面层、触摸、PiP 三者共用 `pictureSize()`；
+- SPS 也是 1272×2772，`0x10008` 回的是 `as requested`，说明编码器确实听我们的。
+
+所以是**对端收到了却不执行**：Car+ 自己的模态提示把注入的触摸整段吞掉。
+参考实现 `CarPToCarL` 里正好有一条旁证 —— `TouchInjectGuard`（Car+ 进程内的
+触摸注入守卫）在旧方案里是要专门 hook 掉才能让车机点得动的。我们这条路免 root、
+免 hook，撞上的就是这道门。
+
+### 67.2 本轮三处改动（都是探针，不是猜结论）
+
+**① 硬按键 `0x68008`（调试栏「返回键」按钮）。**
+引擎里按键走 `dispatchKeyEvent`，跟触摸的 `dispatchTouchEvent` 不是一条路。Android
+的对话框默认 BACK 即取消 —— 如果按一下框就没了，就等于确认「只有触摸被挡」，
+下一轮就能顺着这条路做成自动关闭。
+
+```kotlin
+// CarlifeTouch.kt
+const val MSG_HARD_KEY = 0x68008          // CarlifeCarHardKeyCode { int32 keycode = 1 }
+fun hardKeyBody(code: Int) = 08 <varint>  // BACK=4 → 0804
+// CarlifePlusLink.sendHardKey(code)       // 同 9340 通道，同样走 AES
+```
+
+**② 触摸基准开关（调试栏「触摸:画面 / 触摸:1920」）。**
+`DISABLE_RESOLUTION_OPTION` 只保证**编码器**用我们报的尺寸，引擎自己那套输入坐标系
+（`getTouchXOffset()` 里的 `mContainerWidth/Height`）有没有跟着改，协议里看不出来。
+这一键把触点缩进 1920×1080 再发：切过去突然点得动，就说明容器没跟着走，那我们把
+坐标换算过去即可；还是不动，就说明是模态/守卫，跟坐标系无关。默认仍是「画面」。
+
+**③ 手势死锁兜底 + 全量日志。**
+参考实现踩过的坑：引擎 `onActionDownEvent` 里一旦缺过 UP，`eventIng` 会永远是 true，
+之后每次 DOWN 都被丢掉 —— 表现正是「点一下之后整块屏再也点不动」。所以我们：
+
+- 新 DOWN 到来时若上一笔还没收尾，**先补一个 UP**（日志
+  `Previous touch had no UP: compensating UP`）；
+- 触点越界一律钳到 `[0, 画面尺寸-1]`；
+- DOWN/UP **一条不漏**地打日志，MOVE 每 10 条一条，并带上 `raw=` / `box=` / `pic=`，
+  下次再出问题一眼能看出是「没发」「发错坐标」还是「发了不执行」。
+
+### 67.3 装机后请按这个顺序试（两分钟）
+
+1. 复现出那个框，点调试栏的**「返回键」**：
+   - 框消失 → 按键这条路通，下一轮做「检测到模态就自动发 BACK」；
+   - 没反应 → 输入通道整体被挡，只能绕开（见下）。
+2. 若第 1 步没反应，点**「触摸:1920」**再点画面：
+   - 点得动 → 是坐标系问题（容器没跟着 0x18007 走），我把换算固化即可；
+   - 还是不动 → 确认是模态守卫，那就只剩「不让它弹框」这一条路：
+     在 Car+ 里把分辨率改回**默认档位**再重连，如果框不再出现且触摸恢复，
+     说明这个框是「我们报的尺寸 ≠ Car+ 自己那档」触发的。
+
+### 67.4 验收
+
+- `check.sh`：43 kt → **111 classes**，OK。
+- `build-test.sh`：**289 通过 / 0 失败**（新增 `MSG_HARD_KEY == 0x68008`、
+  `hardKeyBody(BACK) == 0804`、`hardKeyBody(HOME) == 0803` 三条）。
+- 出包 **VCODE 71**（VNAME 仍 `0.1`）。
+- dex 核验：`Previous touch had no UP` / `Touch basis ->` / `hard key code=` 各 1 处。
+
+## 68. 0.1 之后第二十三轮：调试日志按「连接」分段、默认只看这一次、导出 zip、可清空
+
+用户：
+
+> 同时优化调试模式，默认显示最近连接后的日志，最多保存最近 5 次连接的日志，
+> 增加导出按钮，点导出后打包成zip文件，另外增加清空按钮。
+
+四条需求其实是同一件事的四个面：**日志要能「按一次连接」拿出来**。以前是一个
+`cldbg-last.log` 从头写到尾，一次开机连七八次全搅在一起；面板又是个快照，打开
+那一刻之后的新行不再进来 —— 想看清「这次连接走到哪一步」，只能靠反复开关面板猜。
+
+### 68.1 一次连接 = 一段日志（落盘）
+
+`AppLog` 从「一次启动一个文件」改成「**一次连接一个文件**」：
+
+```
+filesDir/logs/session-20261029-155008.log   ← 每次 startSession 换一个
+..
+最多 5 个（含正在写的那个），更早的按修改时间删掉
+```
+
+- 分段点只有一处：`DbgActivity.startSession()` 的第一行 `AppLog.beginSession()`。
+  手动连接、`reconnect()`、自动重连全都汇到它，所以不需要在别处补。
+- **第一次连接不换文件**：启动时 `openSink` 已经建好当期文件，把「启动 → Env →
+  解码引擎 → 第一次连接」留在同一个文件里才是完整现场；第 2 次起才各换一个。
+- 换文件之前**先把待落盘队列刷进旧文件**（`flushLocked()` 在 `rotateSink()` 里）。
+  反过来的话，点「连接」前后那一秒的行会落进新文件，旧文件看着像断在半句上。
+- 空文件不计名额：开着调试但一次没连过时，每次启动都会建一个只有几行的文件，
+  不清理的话 5 个名额很快被它们占满（`pruneLocked` 先删空文件再按时间保留）。
+- 「上次运行没正常退出」的尾巴照旧：启动时读 `logs/` 里**最近一个非空**文件的尾部
+  （`newestFile`），只认非空是为了避开「开机就崩、留下一个空文件」那种情况。
+
+### 68.2 面板默认只看「本次连接」，并且活着刷新
+
+| | 以前 | 现在 |
+|---|---|---|
+| 内容 | 全部缓冲的最后 400 行 | **本次连接那一段**（`AppLog.sessionTail`） |
+| 时机 | 打开时拍一张快照 | 打开期间**每秒重画**（`logTicker`，1 s） |
+| 标题 | 固定「运行日志（最近 400 行）」 | 可点：「本次连接 ▾」⇄「全部日志 ▴」 |
+
+三个细节：
+
+- **`sessionMark` 要跟着缓冲一起退**：缓冲到 2000 行从头部丢，标记是个下标，必须
+  `sessionMark--`。否则连久了标记被顶出去，面板从错位的地方开始切。
+- **只在「用户本来就在底部」时才跟到底**：往上翻着看的时候被拽回底部是最恼人的。
+  判定用 `sv.canScrollVertically(1)`，没在底部就还原原来的 `scrollY`。
+- **文本没变就 return**：每秒重排一次 400 行在车机屏上是看得见的抖。
+
+标题那个小箭头是给「连了五六次之后想回头看看第一次协商成什么」留的出口 ——
+默认视图必须是本次连接，但不能没有退路。
+
+### 68.3 导出：一个 zip 就够复现
+
+按钮顺序 `复制 / 导出 / 清空 / 关闭`。包里装的是：
+
+| 条目 | 内容 |
+|---|---|
+| `info.txt` | 版本 / 构建时刻 / 机型 / 分辨率 / 我们请求的编码尺寸 / 对端实际给的 / 设置项 / **这份包的说明** |
+| `run-full.log` | 本次运行从头到尾（含本次连接完整时序） |
+| `current-session.log` | 本次连接那一段（面板默认显示的就是它） |
+| `session-05-…` | 磁盘上的历史连接，序号越大越新，最多 5 个 |
+| `last-crash.txt` | 上次崩溃的堆栈（有才写） |
+
+- 打包在后台线程（`cldbg-export`），5 个 1 MB 的日志读 + 压缩在主线程上就是一次白屏；
+- `AppLog.flushNow()` 先刷一遍盘，否则「按导出前最后 1 秒」的内容只在内存里；
+- 落点**首选系统「下载」**（`MediaStore.Downloads` → `下载/CarLinkMini/`）：Android 11+
+  之后 `Android/data/…` 从 PC 的 MTP 里根本进不去，落那儿等于导出到没人能找到的地方。
+  车机上 MediaStore 被 ROM 拦掉时退回 `getExternalFilesDir/export`（至少 adb pull 拿得到）；
+- 结果用 **toast** 回话而不是投屏页那条胶囊：**面板是整块盖在最上面的**，胶囊在它下面，
+  用户在面板里根本看不见。
+
+`LogPack` 这一层是**纯逻辑**（只用 `java.util.zip`），所以进了 `build-test.sh` 的
+LOGIC 名单：真压一遍再解回来核对条目名、UTF-8 内容、重名处理。打包出错的后果比没有
+日志更严重 —— 用户只点一次导出。
+
+条目名一律过 `safe()`（只留 `A-Za-z0-9._-`，斜杠也换掉）：中文/空格在 zip 里会让
+PC 端解出一堆乱码目录，而**日志内容本身是 UTF-8，名字保持 ASCII 最省事**。
+
+### 68.4 清空：内存 + 磁盘一起清
+
+用户点「清空」的意思是「接下来这一段干净地从零开始」。只清内存的话，下一次导出照样
+把前几次连接的日志打进去 —— 那种「清空了还在」比不给按钮更糟。所以：
+`AppLog.clearAll()` 删掉 `logs/` 下全部文件，再换一个空文件继续写（**不能只把
+`sinkFile` 置 null**，刷盘线程会因此失去落点，之后一行都不再进文件，「清空」变成了
+「静默关闭落盘」）。面板顶部那段崩溃报告 / 上次运行尾巴也一起清掉。
+
+### 68.5 这一轮踩到的三处
+
+**① 刷盘线程不能「拿不到文件就 return」。** 原来 `sinkLoop` 第一行是
+`val f = sinkFile ?: return` —— 换文件 / 清空之间只要有那么一瞬没文件，线程就自己
+退了，日志从此只进内存。改成 `continue` 语义（`flushLocked()` 内部判空）。
+
+**② 两把锁不许嵌套成反向顺序。** `emit()` 是 `LOCK → PENDING`，刷盘是
+`SINK_LOCK → PENDING`。清空如果写成 `SINK_LOCK → LOCK`，就和
+`beginSession()`（先 `LOCK` 记标记、再 `SINK_LOCK` 换文件）形成反向加锁顺序 ——
+赶上一次重连同时一次清空就能互锁死。现在 `clearAll()` 先清内存、再单独拿
+`SINK_LOCK` 动文件，**锁不嵌套**。
+
+**③ 升级后的第一份旧日志不能丢。** 1.47 及更早只有一个 `cldbg-last.log`，
+它恰恰是「上一次怎么死的」唯一现场，而升级后第一次排查要看的就是它。
+`migrateLegacyLog()` 把它搬进 `logs/session-legacy.log` 当一条历史（搬不动就删，
+不留半个别扭状态）。
+
+### 68.6 验收
+
+- `check.sh`：44 kt → **116 classes**，OK。
+- `build-test.sh`：**304 通过 / 0 失败**（新增 `[24] 日志打包` 15 条：zip 名格式、
+  序号补零、条目名 ASCII 化、斜杠不残留、重名 `a-2.log`/`a-3.log`、`PK\003\004` 头、
+  解回后条目数 / 名字 / UTF-8 内容 / `dup-2.log` 内容不串）。
+- 出包 **VCODE 72**（VNAME 仍 `0.1`），构建 `2026-10-29 16:26`。
+- dex 核验：`current-session.log` / `carlink-logs-` / `CarLinkMini` / `本次连接` /
+  `全部日志` / `已导出` 均在（`LogPack` 类名被 R8 改名，正常 —— 它不是反射入口）。
+
+### 68.7 装机后怎么验证
+
+1. 打开调试 → 连一次 → 面板标题应是 **「本次连接 ▾」**，内容从 `★ CarLink Monitor
+   started, build …` 那行开始；
+2. 点标题 → 变 **「全部日志 ▴」**，能看到连接之前那几行 Env；
+3. 断线重连 2~3 次，再点「导出」→ toast 报 `下载/CarLinkMini/carlink-logs-….zip`；
+4. 解压应看到 `info.txt` + `run-full.log` + `current-session.log` + 若干
+   `session-0N-*.log`（**最多 5 个**，即「最近 5 次连接」）；
+5. 点「清空」→ toast「已清空（含 N 个历史文件）」，面板立刻只剩一行
+   `Logs cleared by the user`；再导出，包里不该还有旧连接。
+
+## 69. 0.1 之后第二十四轮：触摸从「密文」改回「明文」、98311 补第 9 个字段、对齐回到 8
+
+用户：
+
+> 新版本直接显示不全了，之前版本还是全的。触控还是没反应。
+> 返回键没反应，正常分辨率可触摸时也没反应。
+> 正常分辨率时，刚进去的过渡画面也被拉伸了，之前版本正常。
+
+三句话对应三处独立的问题。这一轮全部去参考实现 `CarPToCarL`（jjuugk）里找了对照 ——
+它能做到的，我们没做到的地方基本都是「少发了一个字段」或「多发了一层加密」。
+
+### 69.1 触摸：9340 不走 AES，我们一直在发密文
+
+这是「整块屏点不动」的根因，也是「连 `0x68008` 硬键都没反应」的原因 ——
+两者都走 9340。
+
+| | 我们（VCODE 72 及以前） | 参考实现 CarPToCarL |
+|---|---|---|
+| `0x18052` 里的 `CONTENT_ENCRYPTION` | `1` | **根本不发这一项** |
+| 9340 的 body | AES/ECB/PKCS5 加密后发（6B → 16B） | `packCommand(type, payload)` **直接明文** |
+| 手机端怎么收 | —— | 当 `ConnectSocket` 收，按 `CarlifeCmdMessage` **直接解 protobuf** |
+
+那条「会话进了加密阶段，所有出去的 body 都是密文」的结论，是从 CMD 通道的
+`e1.b(channel, msgId, body)` 推出来的，**只对 CMD 成立**。9340 是另一条路。
+6 字节的 `08 xx 10 xx` 加密成 16 字节后，对端按 protobuf 解，填充块被当成字段标签，
+整帧丢弃 —— 日志里看起来「报文一条不落地发出去了」，屏幕上却一动不动。
+
+改法：`CarlifePlusLink.touchEncrypt` 默认 `false`；调试栏那颗按钮从
+「触摸:画面/触摸:1920」换成「**触摸:明文 / 触摸:密文**」，切一下下一笔触摸就换，
+万一哪天对端真的要求加密，一键就能对照回来。
+
+顺带补上参考实现在这一步的另一半：**回 `0x18028` 模块控制**。
+
+```
+0x10026（MD 模块状态）到达 → body 是密文 → cmdPlain() 解开
+  → {1:条数, 2:重复{1:模块号, 2:状态}}
+  → 只要有一条 status=0，就按「全部置 1」回 0x18028
+```
+
+我们以前只是把它**当明文**打一行日志（于是永远只有一句 `unknown wire=7@0`，
+看着像「对端什么都没说」）。不回这一包，对端就认为这些模块没开 —— 视频照推
+（编码器不归它管），输入这一类模块级能力可能整体不生效。
+
+### 69.2 98311 只发 3 个字段 → 比例不对时被拉伸/裁切
+
+`0x18007` 的载荷是 `CarlifeVideoEncoderInfo`，**9 个字段**：
+
+```
+1 width | 2 height | 3 frameRate
+4 saveAreaWidth | 5 saveAreaHeight | 6 saveAreaX | 7 saveAreaY
+8 drawUIOutsideSafeArea | 9 needAdapterScreen      ← 我们要的就是第 9 个
+```
+
+我们一直只发前三个（明文 8 字节：`08 d4 15 10 f8 09 18 1e`，日志里那句
+「body=16B encrypted」是**加密后**的长度）。第 9 个字段的语义是：
+
+> 请引擎在「车机画面比例 ≠ 引擎自己那一档的比例」时做**等比适配（letterbox）**，
+> 而不是拉伸/裁切。
+
+参考实现里它的默认值就是 `true`，注释写得很直白：「车机屏几乎都不是 16:9」。
+也就是说：引擎内部是按它自己那档（常常 1920×1080）渲染，再铺到我们报的画布上；
+不打开这一位，它就把 16:9 的内容**拉/裁**成 2.18:1。用户报的「显示不全」「过渡画面
+被拉伸」正是这两件事。
+
+现在明文 10 字节：`08 d0 15 10 f8 09 18 1e` + `48 01`（field 9 = 1；加密后 32 字节）。
+安全区（4~7）不发 —— 我们拿不到真实值，乱猜只会让它算错；`field 8` 保持不写。
+
+### 69.3 对齐 2 → 8：这次是现场否掉的
+
+VCODE 70 我把对齐从 8 改成 2，理由写的是「8 没有规范依据，只有 4:2:0 的偶数有」。
+那句话本身没错，但它**回答不了现场**：
+
+| 版本 | 0x18007 报的宽 | 现场 |
+|---|---|---|
+| VCODE 69 | 2768（8 对齐） | 画面是**全的** |
+| VCODE 72 | 2772（2 对齐） | **显示不全 + 过渡画面被拉伸** |
+
+同一条屏、同一个 Car+。也就是说多出来的那 4 列不是「我们自己补的边」，
+而是**引擎没打算给我们的区域**。参考实现报的 2760×1256 也正好都是 8 的倍数。
+所以回到 `ALIGN = 8`，本机 2772 → 2768，白丢 4 列换画面正确，这笔账划算。
+
+### 69.4 首帧：先摆层，再撤黑幕
+
+`onFirstFrame()` 里原来是 `hideCurtain()` → `applyLayerSize(force = true)`。
+中间那一帧的画面层还是上一轮/协商值的比例（常见 16:9），首帧却是新尺寸 ——
+「过渡画面被拉伸一下才归位」有一半来自这里。现在改成先 `applyLayerSize`，
+再 `post { hideCurtain() }`（post 到下一帧，让 Surface 的 resize 先落地）。
+
+### 69.5 退路：一颗「尺寸:原生 / 尺寸:1920」按钮
+
+调试栏新增。只影响**下一次握手**（重发 `0x18007` 会把对端编码器重置掉），
+所以点完还要点一次「重连」。它的作用只有一个：**万一原生这条路还是不对，
+用户不必等下一版** —— 一键回到 VCODE 67 的 1920×1080，画面立刻是「完整的」那个样子，
+同时告诉我们问题出在尺寸协商还是别处。
+
+### 69.6 验收与验证顺序
+
+- `check.sh`：44 kt → **116 classes**，OK。
+- `build-test.sh`：**320 通过 / 0 失败**（新增 `[25] 98311 的 9 个字段` 7 条、
+  `[26] 0x18028 模块控制` 9 条；`testEncodeSize` 的断言全部换成 8 对齐）。
+- 出包 **VCODE 73**（VNAME 仍 `0.1`），构建 `2026-10-29 16:54`。
+- dex 核验：`needAdapterScreen=1` / `module control, all` / `Touch cipher ->` /
+  `触摸:明文` / `尺寸:原生` 均在。
+
+装机后按这个顺序看：
+
+1. **触摸能不能点**（这轮的头号目标）。日志里 `TOUCH DOWN ... plain` 才是明文；
+   若还是 `encrypted`，按一下「触摸:密文」再按回来（切一下会重新下发开关）。
+2. **画面是不是完整的**。日志应有 `0x18007 plaintext 08d01510f809181e4801 =
+   {1:2768, 2:1272, 3:30, 9:needAdapterScreen=1}`（宽 2768，末尾 `4801`）。
+3. **过渡画面还拉不拉**。首帧之后不应再有一次比例跳变。
+4. 若上面任一条不对，点「尺寸:1920」+「重连」回到老行为，把这四行日志发过来。
+
+### 69.7 这一轮没做的事
+
+- **没有加「多指」**。协议上 0x68001 复合动作才带指针索引，单点消息（0x68002/3/4）
+  的负载只有 x/y。等单点确认可用之后再谈双指。
+- **没有动 `DISABLE_RESOLUTION_OPTION`**。它仍然必须开着，否则宽会被压回 1920；
+  这一轮的三个修复都与它无关。
+
+## 70. 0.1 之后第二十五轮：退回 VCODE 69 那套被验证过的编码/触摸配置
+
+用户：
+
+> 新版本直接触控失效了。在问这个问题之前的版本，除了切分辨率之后触控异常，其他都正常。
+
+这是本轮唯一需要认真的判据：**VCODE 73 把「本来能点」的东西弄坏了**。所以这一轮
+不是继续找新原因，而是**做减法** —— 把 73 里两处「按参考实现推出来的改动」退回去，
+回到用户亲口确认「其他都正常」的那个配置上。
+
+### 70.1 先把账记清楚：哪一版是什么配置
+
+| 版本 | 0x18007 报的宽 | 第 9 位 | 9340 发什么 | 现场触控 |
+|---|---|---|---|---|
+| 69 | **2768**（8 对齐） | 不发 | AES 密文 | **正常**（切分辨率后才异常） |
+| 70 | 2772（偶数对齐） | 不发 | AES 密文 | 用户反馈「点不了确认框」 |
+| 71 | 2772 | 不发 | AES 密文 | 同上 + 返回键也无反应 |
+| 72 | 2772 | 不发 | AES 密文 | 「正常分辨率可触摸时也没反应」 |
+| 73 | 2768 | **`48 01`（开）** | **明文** | **整块失效**；切回密文一样 |
+
+用户在 73 的日志里把两种都试过了（`17:47:09` 起明文，`17:47:21` 切密文，`17:47:26`
+切回明文，共 100 多笔），**全都没有反应**。所以：
+
+- 「9340 发密文被整帧丢弃」这个结论**不成立** —— 明文并没有让触控回来；
+- 剩下唯一的差异就是 73 新加的第 9 位 `needAdapterScreen`。
+
+这一位的语义是「引擎按自己那一档渲染，再适配到我们报的画布」。打开它之后，
+**引擎认的输入坐标系也跟着变成它自己那档**，而我们仍按 2768×1272 发触点 ——
+每一笔都落在它不认的位置上。表现正是「画面在动、点什么都没反应」。
+
+这条推理仍然没有直接证据（拿不到引擎侧的输入坐标），但方向是确定的：
+**把 73 的两处改动同时退回去**，回到 69 的字节。所以 `ALIGN` 保持 8（2768），
+第 9 位默认不写，触摸默认密文 —— 于是 0x18007 的载荷又变回 8 字节
+`08 d0 15 10 f8 09 18 1e`，与 VCODE 69 逐字节一致。
+
+### 70.2 两处改动都留成按钮，不用再等我出包
+
+调试栏现在有两颗对照按钮，**点完都要「重连」才生效**（0x18007 只在下一次握手发）：
+
+| 按钮 | 默认 | 打开后 |
+|---|---|---|
+| `触摸:密文 / 触摸:明文` | 密文 | 立刻生效（下一笔就换），不需要重连 |
+| `适配:关 / 适配:开` | 关 | 写 `48 01`；**已知会让触控失效**，只为复现「画面拉伸」那一半 |
+
+这样万一哪天结论又翻了，你自己切一下就能验证，不必再等一个版本。
+
+### 70.3 0x10026 终于被读到了（但仍然只看不动）
+
+上一轮加的「解密 0x10026 → 回 0x18028 模块控制」其实**一次都没执行过**：
+读循环里那道闸门是 `if (ch == CMD && !handshakeDone)`，而这条通知正好在
+`0x18009` 发出、`handshakeDone` 置位之后到达 —— 73 的日志里它只留下一行裸帧，
+后面什么都没有。
+
+现在给 `0x10026` 一个例外（握手之后也处理），但**只解密 + 打日志，不发 0x18028**：
+VCODE 70 完全没回这一包而触控是好的，说明「模块没开」不是触控失效的原因；
+在这个节骨眼上补发一个从未在这台 Car+ 上验证过的包，只会多一个变量。
+日志会写成这样，方便下一轮再判断：
+
+```
+0x10026 = MD channel state: 7 entries [1=0 2=0 …] (decrypted from 48B) - the peer counts
+these as off; the reference would answer 0x18028 (we do not, VCODE 70 had touch working without it)
+```
+
+### 70.4 车机上那个点不动的「需要确认修改分辨率」
+
+用户给的规则很明确：
+
+```
+Car+ 用默认档位 → 听车机的，用 0x18007 里报的屏幕分辨率
+Car+ 用手动档位 → 坚持它自己那个，并在车机上弹「需要确认修改分辨率」
+```
+
+手动档位时我们只能跟着它走。所以这一轮把「跟着走」做完整：
+
+1. **学到就记下来**：`0x10008` 或 SPS 回的尺寸 ≠ 我们的请求 → `peerOwnFormat`；
+2. **记下来就存进偏好**（`Prefs.peerW/peerH`）：以前只在内存里，进程被杀就得重学，
+   而重学的代价是车机上再弹一次那个**点不动的框**；
+3. **学到新档位后自动重握一次**：车机上那个框出现时，触摸是进不去的，唯一不需要
+   用户点它的办法就是「带着新尺寸再握一次手」。所以学到后 1.8 秒发起一次自动重连 ——
+   这一次**不清记忆**（`reconnectImpl(relearn=false)`），第二次握手的请求正好等于
+   对端想要的尺寸，框不会再出现。每个「用户主动连接」周期只做一次（`autoRelearnLeft`），
+   防止档位抖动时来回重连；
+4. **用户按「开始连接」= 他改过设置** → `relearnSize()` 清掉记忆重新按屏幕试探，
+   如果他改回了默认档位，就能重新拿到原生分辨率。
+
+### 70.5 验收
+
+- `check.sh`：44 kt → **116 classes**，OK。
+- `build-test.sh`：**328 通过 / 0 失败**。`[25]` 改成「默认只发前三个字段」10 条
+  （默认 8 字节、打开后 10 字节且前 8 字节不变）；`[26]` 只验证解析（不再要求回包）；
+  新增 `[27] 对端自有档位` 6 条：默认报 2768 → 记下 1920×1080 后改报它 →
+  `relearnSize()` 回 2768 → `w=0` 当忘掉 → 屏幕未知时也不会把尺寸报成 0。
+- 出包 **VCODE 74**（VNAME 仍 `0.1`），构建 `2026-10-29 18:01`。
+- dex 核验：`needAdapterScreen` / `适配:关` / `适配:开` / `Remembered peer profile` /
+  `re-handshaking once with` 均在。
+
+### 70.6 装机后按这个顺序看
+
+1. **直接点画面**（别改任何设置）。日志里应是 `TOUCH DOWN ... encrypted`，
+   而且手指点下去画面要动。这一条不对，就先别往下看，把日志发回来。
+2. 日志里 `0x18007 plaintext 08d01510f809181e = {1:2768, 2:1272, 3:30}`
+   —— **8 字节、末尾没有 `4801`**，这才是 VCODE 69 的配置。
+3. 去 Car+ 改一次分辨率（手动档位）→ 车机上大概率还会弹一次框（这一次躲不掉），
+   然后应该看到 `The peer has its own profile: re-handshaking once with …`，
+   紧接着自动重连；**第二次连上之后框不该再出现**，画面按对端那档显示。
+4. 之后再断线、重开应用，日志里应有 `Remembered peer profile … from the last run`，
+   即不会再弹框。
+
+## 71. 0.1 之后第二十六轮：调试栏瘦身、方向只剩两档、「开始连接」不再丢掉档位记忆
+
+用户这一轮给了 8 条，其中 6 条是「调试栏里那几颗按钮没用」，1 条是方向档，
+1 条是「关掉 APP 再连又回到自适应分辨率」。
+
+> 新版本切换分辨率会先闪到异常界面，然后再闪一下又正常，不需要点确认分辨率修改界面。
+
+这句先用一句话确认下来：**那是设计中的行为** —— 第一次握手必然要拿屏幕尺寸去撞一次
+Car+，撞上手动档位它会弹「需要确认修改分辨率」，我们随即学到它的尺寸、再握一次手，
+第二次就正常。这一轮只把中间那段等待从 **1.8s 缩到 0.7s**（闪得更短），没有动机制。
+
+### 71.1 关掉 APP 再连又回到自适应：`startConnect()` 清多了
+
+上一轮把学到的「Car+ 自有档位」持久化进 `Prefs.peerW/peerH`，`onCreate` 里也装回去了，
+但 `startConnect()` 仍然调 `lk.relearnSize()` —— 它把这个记忆**清空**。于是：
+
+```
+关掉进程 → 重开 → 点「开始连接」→ 记忆被清 → 又报屏幕原生
+   → Car+ 手动档位弹框「需要确认修改分辨率」→ 再学一次 → 再握一次手
+```
+
+用户看到的就是「关闭 APP 后，重连会恢复自适应分辨率」，以及开头那句「闪一下」。
+
+现在分工写清楚，两个入口不再干同一件事：
+
+| 入口 | 是否忘掉对端档位 | 什么时候用 |
+|---|---|---|
+| 开始连接 | **不**（沿用记忆） | 日常；关掉进程再打开也不丢 |
+| 重连 | 是（`relearnSize()`） | 刚在 Car+ 里改过设置（含改回默认档） |
+| 对端收掉会话 | 不，但补一次自动重握名额 | 在 Car+ 里切分辨率时 |
+
+配套三处：
+
+- **对端这次编出来的正好是我们请求的尺寸**（`notePeerSize` 早退分支）→ 说明它回到了
+  **默认档位**，把记忆清掉，而且**持久化的那一份也清**（`onPeerProfile(0, 0)`）。
+  只清内存的话，下次冷启动又把旧档位装回来；而 Car+ 在默认档位下对任何请求都点头，
+  于是永远停在那个人工档位上 —— 看起来就是「怎么都回不到自适应」。
+- **`onRoundEnd` 补一次重握名额**。切换分辨率时 Car+ 会先收掉会话，新一轮如果撞上
+  手动档位，就靠「学到尺寸后再握一次」把那个点不动的框躲过去；以前名额只有用户按
+  连接/重连时才给，切分辨率这条路上早就用光了。
+- **换方向 = 重新谈一次**（`pickOrientation` 调 `relearnSize()`）。这一条是被写完之后
+  又推翻的：本来我给 `setCarScreen` 加了「记忆里的档位方向与当前方向不一致就不照搬」，
+  想过一下发现那是**死锁**——Car+ 手动档位下不采纳我们的请求，不弹框确认它一帧都不发，
+  于是「用户选了竖屏、Car+ 停在一个横向手动档位」就变成：我们按竖屏报 → 它弹框 →
+  我们学到它的横向档位 → 按方向守卫又不用 → 再报竖屏 → 框永远在，触控也永远死。
+  所以 **跟对端档位必须压过方向偏好**；想按方向重谈，就走「换方向」或「重连」这两条
+  会清记忆的路。日志里会多一句
+  `[peer profile is 1920×1080, other orientation than the setting]`，一眼能看出是谁让的步。
+
+### 71.2 调试栏：删四颗，加一颗
+
+| 按钮 | 处理 | 原因（用户原话 / 现场） |
+|---|---|---|
+| 触摸:密文/明文 | 删 | 「明文会直接无法触摸」—— 9340 只在密文下能点，没有第二选项 |
+| 适配:关/开 | 删 | 「没任何作用」，而且一开就废触控（VCODE 73 实测） |
+| 尺寸:原生/1920 | 删 | 「没啥用」—— 原生这条路 VCODE 74 已经通了 |
+| 返回键 | 删 | 「不生效，没作用」（`0x68008` 在 Car+ 上没有任何反应） |
+| **断开** | **加** | 「断开连接并返回首页」 |
+| 显示:适应/拉伸 | 留 | 唯一一个真的会改变画面的开关 |
+| 解码:M3/本地、重连、测音、要焦点、播报、日志、首页、退出 | 留 | 排障时都用得上 |
+
+三处原来靠按钮改的值现在写死在代码里，注释里指回本文与 `CarlifePlusLink` 的对应段：
+
+```kotlin
+lk.setTouchEncrypt(true)          // 9340 只认密文
+lk.setNeedAdapterScreen(false)    // 第 9 位一开就废触控
+// encodeScreenSize() 不再有 force1080 分支
+```
+
+「断开」走的是首页那颗「停止等待」的同一条路（`stopConnect()`）：撤保活通知、停解码器、
+清画面尺寸、`showPage(PAGE_HOME)`。**不退出进程** —— 想彻底退出还有「退出」。
+
+### 71.3 屏幕方向：「自动」删掉，默认横屏
+
+`Prefs.ORIENT_AUTO` 整个删除。它的毛病不在判断逻辑，而在**时机** —— 要等画面宽高
+才知道朝哪边转，于是投屏页先进去、再转一次，用户看到「先横过去、再竖回来」。
+
+```
+旧：0=自动  1=横屏  2=竖屏     ← 数字是历史存值，不能改
+新：        1=横屏（默认）2=竖屏
+```
+
+`orientation()` 读出来只有两种情况：**是 2 就竖屏，其它一律横屏**。旧版本存过 0
+（自动）的用户自动落到横屏，不需要写迁移代码 —— 这也是为什么常量值保持 1/2 不动。
+
+顺手把首页「手机屏幕」那一行改成直接问 `encodeScreenSize()`：1.45 那套「按上一次投屏的
+横竖关系把宽高翻一下」的启发式在方向已经明确之后就没意义了，留着只会显示一个和设置
+不一致的数字。
+
+### 71.4 验收
+
+- `check.sh`：44 kt → **116 classes**，OK。
+- `build-test.sh`：**330 通过 / 0 失败**（`[27]` 新增两条：对端档位优先于方向档、
+  换方向后重新试探回到屏幕原生）。
+- 出包 **VCODE 75**（VNAME 仍 `0.1`），构建 `2026-10-29 23:28`。
+- dex 核验：`断开` / `横屏` / `竖屏` / `other orientation than the setting` /
+  `dropping the remembered peer profile` 均在；`触摸:明文` / `适配:开` / `尺寸:1920`
+  已消失。
+
+### 71.5 装机后看这几行
+
+1. 打开 → 连一次 → 进投屏。**投屏页应该是横的**（方向档默认横屏）。
+2. 日志 `0x18007 plaintext 08d01510f809181e = {1:2768, 2:1272, 3:30}` —— 横屏时报
+   `长边×短边`（本机屏幕 2772×1272，8 对齐后 2768×1272）；选竖屏则反过来
+   `08f80910d015181e = {1:1272, 2:2768, 3:30}`。
+3. 关掉 APP（划掉最近任务）再打开、再连：日志里应有
+   `Remembered peer profile … from the last run`，**不该**再闪「需要确认修改分辨率」。
+   若确实闪了，说明记忆里那一份是旧的（Car+ 改过）—— 长按调试栏的「重连」让它重新试探
+   （第 72 章：普通重连已经不清记忆了）。
+4. 调试栏只剩：解码 / 显示 / 重连 / 断开 / 测音 / 要焦点 / 播报 / 日志 / 首页 / 退出。
+5. 投屏页点「断开」→ 应立刻回到首页、通知栏那条「投屏中」也一起消失。
+
+## 72. 0.1 之后第二十七轮：「重连」和首页连接合成一条路、日志面板不再跳回顶部
+
+两条都是「上一轮改出来的副作用」，一句话总结：**记忆又被清掉了**、**滚动的时机算错了**。
+
+> 1、调试界面点重连，会跟首页连接不一样，又会跟之前一样，强制变成手机分辨率了
+> 2、日志界面，有新日志到达在最底下，但界面会跳到最上面，看不到新日志
+
+### 72.1 调试栏的「重连」为什么和首页连的不一样
+
+上一轮（第 71 章）把两个入口写成了**两个不同口径**：
+
+```kotlin
+startConnect()  → syncEncodeSize()            // 沿用记忆里的对端档位
+reconnect()     → reconnectImpl(true)
+                  └─ lk.relearnSize()         // 把记忆清掉，重新按屏幕谈
+```
+
+`relearnSize()` 清的正是「Car+ 自有档位」（持久化的 `Prefs.peerW/peerH` 也一起清）。
+记忆一空，下一次握手报的就是**手机屏幕原生尺寸**，而 Car+ 在手动档位下不采纳这个请求 ——
+于是车机上闪一下「需要确认修改分辨率」，分辨率被拉回手机那块屏。用户看到的现象就是
+「调试界面点重连，强制变成手机分辨率」。
+
+当初给「重连」清记忆的理由是「用户按重连大概意味着他刚在 Car+ 里动过设置」。
+这个假设代价太大：**日常的重连（出问题想重来一次）远多于改设置**，而每次重连都要
+重新撞一次档位。所以这一轮把口径合并：
+
+| 入口 | 是否忘掉对端档位 | 什么时候用 |
+|---|---|---|
+| 开始连接 | 不（沿用记忆） | 日常 |
+| **重连**（调试栏 / 状态栏通知 / 自动重连） | **不**（沿用记忆） | 日常；出问题重来一次 |
+| **长按**「重连」（调试栏） | 是 → `relearnSize()` | 刚在 Car+ 里改过分辨率（含改回默认档） |
+| 换屏幕方向（设置页） | 是 → `relearnSize()` | 换方向本来就换一套尺寸 |
+
+`reconnectImpl(relearn)` 的形参保留着，但**所有正常入口都传 false**，只有长按这一条传
+true。不加第五颗按钮 —— 这一栏已经删过四颗「偶尔有用」的按钮（第 71 章），而长按不会误触：
+
+```kotlin
+val rb = smallButton("重连") { reconnect() }
+rb.setOnLongClickListener {
+    hint("忘记对端档位，按屏幕尺寸重新协商一次分辨率…")
+    reconnect(relearn = true)
+    true
+}
+```
+
+顺手把 `autoRelearnLeft = 1` 从 `if (relearn)` 里挪出来：**无论清不清记忆**，这一轮都可能
+学到对端的新档位（比如用户把手动档从 A 换到 B），学到之后得有名额去「重握一次」，
+否则车机上那个点不动的确认框就留在那儿了。
+
+### 72.2 日志面板：滚动时机算错了，然后被自己的判断锁死在顶部
+
+`refreshLog()` 每秒跑一次。旧代码：
+
+```kotlin
+val follow = scrollDown || !sv.canScrollVertically(1)   // 换文本之前算 —— 这一步是对的
+val keep = sv.scrollY
+lt.text = text                                          // ← 换了文本，新高度还没量出来
+sv.post { if (follow) sv.fullScroll(FOCUS_DOWN) else sv.scrollTo(0, keep) }
+```
+
+问题就出在那个 `sv.post`：它跑在**下一次布局之前**。面板第一次打开时，TextView 的旧高度
+还是 0，`fullScroll(FOCUS_DOWN)` 于是把 scrollY 滚到 **0**；等布局把内容撑高，scrollY
+还停在 0 —— 屏幕上就是「新日志在最底下，界面停在最上面」。
+
+更坏的是它**会自己锁死**：从这一刻起 `canScrollVertically(1)` 恒为 true，
+下一轮 `follow` 就永远算成「用户正在往上翻着看」，再也不会跟到底。所以这个 bug 一旦
+出现就是永久的，只有重新开关面板才会好（而重新打开又立刻踩同一个坑）。
+
+修法：**把滚动挂到「这次文本换完之后的那一次布局落定」**
+
+```kotlin
+val fix = object : View.OnLayoutChangeListener { ... 滚到 follow ? 底 : keep ... }
+lt.addOnLayoutChangeListener(fix)        // 布局完成 → 用新高度算，滚对
+lt.postDelayed({ ...同一件事... }, 50)    // 兜底：文本高度恰好没变时布局不会来
+```
+
+两个名额用 `logScrollFix === fix` 互斥，谁先跑谁干活，晚到的什么都不做；
+下一次换文本前先把上一个监听摘掉（`removeOnLayoutChangeListener`），不会越叠越多。
+
+### 72.3 验收
+
+- `check.sh`：44 kt → **117 classes**，OK。
+- `build-test.sh`：**330 通过 / 0 失败**（两条都是 UI 时序，纯逻辑自测覆盖不到）。
+- 出包 **VCODE 76**（VNAME 仍 `0.1`），构建 `2026-10-29 23:55`。
+- dex 核验：`Reconnect keeps the learned peer profile`、`Re-probing the encoder size`、
+  `忘记对端档位` 均在；旧串 `Auto-reconnect keeps the learned peer profile` 已消失。
+
+### 72.4 装机后看这几处
+
+1. 连上之后进投屏，**点调试栏那颗「重连」**：画面重新起来后分辨率应与重连前一致
+   （手动档位下仍是 Car+ 那个档），不再变成手机那块屏、也不再闪确认框。
+   日志里应有 `Reconnect keeps the learned peer profile ...`。
+2. 状态栏通知上的「重连」同理（走的是同一个方法）。
+3. **长按**「重连」才会看到 `Re-probing the encoder size: forgetting the peer's own profile ...` ——
+   这一条会真的按屏幕重新谈一次，车机上可能闪一次确认框，属于预期。
+4. 打开日志面板，让它一直挂着：新行出现时**跟着往下滚**；手指往上翻之后停在原处
+   （不会再被拽回底部，也不会跳回顶部）。
+
+## 73. 0.1 之后第二十八轮：把「按屏幕尺寸协商」这个选择放回界面上
+
+> 现在又有一个问题，用户更改到其他分辨率的话，屏幕分辨率的选项又没了，切不回来。
+
+这是第 72 章修「重连别清记忆」时留下的另一半账单：**记忆一旦学成，就没有常态可见的
+退出路径了**。能清掉它的只剩两个动作 —— 长按调试栏「重连」、在设置里把方向重选一次 ——
+两个都是「用户得先知道有这么件事」的隐藏入口。于是「跟随 Car+ 档位」变成了单向门：
+进去容易（自动学），出来只能靠猜。
+
+### 73.1 入口：首页「手机屏幕」那一行
+
+不新增行、不新增按钮（这一栏和设置页都已经被删怕了），直接把首页「屏 幕」卡片里的
+**「手机屏幕」行做成可点**（右侧加 `›`，就是全站列表行同一个可点的样子）：
+
+```
+屏 幕
+  投屏画面        1920×1080 · 16:9
+  手机屏幕        2768×1272 · 2.18:1        ›   ← 点这里
+```
+
+点开是一个两选一的下拉框，**当前处在哪一项**由「记忆里有没有对端档位」决定：
+
+| 选项 | 选中它会发生什么 |
+|---|---|
+| 按屏幕尺寸协商（2768×1272） | 忘掉学到的对端档位（内存 + `Prefs.peerW/peerH`），把屏幕尺寸重新写进 `0x18007`；**正连着就立刻重谈一次**（走 `reconnect(relearn = true)`，和长按重连同一条路） |
+| 跟随 Car+ 档位（1920×1080） | 只是把当前记着的值念给用户听。跟随是**学来的结果**，不是开关 —— 见下 |
+
+### 73.2 为什么「跟随 Car+」不能做成常驻开关
+
+因为 Car+ 在**手动档位**下不采纳我们的请求：不弹框确认，它一帧都不发，而那个「需要确认
+修改分辨率」的框我们点不动（第 70 章那条死锁）。所以「按屏幕尺寸」只能是**试一次** ——
+试完由对端告诉我们它是哪种档位：
+
+```
+选「按屏幕尺寸协商」
+  ├─ Car+ 是默认档 → 它采纳屏幕尺寸 → notePeerSize 早退，记忆清空 → 一直按屏幕
+  └─ Car+ 是手动档 → 它不采纳 → 我们学到它的尺寸 → 自动重握一次 → 又回到「跟随 Car+」
+```
+
+也正是这个原因，界面上给的那句提示是「若 Car+ 仍是手动档位，它会退回自己那一档，属正常」。
+真正的「切回屏幕分辨率」动作发生在 **Car+ 那边**：只要在 Car+ 里把手动档改回默认，
+再点一次这一行，就永久回到屏幕尺寸了。
+
+### 73.3 代码
+
+- `CarlifePlusLink.peerProfile()`（新）：返回记忆的**副本**，没有就是 `{0, 0}`。
+  界面层拿它判断下拉框哪一项是当前值；给副本是为了外面怎么改都不影响 `peerOwnFormat`。
+- `HomeScreen.Actions.onPickResolution(anchor)`（新）：`screenResRow` 从
+  `Ui.row(..., chevron = false, click = null)` 改成 `chevron = true` + 这个回调。
+- `DbgActivity.pickResolution(anchor)`（新）：拼两项文案、按 `peerProfile()` 定当前值，
+  选「按屏幕」时 `relearnSize()` → `syncEncodeSize()` →（正连着）`reconnect(relearn = true)`。
+
+### 73.4 验收
+
+- `check.sh`：44 kt → **117 classes**，OK。
+- `build-test.sh`：**334 通过 / 0 失败**（`[27]` 新增 4 条：没学到时 `peerProfile` 是 0×0、
+  学到后念得出、返回的是副本、选「按屏幕」后清空）。
+- 出包 **VCODE 77**（VNAME 仍 `0.1`），构建 `2026-10-30 00:17`。
+- dex 核验：`按屏幕尺寸协商` / `跟随 Car+ 档位` / `Resolution source -> screen` 均在。
+
+### 73.5 装机后这样验
+
+1. 先在 Car+ 里把分辨率改成某个手动档位 → 连一次 → 我们学到它（日志
+   `Peer encodes … Car+ has its own resolution profile`）。
+2. 首页「手机屏幕」那一行右侧应出现 `›`；点开，勾选在「跟随 Car+ 档位」上。
+3. 在 Car+ 里把分辨率改回**默认** → 再点这一行 → 选「按屏幕尺寸协商（2768×1272）」。
+4. 应看到：日志 `Resolution source -> screen …, forgot the peer profile …` →
+   `Re-probing the encoder size` → 重连后 `0x18007 plaintext 08d01510f809181e`，
+   画面按 2768×1272 上屏，日志里不再出现 `Car+ has its own resolution profile`。
+5. 若第 3 步之后 Car+ 仍弹「需要确认修改分辨率」并退回自己那一档，说明它还在手动档位 ——
+   这是对端的选择，不是我们的记忆没清（日志里那一行 `Resolution source -> screen` 就是证据）。
+
+## 74. 0.1 之后第二十九轮：帧率提示改成「检测到才弹」
+
+> 20/30帧的提示也通过检测来提示，而不是直接提示。
+
+分辨率提示一直是「比过比例、差 3% 以上才弹」，帧率提示却从 1.31 起变成了
+**每次连上无条件弹一次**（当时的理由：判据太严导致它从不出现，用户根本不知道
+Car+ 里有帧率设置项）。代价是 60 帧的用户每次连上都挨一次劝 —— 这条这一轮改回去。
+
+### 74.1 判据：只认握手协商出来的帧率
+
+```
+f = 0x10008 的 field 3（videoFormat()[2]）
+  f <= 1    → 不提示（0 = 还没有值；1 = 对端没报，parseVideoFormat 的 max(1, …) 兜底）
+  2..59     → 提示「投屏只有 f 帧」+ 去 Car+ 改成 60 的路径
+  f >= 60   → 不提示
+```
+
+`f <= 1` 这一条是**必须留的**：`parseVideoFormat()` 里 `max(1, out[3])` 会把「对端没报
+帧率」兜成 1，1.30 那版就是照着这个 1 弹了一句「投屏只有 1 帧」—— 用户看了只会觉得
+这个应用在胡说（见 28.3）。现在 1 和 0 一样按「不知道」处理。
+
+**为什么不用实测 fps**：要连跑好几秒才稳，静止画面下编码端本来就不发帧，专门误报
+（27.5 记过同一条）。实测值仍然每秒算，只写进日志：
+
+```
+Frame-rate hint skipped: negotiated 60 fps, measured 58 fps - 帧率够用，不提示
+Frame-rate hint: negotiated 30 fps (measured 29 fps) - low, telling the user where to raise it
+```
+
+### 74.2 顺手修掉一个会「永久吞掉提示」的时序
+
+协商格式（`0x10008`）比首帧晚一点点到。以前 `maybeWarnFps()` 在首帧后 1.6s 跑，
+若那一刻 `videoFormat()` 还是 null，它会拿 `f = 0` 判成「不用提示」并把 `saidFpsWarn`
+置上 —— 这一轮就再也不会提示了（30 帧的用户也等不到）。现在：
+
+```kotlin
+val fmt = link?.videoFormat()
+if (fmt == null) {                      // 还不知道，先别下结论
+    if (fpsProbeTries < 4) { fpsProbeTries++; ui.postDelayed({ maybeWarnFps() }, 1200) }
+    return                              // 注意：不置 saidFpsWarn
+}
+```
+
+`fpsProbeTries` 在 `resetStream()` 里跟着 `saidFpsWarn` 一起归零，重连/新一轮都重新数。
+
+### 74.3 判据抽成纯逻辑，锁进自测
+
+`FpsHint`（新文件，`object` + `@JvmStatic`，已加进 `build-test.sh` 的 `LOGIC`）：
+
+```kotlin
+FpsHint.decision(f)  → SKIP_UNKNOWN / SKIP_ENOUGH / WARN
+FpsHint.describe(d)  → 日志里那句中文说明
+```
+
+这条判据前后改过三次，每次栽的都不是文案而是「什么才算检测到」，所以这一轮不再靠
+注释记着，而是让自测盯着它。
+
+### 74.4 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**343 通过 / 0 失败**（新增 `[28]` 九条：60/120 不弹、1 与 0 与负数
+  不弹、20/30/59 弹、三种结论都有说明文案）。
+- 出包 **VCODE 78**（VNAME 仍 `0.1`），构建 `2026-10-30 01:32`。
+- dex 核验：`Frame-rate hint skipped: negotiated`、`帧率不足，提示用户去 Car+ 改` 均在；
+  旧串 `投屏帧率建议` 已消失（只剩「投屏只有 N 帧」一种标题）。
+
+### 74.5 装机后这样验
+
+1. Car+ 帧率是 60 时连上 → **不该再弹**帧率提示；日志里有一行
+   `Frame-rate hint skipped: negotiated 60 fps …`。
+2. Car+ 里把帧率改成 30 → 重连 → 进投屏约 1~2 秒后弹「投屏只有 30 帧」，
+   正文里路径是「设置 → 显示设置 → 帧率设置」。
+3. 设置里关掉「帧率不足提示」→ 30 帧也不再弹（日志 `the user turned it off`）。
+
+## 75. 0.1 之后第三十轮：帧率判据改成「实测峰值优先」、日志面板跳顶的真凶抓到了
+
+> 判断条件太苛刻了，出画面一小段时间内，只要有超过30帧的画面，就认为已经设置为60帧。
+> 另外，日志刷新还是有问题，新日志到达之后，界面还是会直接跳到最上面。
+> 改成本身在最底的话，就跟随日志持续显示；不在底的话，就不动。
+
+### 75.1 帧率提示：先看实测，再参考协商值
+
+VCODE 78 把判据收到「只认协商帧率」之后，出现了新的误报：**协商报 30、画面其实很顺**
+（对端手上是 60 帧档，只是握手回包里那个 field 3 写着 30）—— 提示照弹。用户的判断标准
+比我们宽松：他只看画面。
+
+```
+fps = 出画面后 3 秒观察窗口内实测到的最高帧率（每 500ms 采一次，只留峰值）
+  峰值 > 30   → 认定对端配的是 60 帧档，不提示（哪怕协商说 20/30/没报）
+  峰值 <= 30  → 回头看协商值：<= 1 不提示（没报）、2..59 提示、>= 60 不提示
+```
+
+**关键在「峰值」，不是在「峰值低就说明卡」**：静止画面下编码端本来就不发帧，测到 5 帧
+说明不了任何问题（见 27.5）。所以这条证据是**单向的** —— 高过 30 一定
+不提示；没高过才轮到协商值说话。窗口 3 秒是因为解码器从「刚起来」到满帧就要一两秒，
+太早下结论正好把 60 帧档判成 30 帧（V78 的用户抱怨就是这个）。
+
+判据本体在 `FpsHint.decision(negotiated, measuredPeak)`，四种结论：
+`SKIP_UNKNOWN` / `SKIP_ENOUGH` / `SKIP_MEASURED` / `WARN`，`describe()` 给日志一句话。
+
+### 75.2 日志跳顶：不是滚动时机，是 TextView 自己在滚
+
+VCODE 76 认定了「滚动时机算错」（用 `sv.post` 跑在布局之前），改完用户仍然报同样的现象 ——
+说明**那次不是主因**。真正的原因在面板构建那一行：
+
+```kotlin
+lt.setTextIsSelectable(true)      // ← 真凶
+```
+
+`setTextIsSelectable(true)` 会把这个 TextView 变成带 `Editor` 的可聚焦控件。每次
+`setText()` 之后，它自己会调 `bringPointIntoView` 把「选择起点」带进可见区 ——
+而新文本的选择起点永远是**第 0 个字**。这个请求一路走到外层 `ScrollView` 的
+`requestChildRectangleOnScreen`，结果就是**滚到顶部**。
+
+它最阴的地方是**发生在我们的滚动之后**：`OnLayoutChangeListener` 里刚把视图滚到底，
+TextView 接着把光标带进视野，把 scrollY 归零。所以只调「滚动的时机」永远按不住。
+这一行删除，改用头上的「复制」按钮（整段一次拿走）。
+
+### 75.3 顺手把滚动的三处判据也收紧
+
+| 位置 | 旧 | 新 |
+|---|---|---|
+| 是否贴底 | `!sv.canScrollVertically(1)`（离底 1px 就答「没贴底」→ 永不跟随） | `scrollY >= maxScroll - 8dp`，[logAtBottom] |
+| 滚到底的方式 | `fullScroll(FOCUS_DOWN)`（也走 `requestChildRectangleOnScreen`） | 自己按 `child.height + margins - sv.height` 算目标再 `scrollTo` |
+| 事后确认 | 无 | 100ms 后再看一眼：若「本来要跟随、用户这几百毫秒没自己滚、当前不在底部」→ 纠回底部（日志留一行 `Log panel drifted to …`） |
+
+「用户自己滚过」用滚动监听 + 120ms 时间窗区分（我们自己的 `scrollTo` 也走监听，得排除）。
+这样「往上翻着看的时候被拽回底部」的老毛病不会回来。
+
+### 75.4 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**350 通过 / 0 失败**（`[28]` 扩到 16 条：协商 30 但峰值 45 → 不提示、
+  峰值正好 30 → 仍提示、峰值 31 → 不提示、峰值低于协商值不反向判……）。
+- 出包 **VCODE 79**（VNAME 仍 `0.1`）。
+- dex 核验：`实测画面超过 30 帧`、`Log panel drifted to` 均在；`setTextIsSelectable` 已不再调用。
+
+### 75.5 装机后这样验
+
+1. Car+ 手上是 60 帧档但协商值报 30 的情况：进投屏后**不该再弹**帧率提示，
+   日志 `Frame-rate hint skipped: negotiated 30 fps, measured peak 5x fps - 实测画面超过 30 帧…`。
+2. Car+ 真的设成 30 帧：进投屏约 3~5 秒后弹「投屏只有 30 帧」（观察窗口走完才判）。
+3. 日志面板一直挂着：新行出现时跟着往下滚，**不再跳回顶部**；
+   手指往上翻之后停在原处，新行进来也不动；翻回底部又恢复跟随。
+4. 长按日志文本不再能选中（这是 75.2 的代价），复制用头上的「复制」按钮。
+
+## 76. 0.1 之后第三十一轮：帧率提示说清 20 / 30 档、分辨率来源挪到「投屏画面」
+
+> 还有可能是20帧，区分20/30。
+> 另外，将手机屏幕那两个选项放到投屏画面那里去。
+
+### 76.1 提示里那个数字：改成「档位」而不是协商值
+
+Car+ 的帧率设置是 **20 / 30 / 60** 三档。VCODE 79 的提示标题写的是协商值（`0x10008`
+的 field 3），而协商值恰恰是最不可信的那个数 —— 上一轮用户报的「协商报 30、画面按 60
+在跑」就是证明；反过来它同样可能报 30 而实际是 20 帧档。
+
+所以新增 `FpsHint.tier(negotiated, measuredPeak)`，**实测优先，协商值只在完全测不到时兜底**：
+
+```
+实测峰值 > 30        → 60 帧档
+实测峰值 25..30      → 30 帧档
+实测峰值 1..24       → 20 帧档
+实测峰值 = 0（静止）  → 退回协商值，按同一口径分（> 24 → 30，2..24 → 20，<= 1 → 不知道）
+```
+
+分界选 **24**：20 帧档跑不到 25，30 帧档偶尔掉到 25 也不会被误归到 20。提示文案变成
+「投屏只有 20 帧」/「投屏只有 30 帧」，正文里的数字跟着走，`Prefs.lastFps` 也存档位。
+
+判据本身（弹不弹）没变：峰值 > 30 不弹、协商 ≥ 60 不弹、协商没报不弹、其余才弹。
+`tier` 只决定「弹的时候说几帧」。
+
+### 76.2 分辨率来源：从「手机屏幕」行挪到「投屏画面」行
+
+```
+屏 幕
+  投屏画面      1920×1080 · 16:9      ›   ← 点这里：按屏幕尺寸协商 / 跟随 Car+ 档位
+  手机屏幕      2768×1272 · 2.18:1
+```
+
+VCODE 77 先挂在了「手机屏幕」那一行（当时只想找个常态可见的地方）。这个选择实际决定的是
+**我们向 Car+ 声明哪个编码尺寸**，落点就是那块投屏画面，所以挪到「投屏画面」行更贴题。
+「手机屏幕」行退回纯展示（无 `›`、不可点）。
+
+下拉框内容、当前值判定、选完之后的动作全都没变（仍走 `pickResolution`）：
+选「按屏幕尺寸协商」= `relearnSize()` + 同步 `0x18007` +（正连着）立刻重谈一次。
+
+### 76.3 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**361 通过 / 0 失败**（`[28]` 扩到 27 条，新增 11 条档位判定：
+  20/20→20、30/30→30、30/18→20、20/28→30、峰值 24→20、25→30、45→60、
+  没测到时退回协商值 60/30/20、都没有→不知道）。
+- 出包 **VCODE 80**（VNAME 仍 `0.1`）。
+
+### 76.4 装机后这样验
+
+1. Car+ 设成 **20 帧** → 进投屏约 3~5 秒后弹「投屏只有 **20** 帧」。
+2. Car+ 设成 **30 帧** → 弹「投屏只有 **30** 帧」。
+3. Car+ 设成 60 帧 → 不弹（日志 `measured peak 5x fps - 实测画面超过 30 帧`）。
+4. 首页「投屏画面」那一行右侧有 `›`，「手机屏幕」行没有；点「投屏画面」能选
+   「按屏幕尺寸协商 / 跟随 Car+ 档位」，选完行为与 VCODE 77 一致。
+
+## 77. 0.1 之后第三十二轮：「跟随车联设定」改名、并且真的能选回去
+
+> 跟随Car+档位改一下，改成跟随车联设定。还有解决一点根据屏幕协商就显示还没学到的问题，
+> 本身已经记住一个了。
+
+### 77.1 改名
+
+界面上把「跟随 Car+ 档位」改成 **「跟随车联设定」**（下拉项、提示语、注释一起改）。
+日志里的 `Car+` 保留 —— 那是给排障看的具体对端名字，不是给用户读的。
+
+### 77.2 「还没学到」为什么会冒出来
+
+`relearnSize()` 以前把持久化的 `peerW / peerH` **一起删掉**。而它是「按屏幕尺寸协商」
+这条路的入口，于是：
+
+```
+用户在跟着 1920×1080（已持久化）
+  → 点「投屏画面」选「按屏幕尺寸协商」
+      → relearnSize() 清内存 + 清偏好
+  → 再点开同一个下拉框
+      → 「跟随车联设定（还没学到）」   ← 明明上一秒还在跟着它
+```
+
+这不只是显示难看：**记忆一删，「跟随」这条路就没有目标了**，用户想切回去只能指望
+Car+ 再弹一次确认框让我们重新学一遍。
+
+### 77.3 把「记住的档位」和「当前是否在用它」拆开
+
+| 存什么 | 含义 | 什么时候变 |
+|---|---|---|
+| `Prefs.peerW / peerH` | 最近学到的对车联档位（**历史值，只被新值覆盖**） | 学到新档位时写 |
+| `Prefs.peerActive` | 当前是否拿它去协商 | 学到 / 用户手动选「跟随」= true；「按屏幕」= false |
+
+- `setPeerProfile(w, h)`：w/h > 0 → 存两个值 + `active = true`；`w = 0` → **只**把
+  `active` 置 false，尺寸留着（原来是连尺寸一起删）。
+- `CarlifePlusLink.relearnSize()`：仍然清内存里的 `peerOwnFormat`，但回调语义变成
+  「停止跟随」而不是「忘掉」；而且**无条件**回调 —— 持久化的那份可能和内存不一致
+  （进程刚重建），漏这一次就会残留 `active = true`，下次开进程又把旧档位装回去。
+- 启动装载（`onCreate`）：`peerW/H > 0 && peerActive()` 才装进链路。
+
+### 77.4 下拉框现在是个真的双向开关
+
+```
+按屏幕尺寸协商（2768×1272）      ← 选它：停止跟随，重新报屏幕（正连着立刻重谈）
+跟随车联设定（1920×1080）        ← 选它：把这对尺寸重新装进链路并按它重谈一次
+```
+
+- 第二项的数字取自 `Prefs.peerW/H`（历史值），所以「按屏幕」之后**仍然显示 1920×1080**，
+  不再是「还没学到」；真的一次都没学过时才显示「还没学到」。
+- 勾选在哪一项看 `link.peerProfile()`（内存里当前生效的那一对）。
+- 选「跟随」会 `setPeerProfile` → `syncEncodeSize()` →（正连着）`reconnect()`，
+  重连走的是**不清记忆**的那条路 —— 正是要带着这个尺寸再谈一次。
+
+### 77.5 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**364 通过 / 0 失败**（`[27]` 加 3 条：选「按屏幕」后报的是屏幕尺寸、
+  选回去后 `peerProfile` 与 `0x18007` 又都是 1920×1080）。
+- 出包 **VCODE 81**（VNAME 仍 `0.1`）。
+- dex 核验：`跟随车联设定` 在、旧串 `跟随 Car+ 档位` 已消失。
+
+### 77.6 装机后这样验
+
+1. 先连一次让 app 学到档位（例如 1920×1080）→ 首页「投屏画面」点开，
+   第二项应写着「跟随车联设定（1920×1080）」，且勾在它上面。
+2. 选「按屏幕尺寸协商」→ 画面重谈成屏幕尺寸；**再点开**，第二项仍然是
+   「跟随车联设定（1920×1080）」（不再是「还没学到」）。
+3. 选回「跟随车联设定（1920×1080）」→ 日志 `Resolution source -> peer profile 1920x1080,
+   back from the screen size`，画面按它重谈。
+
+## 78. 0.1 之后第三十三轮：对齐只求偶数、版本名带上构建号
+
+> 分辨率对齐到偶数即可。
+> 版本号改为0.1.0.xx，xx为VCODE。
+
+### 78.1 对齐粒度 8 → 2（`EncodeSize.ALIGN`）
+
+这条在 8 和 2 之间来回走过两趟，账目重列一遍：
+
+| 版本 | 粒度 | 现场 |
+|---|---|---|
+| VCODE 69 | 8 | 报 2768×1272 → 画面全 |
+| VCODE 70 | 2 | 改成 2，理由「8 没有规范依据」 |
+| VCODE 72 | 2 | 报 2772×1272 → 用户报「显示不全 + 过渡画面被拉伸」 |
+| VCODE 73 | 8 | 按「8 才不缺列」回滚 |
+| **VCODE 82** | **2** | 用户要求「对齐到偶数即可」 |
+
+VCODE 72 那次的归因（「多出来的 4 列是引擎没打算给我们的区域」）**一直只是推断**，
+没有独立证据；而 8 对齐确确实实会白丢最多 6 个像素。唯一有规范依据的下限是
+YUV 4:2:0 的**偶数对齐**，所以这一轮按用户要求收在 2：
+
+```
+snap(2772, 1272) → 2772×1272   本来就是偶数，一个像素不丢（VCODE 73~81 是 2768）
+snap(1272, 2772) → 1272×2772   竖屏同理
+snap(2773, 1273) → 2772×1272   只有奇数才少 1 列
+```
+
+**留下的观察点**：若再出现「画面显示不全 / 过渡画面被拉伸」，先看日志里
+`0x18007 plaintext …` 报的值和 `Peer video format …`（SPS）回的值是不是同一个数 ——
+是的话说明对端采纳了 2772，问题不在我们报的尺寸；不是的话再考虑回 8。
+
+### 78.2 版本名：`0.1.0.<VCODE>`
+
+`build.sh` 里 `VNAME` 不再手写，直接由 `VCODE` 派生：
+
+```bash
+VCODE=82
+VNAME="0.1.0.$VCODE"      # → 0.1.0.82
+```
+
+- `versionName` / `Ver.VERSION`（关于页 + 启动日志）/ 包名文件名 `CarLinkMonitor-0.1.0.82.apk`
+  三处同源，**装机后一眼能确认是哪一版**，不用再比对构建时刻。
+- 以后只改 `VCODE` 一行；`VCODE` 仍然是 versionCode，必须单调递增，否则覆盖安装会失败。
+- 顺带说明：`CarLinkMonitor-0.1.apk` 这个文件名到此为止，新包一律带四段版本号，
+  根目录里旧的 `0.1` 可以删。
+
+### 78.3 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**365 通过 / 0 失败**（对齐相关的断言全部改成偶数口径：
+  2772 原样保留、2773→2772、`ALIGN == 2`、`fit(2760,1256)` 不动 8 的倍数）。
+- 出包 **VCODE 82 / VNAME 0.1.0.82**，`aapt2 dump badging` 回读：
+  `versionCode='82' versionName='0.1.0.82'`、`application-label:'车联小屏'`。
+
+### 78.4 装机后这样验
+
+1. 安装页/关于页应显示 **0.1.0.82**。
+2. 进投屏，日志里 `Encoder size for 0x18007: 2772x1272 (even-aligned, …)`、
+   `0x18007 plaintext 08 d4 15 10 f8 09 18 1e`（2772 的 varint 是 `d4 15`）。
+3. 画面四边是否仍然完整 —— 这是这一轮唯一要盯的东西（对齐从 8 放宽到 2）。
+
+## 79. 0.1 之后第三十四轮：CarLinkMini 的痕迹全部改成 CarLinkMonitor
+
+> 将CarLinkMini的痕迹同步修改为CarLinkMonitor
+
+`CarLinkMini` 是 1.29 那个包的名字（`CarLinkMini-1.29-0902.apk`），后来改名成
+CarLinkMonitor，代码里的类名、包名、图标名都跟着换了，但有五处**字符串**留了下来 ——
+它们不影响功能，所以几轮都没被发现，直到在导出目录里一眼看到它。
+
+### 79.1 改了哪五处
+
+| 位置 | 旧 | 新 | 用户会在哪儿看到 |
+|---|---|---|---|
+| `DbgActivity.saveZip` 的下载子目录 | `下载/CarLinkMini/` | `下载/CarLinkMonitor/` | 文件管理器「下载」里的文件夹名 |
+| 导出提示文案 | `下载/CarLinkMini/xxx.zip` | `下载/CarLinkMonitor/xxx.zip` | 导出成功后的 toast / 提示 |
+| `LogPack.zipName` 前缀 | `carlink-logs-…zip` | `carlinkmonitor-logs-…zip` | 导出的 zip 文件名 |
+| `AppLog.TAG` | `CarLinkMini` | `CarLinkMonitor` | `adb logcat -s CarLinkMonitor` |
+| `CarlifePlusLink.RECEIVER_ID` | `carlink-mini-receiver` | `carlinkmonitor-receiver` | 0x18027 的通道名（Car+ 侧看到的标识） |
+
+前四处纯粹是「名字没跟上改名」。第五处是协议里 `0x18027` 的 field 1（通道名）：
+对端只校验「非空且 ≤ 1024 字节」，不解析内容，跟 `RECEIVER_NAME = "车联小屏"` 同一类。
+换成新名字只是让 Car+ 那边显示一致的标识，不改变任何字节结构。
+
+### 79.2 两处**故意没动**的地方
+
+- **`build/` 下的旧产物**：`build/_old/` 是历史 class/dex 的快照，改它们没有意义。
+- **已经导出过的日志**：`下载/CarLinkMini/` 里那份是旧包留下的真实记录，
+  重命名会让人误以为它是新包导出的。新包只往 `下载/CarLinkMonitor/` 写，
+  旧目录可以自己删。
+
+### 79.3 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**365 通过 / 0 失败**（自测里那条 zip 名正则同步改成
+  `carlinkmonitor-logs-\d{8}-\d{6}\.zip`）。
+- 全工程搜 `CarLinkMini` / `carlink-mini`（排除 `build/`）**零命中**。
+- 出包 **0.1.0.83**。
+
+### 79.4 装机后这样验
+
+1. 调试 → 日志 → 导出：提示应是 `已导出 下载/CarLinkMonitor/carlinkmonitor-logs-<时间>.zip`。
+2. 文件管理器进「下载」：新目录叫 `CarLinkMonitor`，旧的 `CarLinkMini` 里只有老文件。
+3. `adb logcat -s CarLinkMonitor` 能看到日志（用旧 TAG 名就抓不到了）。
+
+## 80. 0.1.0（第三十五轮）：换主题留在当前页 + 交叉淡出、解码方式改名、版本号回到 0.1.0
+
+> 更换主题后，会跳回首页，保持在当前页面即可，同时加入主题切换动画。
+> 去掉解码方式中，本地解码跟media3解码括号中的说明，media3改为Media3解码。
+> 版本号改为0.1.0，从0.1.0开始迭代。
+
+### 80.1 「换主题跳回首页」不是切页逻辑的错，是**宽度还没量出来**
+
+上一轮的 `applyThemeMode()` 是这么收尾的：
+
+```kotlin
+rebuildUi()                 // 内部：buildUi() → showPage(PAGE_HOME)
+showPage(PAGE_SETTINGS)     // 补回设置页
+```
+
+看着没毛病，但 `showPage(PAGE_SETTINGS)` 执行的那一刻，**新建的 Pager 还没被量过**
+（`width == 0`）。`Pager.setPage()` 里是：
+
+```kotlin
+scrollTo(t * width, 0)      // t=1, width=0 → scrollTo(0, 0)
+```
+
+于是内部页码记的是「设置」，`scrollX` 却还是 0 —— 而 `scrollX == 0` 就是首页那一屏。
+用户看到的就是「换个主题，人被打回首页」。同理，系统深浅色切换那条路
+（`onConfigurationChanged` → `rebuildUi(); showPage(page)`）也是坏的：`page` 在
+`buildUi()` 里已经被改成首页了，那次「补」等于补了个首页。
+
+修法是把「留在哪一页」这件事交给 `rebuildUi` 自己：
+
+```kotlin
+private fun rebuildUi(fade: Boolean = false) {
+    val keep = page                      // ① 重建之前先记下当前页
+    ...
+    buildUi()                            // ② 内部仍会落首页（首次启动要的）
+    if (keep != PAGE_HOME) {
+        showPage(keep)                   // ③ 立刻把状态摆回去（底栏、可见性、系统栏）
+        root?.post { if (page == keep) showPage(keep) }          // ④ 布局给出宽度后
+        root?.postDelayed({ if (page == keep) showPage(keep) }, 60)  // ⑤ 兜底一次
+    }
+}
+```
+
+第 ③ 步管「状态」，第 ④⑤ 步管「`scrollX` 真正落到那一页」——分开做才稳，因为
+`showPage` 里还有 `syncSystemBars / applyOrientation / applyDebugVisibility` 这些
+不看宽度的动作。`page == keep` 那个判断是防用户在这几十毫秒里自己划走了。
+
+### 80.2 主题切换动画：把旧界面拍成一张图，压在新界面上面淡走
+
+颜色是**构造 View 时读走**的，所以换色板只能重建整个视图树 —— 这是设计决定的，
+做不了「逐 View 渐变色」那种过渡。能做的、也是最省事的：**交叉淡出**。
+
+```kotlin
+val snap = snapshot()        // 重建之前：root.draw(Canvas(bitmap))
+buildUi()                    // 重建（新色板）
+fadeOutSnapshot(snap)        // 旧图铺满 root，alpha 1 → 0，260ms
+```
+
+- 曲线用 `PathInterpolator(0.2f, 0f, 0f, 1f)`（M3 标准缓动），时长 260ms 和底栏翻页
+  一致 —— 同一个界面里两个大动作同一条节奏，看着才是一套动效。
+- 快照画不出来（宽高为 0、`Bitmap.createBitmap` 失败）就返回 null，退化成「直接换色」，
+  不影响功能。
+- **SurfaceView 的内容不在软件画布里**，所以投屏页上这张快照是黑的。但换主题只发生在
+  首页 / 设置页（那两页投屏层是 `GONE`），系统深浅色切换时若正停在投屏页，
+  淡出的就是一块黑 → 也不难看。
+- 动画结束后 `removeView` + `bitmap.recycle()`，不留在视图树里。
+
+### 80.3 解码方式：去掉括号、media3 → Media3解码
+
+```diff
+- 本地解码（低延迟，偶尔不顺）
+- media3（更顺，延迟略高）
++ 本地解码
++ Media3解码
+```
+
+设置页那一行显示的也是 `Prefs.decoderName()`，一并改（原来写的是小写 `media3`，
+现在统一成 `Media3解码`）。切完之后的提示语也从 `engineName()`（`media3/ExoPlayer`、
+`本地 MediaCodec` 这种引擎名）换成 `Prefs.decoderName()` —— 用户看到的应该是他刚选的那一项。
+
+日志里的 `media3` / `本地 MediaCodec` **保留**：那是排障时拿来对源码的引擎名，不是界面文案。
+
+### 80.4 版本号：`0.1.0` 起重新迭代
+
+```bash
+VBASE=84                     # 「0.1.0」那一版的 VCODE，别再动它
+VCODE=84
+VNAME="0.1.$((VCODE - VBASE))"   # → 0.1.0
+```
+
+- 显示版本回到三段：**0.1.0 → 0.1.1 → 0.1.2 …**，每出一版末位 +1。
+- 仍然只改 `VCODE` 一行；`VNAME` 由它算出来，不会忘。
+- `VCODE` 还是 versionCode（现 84），**必须单调递增**，否则覆盖安装会失败 ——
+  它和显示版本从此不是一回事了（0.1.1 对应的 VCODE 是 85）。
+- APK 文件名跟着变成 `CarLinkMonitor-0.1.0.apk`。
+
+### 80.5 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**365 通过 / 0 失败**（本轮三条都是 UI 时序/文案，纯逻辑自测覆盖不到）。
+- 出包 **0.1.0**（VCODE 84）。
+- dex 核验：`Media3解码` 在；旧串 `本地解码（低延迟，偶尔不顺）`、`media3（更顺，延迟略高）` 已消失。
+
+### 80.6 装机后这样验
+
+1. 设置页 → 换一次主题：**人还留在设置页**，并且能看到一次 260ms 的淡出过渡
+   （不是「啪」一下换色，也不是闪一下首页）。日志 `Theme -> … rebuilding the UI in place (fade)`。
+2. 系统里切一次深/浅色（跟随系统那一档）：同样留在当前页。
+3. 设置 → 解码方式：两项是「本地解码」「Media3解码」，没有括号；设置行显示同步。
+4. 关于页版本显示 **0.1.0**。
+
+---
+
+## 81. 0.1.1：整体换成 ColorOS 17 的 Coui 设计规范
+
+用户这一轮只给了一句话：「全面改成 ColorOS 17 的 Coui 设计规范」。依据是四张
+ColorOS「快捷指令」的截图 + 那个 APK（`Shortcuts.apk`）—— 反编译后能直接读到它
+整套 `coui_*` 令牌，所以下面每个数字都有出处，不是照着截图「看着差不多」调的。
+
+### 81.1 从 APK 里读到的（资源名没混淆）
+
+| 令牌 | 值 | 用在哪 |
+|---|---|---|
+| `coui_round_corner_xxxl` | 28dp | 卡片圆角 |
+| `coui_title_text_size` / `coui_textview_text_size` | 20 / 15sp | 标题 / 正文 |
+| `summary_text_size` / `color_navigation_item_default_text_size` | 12 / 10sp | 副标题 / 底栏 |
+| `card_title_font_color` | `#FF000000` / night `#FFFFFFFF` | 主文字 |
+| `card_one_instruction_description_color` | `#8C000000`（55% 黑） | 次文字 |
+| `couiBlueFifthNormal` / `Red60` | `#FF00BD13` / `#FFDB382C` | 绿 / 红 |
+| `one_key_loading_progressbar_bg` | `#FFF2F2F4` | 页面底 |
+
+截图取样（1272×2772、密度 3.0）对得上：页面底 `#F0F1F3`、卡片 `#FFFFFF`、
+暗色页 `#000000` / 卡片 `#1A1A1A`、底栏胶囊暗色 `#1C1C1C`、图标蓝 `#0065FF`、
+开关 `#0080FF`、绿 `#00BD13`、红 `#DB3829`；卡片圆角拟合 r≈83.5px ≈ 27.8dp；
+页面边距 56px、卡片间隙 57px（≈18.7dp）。
+
+### 81.2 与 M3 的三条硬差别（改的就是这三条）
+
+```
+颜色   中性灰底 + 纯白卡片（暗色纯黑 + #1A1A1A），一支固定蓝 #0066FF，
+       **不再跟随系统动态取色** —— Coui 是品牌色，不是 Material You
+形状   卡片 20 → 28dp；按钮全圆角；底栏从「贴底 80dp 色带」改成「悬浮胶囊」
+字体   分组标题 12sp 灰色字距 label → **15sp 实色中粗**；行标题升到中粗
+```
+
+### 81.3 改了哪些地方
+
+- `Ui.applyTheme()`：两套色板整组重写（暗色是**真黑**，不是深灰）。
+  `PRIMARY` 亮暗同值 `#0066FF`；新增 `SWITCH_ON #0080FF`、`TRACK_OFF`
+  （亮 `#D9DADC` / 暗 `#3A3A3A`）。
+- `applyDynamicColor()` **停用**（空实现，保留调用点）：Coui 不跟壁纸取色。
+- `CARD_RADIUS 20 → 28`、`PAGE_MARGIN 16 → 18`；新增 `NAV_HEIGHT 66` /
+  `NAV_MARGIN 24` / `NAV_BOTTOM 12`。
+- `section()`：15sp / 中粗 / 实色，去掉字距与 22dp 的大间隔（改 20/8）。
+- `row()` / `switchRow()`：左右内边距 18dp；行标题中粗；行值改正文色不加粗；
+  箭头色 `OUTLINE`；开关行的高亮不再自带 12dp 圆角（圆角交给卡片）。
+- `primaryButton()`：54dp 高、17sp、白字；`pill()` 文案 15sp。
+- `navigationBar()`：**重写**。外层透明 FrameLayout 负责 24dp 左右边距、12dp + 手势条
+  inset 的下边距（投影画在它的留白里，所以 `clipChildren=false`），内层胶囊
+  `#FFFFFF`/`#1C1C1C`、圆角 33dp、`elevation 10dp`。**没有选中药丸**了——
+  Coui 只靠「图标变实心 + 标签变黑加粗」区分。`NavBar.scrollTo()` 变成空实现，
+  `Pager` 的每帧回调保留（不动上层代码）。
+- `M3Switch`：50×30 轨道、24dp 白拇指、3dp 边距、**关态不描边**、开态 `#0080FF`。
+- 首页状态卡：四档（灰/黄/绿/红）**统一成中性卡**，颜色只出现在圆点与状态词上——
+  整块染色的容器是 iOS 的做法，与参考应用对不上。状态大字 26sp 加粗。
+- 首页「投屏画面」的值改成强调蓝（它是可点进去改的那一行）。
+- `DbgActivity`：日志面板底、调试提示条、投屏浮层按钮的深色从 `#1D2024/#111318`
+  统一到 `#141414/#1C1C1C`；`ON_VIDEO_TEXT` 改 `#F2F2F2`。
+
+### 81.4 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**365 通过 / 0 失败**（本轮全是样式，纯逻辑自测覆盖不到）。
+- 出包 **0.1.1**（VCODE 85）。
+- dex 核验：`0.1.1` 在；旧的种子色注释 `#0B57D0` 已从产物里消失。
+
+### 81.5 装机后这样验
+
+1. 首页：底栏是**悬浮胶囊**（左右各留 24dp、有投影），选中项图标实心、标签加粗。
+2. 亮色下卡片是纯白、页面底是浅灰（分层靠色差，卡片没有描边也没有阴影）。
+3. 设置页的分组标题（外 观 / 投 屏 / 调 试 / 提 示）是**黑色 15sp 中粗**，不再是灰色小字。
+4. 开关：开着是 `#0080FF` 胶囊 + 白色圆钮，关着是浅灰胶囊（**没有描边**）。
+5. 首页四种连接状态都还在，但卡片底不再变黄/变绿/变红 —— 只有圆点和状态词变色。
+
+---
+
+## 82. 0.1.2：修好底栏投影 + 按 COUI 库的常量表校正底栏
+
+用户报「底栏上边缘阴影没了」，并给了组件库地址 <https://suqi8.github.io/coui/>。
+这个库（`suqi8/coui`，ColorOS 风格的 Compose Multiplatform 组件库）文档里带完整的
+`Defaults` 常量表，正好把 0.1.1 里几个「照截图估」的数字替换成有出处的值。
+
+### 82.1 阴影为什么只剩下面一半
+
+```
+投影由父容器裁   View 的 elevation 投影先画到视图外，再由父容器的边界裁掉溢出部分
+0.1.1 的结构     外层 FrameLayout 的 padding 是「上 0 / 下 12dp」，胶囊顶在外层上边界
+结果             向上扩散的那半圈投影全部落在容器外 → 上边缘一条干净的硬边
+```
+
+修法：外层上内边距给 **14dp**（`NAV_SHADOW_ROOM`），投影有落脚处。这个内边距不影响
+胶囊位置（外层是 `Gravity.BOTTOM` + `WRAP`，胶囊底边离屏幕底仍是 12dp + 手势条 inset），
+只是把外层的上边界抬高，多出来那块是透明的、不拦触摸（外层不 clickable，事件穿透）。
+
+投影高度取 **8dp**（`NAV_LIFT`）。COUI 的 `FloatingToolbarDefaults` 默认 4dp、
+`FloatingNavigationBarDefaults.ShadowElevation` 只有 1dp —— 那是给「贴着内容」的
+浮条用的，我们这条要压在三页内容之上，4dp 在浅灰底上看不出来，取 8。
+
+**暗色另加一圈 1dp 描边**（`NAV_EDGE #2E2E2E`）：elevation 的投影永远是黑色，
+而暗色页面底是 `#000000`，黑投影落在纯黑上等于没有 —— 这是物理上的必然，不是参数
+没调对。COUI 的悬浮组件也留了 `showDivider`（环绕细线）这个口子，默认 false，
+系统在暗色下补细边。所以：亮色靠投影，暗色靠描边，两边都能「浮起来」。
+
+### 82.2 从库常量表换掉的四个数
+
+| 项 | 0.1.1 | 0.1.2 | 出处 |
+|---|---|---|---|
+| 左右外边距 | 24dp | **36dp** | `FloatingNavigationBarDefaults.HorizontalOutSidePadding` |
+| 圆角 | 33dp（高度一半） | **24dp** | `FloatingToolbarDefaults.CornerRadius` |
+| 图标 | 24dp | **28dp** | `FloatingNavigationBarDefaults.IconSize` |
+| 条目间距 | 无（均分） | **12dp** | `FloatingNavigationBarDefaults.ItemSpacing` |
+| 栏内左右内边距 | 0 | **12dp** | `FloatingNavigationBarDefaults.HorizontalPadding` |
+
+条目间距的做法是「相邻两个各让 6dp」，首尾不再额外让，等于中间 12dp、两端贴栏内
+12dp 的内边距 —— 边缘不会比中间更挤。
+
+`FloatingNavigationBar` 在库里**只有图标没有文字**（它没有 `mode` 参数，而普通
+`NavigationBar` 才有 `IconAndText`）。这里保留「图标 + 10~11sp 标签」，因为「首页 /
+设置 / 关于」三个纯图标在车机场景不够自解释；其余几何按库走。
+
+### 82.3 验收
+
+- `check.sh`：45 kt → 118 classes，OK。
+- `build-test.sh`：**365 通过 / 0 失败**。
+- 出包 **0.1.2**（VCODE 86）。
+
+### 82.4 装机后这样验
+
+1. 底栏四周的投影是**完整一圈**（重点是上边缘，之前只有左右和下面有）。
+2. 底栏左右离屏幕边各 36dp，比之前宽了一圈。
+3. 圆角是 24dp（比 0.1.1 的「全胶囊」略方一点，这是库的默认值）。
+4. 暗色下投影看不见是正常的，边上一圈 1dp 浅灰细线才是它「浮起来」的依据。
+
+---
+
+## 83. 0.1.3：底栏几何按实测重算 + 分类标题归位 + ColorOS 17「流体设计」三件套
+
+用户这一轮四条：
+```
+1 底栏宽度、圆角不对
+2 连接、屏幕、投屏之类的字体颜色不对
+3 能否使用 ColorOS 17 的流体动效、柔性反馈、凝光视效
+4 Shortcuts.apk 都支持 ColorOS 17 的新特性
+```
+
+### 83.1 底栏：把 0.1.2 照库常量算的那几个数推翻
+
+上一轮按 COUI 文档的 `FloatingNavigationBarDefaults` 取了 36dp 外边距 / 24dp 圆角 /
+28dp 图标 —— **那是库的默认值，不是这个应用的实际值**。这一轮直接量截图
+（1272×2772、密度 3.0）：
+
+| 量到的 | 值 | 0.1.2 是 | 结论 |
+|---|---|---|---|
+| 胶囊高 | 170px → **56.7dp** | 66 | 高了一整档 |
+| 胶囊宽 | 870px → **290dp** | 352（屏宽−2×36） | 宽了一大截 |
+| 圆角 | **半高（全胶囊）** | 24dp | 24 在 66 高上还行，在 56 高上会显得「不够圆」 |
+| 图标 | 60px 上下 → 20~24dp | 28 | 偏大，标签被挤 |
+| 标签 | 44px 字高 → **11sp** | 11 | 对 |
+
+所以宽度不是「屏幕宽减固定外边距」，而是**内容自己撑出来再居中**：
+`12 + 88×3 + 12 = 288dp`，正好对得上 290。窄屏（< 360dp）才退回
+「屏幕宽 − 72dp」兜底。高度 56 = 上下 6 + 图标 24 + 间隙 2 + 标签 15。
+
+### 83.2 分类标题：0.1.1 改错了，改回来
+
+COUI 的 `SmallTitle` 常量表写得很清楚：
+
+```
+字号   12sp
+字重   medium
+颜色   onBackgroundVariant（= 我们的 DIM）
+内边距 水平 32dp / 垂直 8dp，最小高度 16dp
+```
+
+0.1.1 把它做成了「15sp 实色中粗」—— 那是**参考应用编辑页里条件块的标题**
+（`如果` / `就`，截图实测 #171717、44px 字高），不是分类标题。用户的原话正是
+「连接、屏幕、投屏之类的字体颜色不对」。现在改回 12sp / DIM / 左缩进 32dp。
+
+### 83.3 流体设计三件套（新增 `Motion.kt`）
+
+ColorOS 17（2026-09 ODC26）把「流畅」拆成三个可命名的东西，官方英文名是
+**Living Flow Design**：Luminous Effect / Fluid Motion / Flexible Feedback。
+原生 View 上分别落到：
+
+| | 做了什么 | 代码 |
+|---|---|---|
+| **柔性反馈** | 按下 80ms 收压到 0.955，松手 300ms 弹簧回位（过冲 5.9%，只弹一次） | `Ui.feedback(v)` |
+| **凝光视效** | 按下处浮起一片跟手白光（`RadialGradient` 画在 `foreground`），拖动跟着走，松手 120ms 淡掉 | `Ui.GlowDrawable` |
+| **流体动效** | 整页元素按阅读顺序错峰 38ms 从下方 14dp 浮上来；底栏选中的图标半正弦脉冲放大到 1.06 再落回 | `Ui.staggerIn` / `Ui.pulse` |
+
+挂载点：所有可点列表行（含开关行）、三个按钮、底栏三个 item。
+
+**弹簧不是 `OvershootInterpolator`**：系统的那个是三次曲线，过冲像被「推」过去；
+ColorOS 的松手回弹是物理弹簧 —— 起手快、末段轻、只过冲一次。这里用二阶欠阻尼系统
+的阶跃响应 `1 − e^(−at)·cos(bt)`，a=10 / b=9.5。`spring(1)` 归一化到正好 1，
+否则动画会停在 1.001 上留下半像素的位移。
+
+曲线参数全部进了自测（`[29]`，21 条断言）：两端归位、过冲有且只有一次、
+幅度 < 1.10、最后 10% 单调收向 1、越界输入被夹住、错峰有 190ms 上限。
+
+### 83.4 验收
+
+- `check.sh`：46 kt → **121 classes**，OK。
+- `build-test.sh`：**386 通过 / 0 失败**（新增 `[29]` 21 条）。
+- 出包 **0.1.3**（VCODE 87）。
+
+### 83.5 装机后这样验
+
+1. 底栏：**窄了也矮了**（290×56，居中），两端是完全的半圆。
+2. 「连接 / 屏幕 / 投屏」变成**灰色小字**（12sp），不再是黑色粗体。
+3. 手指按住任何一行/按钮：整块轻微收一下，手指位置浮起一片白光，松手弹回来。
+4. 从设置页切回首页再进来：卡片是**依次**浮上来的，不是一起出现。
+5. 点底栏换页：选中图标会「跳」一下（放大 6% 再落回）。
+
+---
+
+## 84. 0.1.4：宽度按比例 + 真·磨砂玻璃（附「为什么第三方做不出系统模糊」的证据）
+
+用户这一轮两条：
+
+```
+1 底栏宽度没有对齐目标应用，还是太宽了
+2 几种 ColorOS 17 原生特效都没有，半透明柔性玻璃底栏也没，
+  可以看看 Shortcut.apk 是怎么实现的，还是说只有系统应用可以用？
+```
+
+### 84.1 宽度：之前是「固定 dp」，换台机器就胖一圈
+
+0.1.3 算的是**内容宽**：三个 88dp 的 item + 栏内 24dp = 288dp。这套算法在 424dp 宽的
+机器上正好等于实测的 291dp，所以「看着没问题」；可它**不随屏宽变**：
+
+| 屏宽 | 288dp 占屏 | 目标应用占屏 |
+|---|---|---|
+| 424dp | 67.9% | 68.6% |
+| 393dp | **73.3%** | 68.6% |
+| 360dp | **80.0%** | 68.6% |
+
+所以「对齐」的正解是**比例**：`屏宽 × 0.686`（实测 873px ÷ 1272px），再夹在
+「三个 item 各 68dp」的下限与「屏宽减 24dp×2」的上限之间。任何屏宽都同一比例，
+左右留白也同比例。
+
+### 84.2 玻璃：Shortcuts.apk 用的是 OPLUS 私有 API，第三方拿不到
+
+把那个包的四张 dex 扫了一遍（字符串表 + 方法名），它确实有真玻璃，但用的是这些：
+
+```
+Lcom/oplus/view/OplusViewBackgroundRenderEffect;    ← 底栏/AppBar 的背景模糊本体
+Lcom/oplus/graphics/OplusRenderEffect;
+Lcom/oplus/graphics/OplusBlurParam;
+checkOPlusViewBackgroundRenderEffectSupport          ← 它自己都要先探测一遍
+supportsOplusViewBackgroundRenderEffect
+applyGradientBlurRenderEffect / clearBlurRenderEffect
+```
+
+以及 25 处 `SpringAnimation` / `SpringForce` / `DynamicAnimation`（物理弹簧，不是插值器）、
+9 处 `MotionEffect`（OplusView 的按压动效）。
+
+`com.oplus.view.*` 在 `oplus-framework.jar` 里，属于 **boot classpath 的 hidden API** ——
+第三方 `Class.forName` 都可能直接抛，就算拿得到也随时会被 ROM 的 hidden API 策略拦掉。
+这就是它为什么写着 `checkOPlusViewBackgroundRenderEffectSupport()`：**连系统应用都要探测**。
+AOSP 侧同理：`android.graphics.BackgroundBlurDrawable` 是 `@hide`；
+公开的 `Window.FLAG_BLUR_BEHIND` 模糊的是**整个窗口背后**（桌面、别的应用），
+不是「窗口里某一层」。
+
+结论：**是的，基本只有系统签名 / 白名单应用能用。** 但等价的效果用公开 API 做得到：
+
+```
+1  把底栏背后那一层（Pager）用 View.draw(canvas) 画进一张小位图
+2  1/4 降采样（290×56dp → 约 218×42 像素）
+3  两遍分离式盒式模糊（Blur.boxBlur）
+4  贴回底栏当背景，再叠 85% 的玻璃色 + 上缘 1~2dp 高光
+```
+
+滚动时每 80ms 采一次（`Glass.SAMPLE_INTERVAL_MS`），一张 218×42 的图两遍盒式模糊是
+几百微秒的量级，不上 GPU 也不会掉帧。代价是**快照滞后**：内容在玻璃下面滚动时，
+模糊图案最多落后 80ms —— 磨砂之后基本看不出来，能看出来的只有「它不再是纯色」。
+
+另外把两页的底部留白从 116dp 收到 **88dp**：留太多，内容永远穿不过底栏，玻璃底下
+永远是纯色，磨砂就白做了。
+
+`Glass.oplusBlurSupported()` 会在启动时探一次私有类，并把结果打进日志
+（`Glass nav bar: oplus system blur=false (system-app only), using self-drawn 4x snapshot…`）——
+装机后翻日志就能确认这台机器到底给不给这个口子。
+
+### 84.3 三个特效「看不见」的真实原因
+
+不是没跑，是**在亮色主题下等于没画**：
+
+| | 0.1.3 的问题 | 0.1.4 |
+|---|---|---|
+| 凝光 | 光斑是 15% **白**，叠在白卡片上还是白 | 亮色改用**强调蓝**，能看见 |
+| 选中 | 半正弦 1→1.06→1，像呼吸灯 | 改成**先压到 0.86 再弹到 1.06**（受力→回弹两段） |
+| 玻璃 | 实色白 + 描边 | 半透明 + 磨砂快照 + 上缘高光 |
+
+`Motion.selectedScale` 的三段（1 → 0.86 → 过冲 → 1）进了自测：起点终点必须正好 1、
+最低必须正好 0.86、过冲必须 >1.03 且 <1.10（顶得不够像没动，顶过了像坏了）。
+
+### 84.4 验收
+
+- `check.sh`：48 kt → **125 classes**，OK。
+- `build-test.sh`：**396 通过 / 0 失败**（`[29]` 从 21 条扩到 32 条，新增 11 条模糊/动效断言）。
+- 出包 **0.1.4**（VCODE 88）。
+- dex 核验：`Glass nav bar`、`oplus system blur`、`com.oplus.view.OplusViewBackgroundRenderEffect` 都在。
+
+### 84.5 装机后这样验
+
+1. 底栏**比 0.1.3 窄一圈**（占屏 68.6%，任何屏都一样）。
+2. 首页往下滚，卡片会从**底栏后面**穿过去 —— 此时底栏是**磨砂**的，能看出颜色但看不清字。
+3. 底栏顶端有一条**亮边**（玻璃的边），暗色下还有一圈极细的浅灰轮廓。
+4. 按住任意一行：整块收一下，手指底下泛**蓝色**的光（暗色下是白光），松手弹回。
+5. 点底栏换页：图标先缩一下再弹起来。
+6. 日志里搜 `Glass nav bar` 能看到这台机器是否开放了系统模糊。
+
+## 85. 0.1.5：实现不了就不做——删掉全部「等效实现」，顺手把行高压回去
+
+0.1.4 的结论是「系统模糊拿不到」，但当时的处理是**自己画一个像的**：把 Pager 画进位图、
+降采样、盒式模糊，再叠半透明色和高光；顺带手写了凝光（径向渐变）、收压回弹（弹簧曲线）、
+错峰浮入、选中三段缩放。用户装机后的结论只有一句：
+
+> 实现不了就不实现，不要做等效实现，去掉已经做了的等效实现。
+
+那就全删。这一版界面**回到纯 Material**：按压只有 RippleDrawable 的一层状态色，底栏是
+实色胶囊 + elevation 投影，进页面不做入场动画。
+
+### 85.1 删除清单
+
+| 删掉的东西 | 原来在哪 | 现在 |
+|---|---|---|
+| `Glass.kt`（`GlassDrawable` + `Sampler` + OPLUS 探测） | 底栏背景 | 文件删除 |
+| `Blur.kt`（`boxBlur` + 自测） | 玻璃快照 | 文件删除 |
+| `Motion.kt`（`spring` / `pressScale` / `selectedScale` / `stagger` / `glowAlpha`） | 所有动画曲线 | 文件删除 |
+| `Ui.GlowDrawable` + `Ui.feedback()` | 每一行、每个按钮、底栏每个 item | 删掉，行改回 `ripple(0, 0f)` |
+| `Ui.staggerIn()` + `pulse()` | 首页 / 设置页构造时、底栏切页时 | 删掉，`select()` 只改图标与字重 |
+| `DbgActivity` 里的采样器与滚动监听 | 建底栏之后 | 删掉（连 `viewTreeObserver` 那次注册一起） |
+
+底栏背景改成：
+
+```kotlin
+background = if (dark) stroke(CONTAINER, NAV_RADIUS, NAV_EDGE, 1f, a)
+             else    bg(CONTAINER, NAV_RADIUS, a)
+elevation  = dp(a, NAV_LIFT)          // 8dp，没变
+```
+
+暗色那圈 1dp 描边留着 —— 黑投影落在纯黑页面上等于没有，这条和「玻璃」无关，
+是在纯黑底上把胶囊轮廓拉出来的最低成本（对应 COUI 的 `showDivider`）。
+
+### 85.2 行高：真凶是开关自己被撑到了 48dp
+
+用户的原话是「选项高度太高了」。先把截图量清楚（两张都是 1272×2772）：
+
+| 量到的东西 | 像素 | 反推 |
+|---|---|---|
+| 卡片左边缘 | 62px | 18dp × **3.5** ≈ 63px |
+| 分隔线左端内缩 | 64px | 行内边距 18dp × 3.5 ✓ |
+| 单行卡（主题） | 238px | 68dp = 6 + 56 + 6 |
+| 两行卡（解码 + 画中画） | 491px | 140dp = 6 + 56 + **72** + 6 + 分隔线 |
+| 开关轨道宽 | ≈177px | 50dp × 3.5 ✓ |
+
+密度是 **3.5**（1272 / 3.5 = 363dp 宽 —— 用户把「显示大小」调大了一档，所以
+以前按密度 3.0 反推的那几个数全偏小 14%）。上面这几行全部对得上代码，**唯一对不上的
+就是开关那一行：72dp，比普通行高 16dp**。参考应用同位置是 58dp / 116dp。差 24dp，
+来源有两处：
+
+1. **`M3Switch.onMeasure` 把高度硬撑到 48dp**（「触摸区至少 48」）。开关行所以是
+   48 + 12 + 12 = 72dp，比普通行高 16dp，一页里大半是开关行，整页看着就是「每一行都胖」。
+   现在测量高度 = 轨道 30dp；48dp 的可点范围由**整行**给（`row.setOnClickListener`，
+   行本身 56dp）。→ 开关行 = 56dp，与普通行同高。
+2. **卡片上下各 6dp 内边距**（当年为了「行的高亮不溢到圆角外」）。现在改成 0，
+   用 `clipToOutline = true` 按卡的圆角裁掉行的方角按压色 —— 这才是圆角卡片的标准做法。
+
+顺带把分组标题的间距从 20/8 收到 **16/6**：卡到卡的空白从 40dp 降到 26dp。
+
+### 85.3 按压色：那片蓝雾是「凝光」，不是水波纹
+
+截图里「主题」整行泛着淡蓝、边缘还挺整齐 —— 那不是 ripple，是 `GlowDrawable`：
+光斑半径取的是 `max(w, h) * 0.62`，而行的 w 就是整行宽，**一行被完整罩住**，
+亮色主题下又特意用了强调蓝（0.1.4 为了让凝光「看得见」这么改的）。于是每一次按下
+都像给这一行刷了一层蓝底。
+
+现在按压色只有 `STATE_12`：亮色 `#1F000000` ≈ 12% 黑（白卡上 ≈ `#E1E1E1`，
+参考应用实测那行是 `#E0E0E0`），暗色 `#1FFFFFFF`。底栏 item 本来就是这个色，没动。
+
+### 85.4 验收
+
+- `check.sh`：45 kt → **118 classes**，OK。
+- `build-test.sh`：**365 通过 / 0 失败**（`[29]` 的 31 条动效/模糊断言随实现一起删了 ——
+  没有实现就没有可测的性质，留着就是测一个不存在的模块）。
+- 出包 **0.1.5**（VCODE 89）。
+- dex 核验：`Lcom/taksss/carlinkmonitor/Glass;`、`Blur;`、`Motion;`、
+  `OplusViewBackgroundRenderEffect`、`Glass nav bar` 全部**查无此项**。
+
+### 85.5 装机后这样验
+
+1. 设置页从「外观」滚到「提示」：每一行一样高（56dp），开关行不再比别的行胖。
+2. 按住任意一行：只有一层中性灰的水波纹，**没有蓝色光斑、也不跟着手指走**。
+3. 底栏是**实色**胶囊：内容从下面滚过去时不会被糊，字也透不过来。
+4. 切换底栏 tab：图标瞬间换实心、标签变粗，没有缩放动画。
+5. 首页 / 设置页打开时不再「依次浮上来」，直接就是终态。
+
+## 86. 定稿：显示版本回到 0.1.0（versionCode 89）
+
+用户对 0.1.5 的结论是「这个版本可以了」，随后要求「版本号改为 0.1.0」。
+
+没有改任何代码——只把 `build.sh` 里的基准点挪了一格：
+
+```sh
+VBASE=89          # 原来是 84
+VCODE=89          # 不动
+VNAME="0.1.$((VCODE - VBASE))"   # → 0.1.0
+```
+
+为什么不是把 VCODE 改回 84：**VCODE 是 versionCode，覆盖安装只认它**，倒退就装不上了。
+所以「重置显示版本」的做法永远是**把 VBASE 抬到当前 VCODE**，而不是把 VCODE 降下去。
+`0.1.1`~`0.1.5` 这五个号作废，下次改动从 `0.1.1` 重新开始（VCODE 90）。
+
+旧的那一版 0.1.0（VCODE 84，界面改造前）改名归档为 `CarLinkMonitor-0.1.0.84.apk`，
+沿用更早 `0.1.0.82` / `0.1.0.83` 的「重名就补 vcode」惯例，不覆盖。
+
+### 86.1 验收
+
+| 项 | 结果 |
+|---|---|
+| `aapt2 dump badging` | `versionCode='89' versionName='0.1.0'` |
+| `application-label` | 车联小屏（不含版本，见第 43 章） |
+| dex 里的 `Ver.VERSION` | `0.1.0`（`0.1.5` 查无此项） |
+| `Ver.STAMP` | `2026-11-05 20:46` |
+| 产物 | `CarLinkMonitor-0.1.0.apk`（1,373,501 字节，与 0.1.5 同大小 —— 只换了版本字符串） |

@@ -1,0 +1,368 @@
+package com.taksss.carlinkmonitor
+
+import android.content.Context
+import android.graphics.drawable.Drawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/**
+ * 首页 —— 竖屏，只回答一个问题：**现在连不连得上**。
+ *
+ * 布局顺序就是用户的操作顺序：状态 → 一个主按钮 → 自动连接 → 屏幕信息 → 投屏偏好。
+ * 除主按钮外全是「一次设定、之后很少动」的项，所以它们放在下面的分组里，
+ * 不跟主按钮抢注意力。
+ *
+ * 「自动连接 / 屏幕方向 / 画面适配」只在首页出现（设置页不再重复同一项，
+ * 两个入口改完一边回另一边看着没变，会以为没生效）—— 所以「自动连接」放在
+ * 「屏 幕」之前，免得唯一入口埋在第三组最下面。
+ *
+ * 主按钮**一步做完所有事**：开始监听端口 + 把 Car+ 叫到前台建链。没有第二个按钮。
+ *
+ * ### 为什么这里每一处都要「值没变就别动」
+ * 通道状态一秒能回调好几次，早期版本每次都 setText/setBackground —— 结果是点一下「开始连接」，
+ * 整个状态卡的颜色、边框、按钮底色连着刷三四遍，肉眼看到的就是「界面闪一下」。
+ * 现在每个属性都跟上一帧比一次，只有真的变了才写（见 [setState]）。
+ *
+ * ### 版式
+ * 页面左右 18dp、分组之间 22dp、行高 56dp、卡片 28dp 圆角、主按钮全圆角。
+ * 层级只靠容器色差，不画边框（Coui 不讲 elevation）。
+ *
+ * 页头（标题 + 副标题）与设置 / 关于两页同一套规格，见 [Ui.pageHeader]；
+ * 底部留 120dp 给底栏（[Ui.navigationBar]）—— 它是盖在页面上的，不留会被压住。
+ *
+ * 构造函数收下 [Prefs]，**行按真实值构建**（自动连接 / 屏幕方向 / 画面适配）。
+ * 若先写死默认值再靠 `refresh()` 改，开屏会先闪一帧默认状态。
+ */
+internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : ScrollView(c) {
+
+    interface Actions {
+        /** 主按钮：开始连接 / 停止等待 / 进入投屏（由 Activity 按当前状态决定）。 */
+        fun onPrimary()
+
+        /** @param anchor 触发的那一行：下拉框贴着它显示 */
+        fun onPickOrientation(anchor: View)
+
+        fun onPickFit(anchor: View)
+
+        /** 点「投屏画面」那一行：选编码分辨率是「按屏幕尺寸协商」还是「跟随车联设定」。 */
+        fun onPickResolution(anchor: View)
+
+        fun onAutoConnect(v: Boolean)
+    }
+
+    private val dot: View
+    private val stateCard: LinearLayout
+    private val stateTitle: TextView
+    private val stateDetail: TextView
+    private val primary: TextView
+    private val orientRow: Ui.Row
+    private val fitRow: Ui.Row
+    private val castResRow: Ui.Row
+    private val screenResRow: Ui.Row
+    private val autoRow: Ui.Row
+    private val notice: TextView
+
+    /** 通道进度条：连上一条亮一段，比「已连 3/7」这种文字直观得多。 */
+    private val segs: Array<View>
+
+    /** 四种状态的卡片底，构造时建好一直复用（每次 new 一个 Drawable 都会触发一整块重绘）。 */
+    private val cardBg = arrayOfNulls<Drawable>(4)
+
+    /** 回填开关状态时不要触发回调（否则 refresh → 回调 → refresh 会绕圈）。 */
+    private var binding = false
+
+    // 上一帧的值：全部用来抑制重复写入，见类注释
+    private var lastTitle: String? = null
+    private var lastDetail: String? = null
+    private var lastAction: String? = null
+    private var lastNotice: String? = null
+    private var lastCastRes: String? = null
+    private var lastScreenRes: String? = null
+    private var lastTone = -1
+    private var lastEnabled = false
+    private var lastSegs = -1
+
+    init {
+        background = Ui.pageBg(c)
+        isFillViewport = true
+        isVerticalScrollBarEnabled = false
+        clipToPadding = false
+        // Android 15+ 强制 edge-to-edge：状态栏/导航栏那几条 inset 只能由内容自己让开
+        Ui.padForSystemBars(this)
+
+        val body = LinearLayout(c)
+        body.orientation = LinearLayout.VERTICAL
+        val padH = Ui.dp(c, Ui.PAGE_MARGIN.toFloat())
+        // 底部留白只需让「滚到底时最后一行不被底栏压住」= 底栏 56 + 底距 12 + 手势条 20 上下。
+        // 留太多内容就永远穿不过底栏，底栏下面那层永远见不到内容。
+        body.setPadding(padH, Ui.dp(c, 8f), padH, Ui.dp(c, 88f))
+        addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
+
+        // ---------------------------------------------- 页头
+        // 标题用统一规格（headlineSmall 24 + bodyMedium 14）。
+        // 之前这里写死 26sp，26 根本不在 M3 的 15 档里 —— 它和设置页的 22sp 并排放着，
+        // 一眼能看出「两个页面不是同一套设计」。
+        //
+        // 右上角那颗「设置」文字按钮也删了：设置现在是底栏的一项，同一个目的地
+        // 不该有两个入口（留着只会让人犹豫点哪个）。
+        body.addView(Ui.pageHeader(c, "车联小屏", "本地车联监看器"))
+
+        // ---------------------------------------------- 状态卡（filled card）
+        val card = Ui.card(c)
+        stateCard = card
+        val cp = Ui.dp(c, 18f)
+        card.setPadding(cp, Ui.dp(c, 18f), cp, Ui.dp(c, 18f))
+        // 未连接 / 等待 / 已连接 / 出错：**四种状态用同一块中性卡**。
+        //
+        // 不整块染成黄/绿/红的容器色：Coui 的卡永远是中性白底，
+        // 颜色只出现在小元素上（圆点、状态词、进度条），整块染色是 iOS 的做法。
+        // 现在四档同一个底，状态靠「圆点 + 状态词的颜色」表达。
+        val radius = Ui.CARD_RADIUS
+        cardBg[0] = Ui.bg(Ui.CONTAINER_HIGH, radius, c)
+        cardBg[1] = Ui.bg(Ui.CONTAINER_HIGH, radius, c)
+        cardBg[2] = Ui.bg(Ui.CONTAINER_HIGH, radius, c)
+        cardBg[3] = Ui.bg(Ui.CONTAINER_HIGH, radius, c)
+        card.background = cardBg[0]
+
+        val cap = LinearLayout(c)
+        cap.orientation = LinearLayout.HORIZONTAL
+        cap.gravity = Gravity.CENTER_VERTICAL
+        dot = View(c)
+        dot.background = Ui.circle(Ui.IDLE)
+        // 纯装饰：状态由下面那行「未连接 / 已连接」说，色点不要再被 TalkBack 念一遍
+        dot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        val dlp = LinearLayout.LayoutParams(Ui.dp(c, 8f), Ui.dp(c, 8f))
+        dlp.rightMargin = Ui.dp(c, 8f)
+        cap.addView(dot, dlp)
+        cap.addView(Ui.label(c, "连接状态", 12f, Ui.DIM, true))
+        card.addView(cap)
+
+        stateTitle = Ui.label(c, "未连接", 26f, Ui.TEXT, false)
+        // Coui 的状态大字是加粗的（参考应用里「打开车联小屏」那一档）
+        Ui.bold(stateTitle)
+        val stlp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
+        stlp.topMargin = Ui.dp(c, 8f)
+        card.addView(stateTitle, stlp)
+
+        stateDetail = Ui.label(c, "点下面的按钮开始", 14f, Ui.DIM, false)
+        stateDetail.setLineSpacing(Ui.dp(c, 4f).toFloat(), 1f)
+        val sdlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        sdlp.topMargin = Ui.dp(c, 6f)
+        card.addView(stateDetail, sdlp)
+
+        // 通道进度：一条一段
+        val total = CarlifeChannel.entries.size
+        segs = Array(total) { View(c) }
+        val bars = LinearLayout(c)
+        bars.orientation = LinearLayout.HORIZONTAL
+        for (i in 0 until total) {
+            val v = segs[i]
+            v.background = Ui.bg(Ui.CONTAINER_HIGHEST, 3f, c)
+            // 同理：进度条是装饰，具体数字由状态副标题承担
+            v.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val blp = LinearLayout.LayoutParams(0, Ui.dp(c, 4f), 1f)
+            if (i > 0) {
+                blp.leftMargin = Ui.dp(c, 4f)
+            }
+            bars.addView(v, blp)
+        }
+        val barLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        barLp.topMargin = Ui.dp(c, 16f)
+        card.addView(bars, barLp)
+
+        primary = Ui.primaryButton(c, "开始连接")
+        primary.setOnClickListener { a.onPrimary() }
+        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
+        plp.topMargin = Ui.dp(c, 20f)
+        card.addView(primary, plp)
+
+        val clp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        clp.topMargin = Ui.dp(c, 16f)
+        body.addView(card, clp)
+
+        // ---------------------------------------------- 提示条（出问题才显示）
+        notice = Ui.label(c, "", Ui.SP_LABEL_MEDIUM, Ui.WARNING, false)
+        notice.setLineSpacing(Ui.dp(c, 3f).toFloat(), 1f)
+        notice.background = Ui.bg(Ui.WARNING_CONTAINER, 20f, c)
+        val np = Ui.dp(c, 14f)
+        notice.setPadding(np, Ui.dp(c, 12f), np, Ui.dp(c, 12f))
+        notice.visibility = View.GONE
+        val nlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        nlp.topMargin = Ui.dp(c, 12f)
+        body.addView(notice, nlp)
+
+        // ---------------------------------------------- 连接
+        // 从页面最底下挪到「屏 幕」之前。设置页不再有「打开应用自动连接」，
+        // （同一个开关两个入口，改哪边都像没生效），这里就成了**唯一的入口** ——
+        // 藏在第三组最下面，等于藏起来。放在屏幕信息前面，是因为它影响的是
+        // 「要不要连」，而下面两块讲的是「连成什么样」。
+        Ui.section(body, c, "连 接")
+        val conn = Ui.card(c)
+        // 默认关：一打开就自动连，返回键会弹菜单、退出要多按一次，很多人当成「卡住了」
+        autoRow = Ui.switchRow(c, "打开应用自动连接", null, p.autoConnect()) { _, checked ->
+            if (!binding) {
+                a.onAutoConnect(checked)
+            }
+        }
+        conn.addView(autoRow.view)
+        val connLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        connLp.topMargin = Ui.dp(c, 2f)
+        body.addView(conn, connLp)
+
+        // ---------------------------------------------- 屏幕信息（分辨率）
+        Ui.section(body, c, "屏 幕")
+        val res = Ui.card(c)
+        // 两行都是「本机视角」：上面是 CarLife 送过来的那块画面，下面是这台手机自己的屏。
+        // 不再写「车机屏」—— 我们扮演的是车机侧，屏幕却是手机的，那个名字只会让人算错比例。
+        // 「投屏画面」这一行**可点**：点开选「按屏幕尺寸协商 / 跟随车联设定」。
+        //
+        // 这个选择决定的是「向 Car+ 声明哪个编码尺寸」，落点就是这块画面本身，
+        // 所以挂在「投屏画面」下面而不是「手机屏幕」下面。它同时解决
+        // 「改了 Car+ 分辨率之后切不回来」：
+        // 记忆一旦学成，能清掉它的入口只剩长按重连 / 换方向两个看不见的动作，
+        // 而这一行是常态可见的。
+        castResRow = Ui.row(c, "投屏画面", null, "—", true) { v -> a.onPickResolution(v) }
+        // 这一行是「可点进去改」的，值用强调色（参考应用里那种蓝色取值）
+        castResRow.value?.setTextColor(Ui.PRIMARY)
+        screenResRow = Ui.row(c, "手机屏幕", null, "—", false, click = null)
+        res.addView(castResRow.view)
+        Ui.divider(res, c)
+        res.addView(screenResRow.view)
+        val rlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        rlp.topMargin = Ui.dp(c, 2f)
+        body.addView(res, rlp)
+
+        // ---------------------------------------------- 投屏
+        Ui.section(body, c, "投 屏")
+        val cast = Ui.card(c)
+        orientRow = Ui.row(c, "屏幕方向", null, Prefs.orientationName(p.orientation()), true) { v -> a.onPickOrientation(v) }
+        fitRow = Ui.row(c, "画面适配", null, Prefs.fitName(p.fit()), true) { v -> a.onPickFit(v) }
+        cast.addView(orientRow.view)
+        Ui.divider(cast, c)
+        cast.addView(fitRow.view)
+        body.addView(cast, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+
+        // 首页底部不放「打开运行日志」按钮：首页是「连不连得上」这一件事的地方，
+        // 日志属于排障，排障入口在设置页的「调试」分组里（那里还有一个开关要开）。
+
+    }
+
+    /**
+     * @param tone 0 灰（未连接）/ 1 黄（在等）/ 2 绿（已连）/ 3 红（出错）
+     */
+    fun setState(title: String, detail: String, tone: Int, action: String, actionEnabled: Boolean) {
+        if (title != lastTitle) {
+            lastTitle = title
+            stateTitle.text = title
+        }
+        if (detail != lastDetail) {
+            lastDetail = detail
+            stateDetail.text = detail
+        }
+        if (tone != lastTone) {
+            lastTone = tone
+            val color = when (tone) {
+                2 -> Ui.OK
+                1 -> Ui.WARN
+                3 -> Ui.ERR
+                else -> Ui.IDLE
+            }
+            dot.background = Ui.circle(color)
+            // 状态卡的容器色跟着走：连上是绿的、在等是黄的、出错是红的 —— 不靠读字也知道
+            stateCard.background = cardBg[maxOf(0, minOf(3, tone))]
+            // 深色容器上的文字要跟着换成 on-xxx-container，否则黄底黄字
+            stateTitle.setTextColor(
+                when (tone) {
+                    1 -> Ui.WARNING
+                    2 -> Ui.SUCCESS
+                    3 -> Ui.ON_ERROR_CONTAINER
+                    else -> Ui.TEXT
+                }
+            )
+        }
+        if (action != lastAction) {
+            lastAction = action
+            primary.text = action
+        }
+        if (actionEnabled != lastEnabled) {
+            lastEnabled = actionEnabled
+            primary.alpha = if (actionEnabled) 1f else 0.45f
+            primary.isEnabled = actionEnabled
+        }
+    }
+
+    /** 通道进度：前 `connected` 段点亮。 */
+    fun setChannels(connected: Int) {
+        if (connected == lastSegs) {
+            return
+        }
+        lastSegs = connected
+        for (i in segs.indices) {
+            segs[i].background = Ui.bg(
+                if (i < connected) Ui.PRIMARY else Ui.CONTAINER_HIGHEST, 3f, context
+            )
+        }
+    }
+
+    /**
+     * 屏幕信息两行：投屏画面 / 手机屏幕。
+     *
+     * 没连着的时候「投屏画面」显示上一次连接时的大小（由 Activity 拼成
+     * `1920×1080 · 16:9 · 上次`），不是「—」—— 一个空横杠什么都说明不了。
+     *
+     * **两行的值一律用行默认的 DIM 灰**，不单独提亮：把「非上次」的值
+     * setTextColor 成 TEXT 会比别的行亮一档，而字重本来就是全站一致的，
+     * 差的只是颜色。「上次」的信息文字里已经带了 `· 上次` 后缀，不靠颜色也分得清。
+     *
+     * @param cast   "1920×1080 · 16:9" 或 "1920×1080 · 16:9 · 上次"
+     * @param screen "1264×2780 · 9:20"
+     */
+    fun setResolutions(cast: String, screen: String) {
+        if (cast != lastCastRes) {
+            lastCastRes = cast
+            castResRow.value?.text = cast
+        }
+        if (screen != lastScreenRes) {
+            lastScreenRes = screen
+            screenResRow.value?.text = screen
+        }
+    }
+
+    fun setNotice(text: String?) {
+        if (text == lastNotice) {
+            return
+        }
+        lastNotice = text
+        if (text.isNullOrEmpty()) {
+            notice.visibility = View.GONE
+        } else {
+            notice.text = text
+            notice.visibility = View.VISIBLE
+        }
+    }
+
+    fun refresh(p: Prefs) {
+        setValue(orientRow, Prefs.orientationName(p.orientation()))
+        setValue(fitRow, Prefs.fitName(p.fit()))
+        val toggle = autoRow.toggle
+        if (toggle != null && toggle.isChecked() != p.autoConnect()) {
+            binding = true
+            try {
+                toggle.setChecked(p.autoConnect())
+            } finally {
+                binding = false
+            }
+        }
+    }
+
+    private fun setValue(r: Ui.Row, v: String) {
+        val tv = r.value
+        if (tv != null && !v.contentEquals(tv.text)) {
+            tv.text = v
+        }
+    }
+}
