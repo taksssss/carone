@@ -72,6 +72,7 @@ export PYTHON=python
 
 **版本号**：只改 `build.sh` 里的 `VCODE` 一行。显示版本 `VNAME = 0.1.<VCODE - VBASE>`
 由它派生；`VCODE` 同时是 Android 的 versionCode，覆盖安装只认它，必须单调递增。
+构建过程会改写 `Ver.kt`（写入版本名与构建时刻），所以出包后工作区会显示它有改动，属正常。
 
 ## 代码结构
 
