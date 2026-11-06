@@ -797,7 +797,7 @@ class CarlifePlusLink {
         }
         val hint = peerHint
         if (hint != null) {
-            notifyState("正在探测对端 " + hint + "…", 0, CHANNEL_COUNT)
+            notifyState("正在探测 " + hint + "…", 0, CHANNEL_COUNT)
             if (LanPeers.open(hint, cmdPort)) {
                 AppLog.i("CarLife+", "Peer mode: the gateway " + hint + " has " + cmdPort
                         + " open, using it as the peer")
@@ -813,7 +813,7 @@ class CarlifePlusLink {
         if (scan > 1) {
             AppLog.i("CarLife+", "Peer mode: scan " + scan + " on port " + cmdPort)
         }
-        notifyState("正在局域网里找对端…", 0, CHANNEL_COUNT)
+        notifyState("正在局域网里找对方设备…", 0, CHANNEL_COUNT)
         val found = LanPeers.scan(cmdPort) { running }
         val first = found.firstOrNull()
         if (first != null) {
@@ -828,6 +828,14 @@ class CarlifePlusLink {
         val session = ++currentSession
         val cmdPort = CarlifeChannel.CMD.port
         if (peerMode) {
+            // 本机自己在监听 7240，说明这台设备正跑着车联的手机侧（Car+ 开着）。手动连接
+            // 要的是**另一台**设备当手机侧，所以扫描会一直扫不到 —— 写清楚比让人盯着
+            // 「正在找对方设备」猜要省事。
+            if (LanPeers.listening(cmdPort)) {
+                AppLog.w("CarLife+", "This device itself listens on $cmdPort (Car+ is running "
+                        + "the phone side here). Manual mode needs another device to be the "
+                        + "phone side; scanning anyway, but this one cannot find itself")
+            }
             // 对端得由用户在它那边点「百度CarLife+ 无线连接」把端口开起来，什么时候开
             // 我们不知道 —— 所以找不到就隔一会儿再扫，别退回去守端口。
             var pass = 0
@@ -836,7 +844,7 @@ class CarlifePlusLink {
                 pass++
                 peer = findPeer(pass)
                 if (peer == null && running && session == currentSession) {
-                    notifyState("还没找到对端，稍后继续找…", 0, CHANNEL_COUNT)
+                    notifyState("还没找到对方设备，稍后继续找…", 0, CHANNEL_COUNT)
                     waitWhileActive(PEER_RESCAN_MS, session)
                 }
             }
@@ -848,7 +856,7 @@ class CarlifePlusLink {
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
                 + " (round " + round + (if (peerMode) ", peer mode" else "")
                 + ", first-frame policy=" + firstFrame.label + ")")
-        notifyState(if (peerMode) "正在连接对端 " + host + "…" else "等待 Car+ 监听端口…",
+        notifyState(if (peerMode) "正在连接 " + host + "…" else "等待 Car+ 监听端口…",
             0, CHANNEL_COUNT)
 
         var attempt = 0
@@ -856,10 +864,24 @@ class CarlifePlusLink {
         while (running && !connect(CarlifeChannel.CMD, false)) {
             attempt++
             if (attempt == 3) {
-                notifyState(if (peerMode) "对端没接，正在重试" else "正在打开 Car+ 建链，等它把端口监听起来",
-                    0, total)
+                if (peerMode) {
+                    notifyState("对方还没接受，正在重试", 0, total)
+                } else {
+                    // 分辨「Car+ 还没开服务」和「开了但 127.0.0.1 连不上」：前者只能等用户
+                    // 在 Car+ 里点连接，后者是绑定地址的问题，再改握手也没用。
+                    if (LanPeers.listening(cmdPort)) {
+                        AppLog.w("CarLife+", "$cmdPort already has a listener, yet 127.0.0.1 "
+                                + "refuses: the service is bound to another address. "
+                                + "Retrying, but this is not a Car+-not-running problem")
+                    } else {
+                        AppLog.i("CarLife+", "Nothing listens on " + cmdPort + " yet: Car+ has "
+                                + "not started its CarLife service. Open Car+ and tap CONNECT "
+                                + "there, then this side picks it up by itself")
+                    }
+                    notifyState("正在打开 Car+ 建链，等它把端口监听起来", 0, total)
+                }
             } else if (attempt % 10 == 0) {
-                notifyState(if (peerMode) "对端仍然没接（第 " + attempt + " 次）"
+                notifyState(if (peerMode) "对方仍然没接（第 " + attempt + " 次）"
                 else "仍在等 Car+ 把端口监听起来（第 " + attempt + " 次）", 0, total)
                 AppLog.i("CarLife+", "CMD port not up yet, still waiting (attempt $attempt)")
             }
@@ -885,7 +907,7 @@ class CarlifePlusLink {
                             + "listen on " + cmdPort)
                 }
                 AppLog.w("CarLife+", "CMD port refused " + attempt + " times: " + why)
-                notifyState(if (peerMode) "对端没接：先确认两台设备在同一个网络"
+                notifyState(if (peerMode) "连不上：先确认两台设备在同一个网络"
                 else "还没就绪：Car+ 那边没建链", 0, total)
                 return false
             }

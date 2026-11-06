@@ -1129,7 +1129,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 没有 Car+ 时给一条退路：切到「连接对端」，去连另一台开着车联的设备。
+     * 没有 Car+ 时给一条退路：切到「手动连接」，去连另一台开着车联的设备。
      *
      * 只问一次（[listenOfferShown]）—— 每次重连都弹就成了骚扰；
      * 用户点过「不用」之后想改，设置页里随时能切。
@@ -1146,9 +1146,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             this,
             "没有找到车联组件",
             "本机没有 com.oplus.ocar，自动连接这条路走不通。\n\n"
-                    + "如果要连接其他品牌的手机或平板，可以切到「连接对端」："
+                    + "如果要连接其他品牌的手机或平板，可以切到「手动连接」："
                     + "本机不去碰 Car+，而是在局域网里找到那台开着车联的设备并连过去。",
-            arrayOf("切换成连接对端", "不用"),
+            arrayOf("切换成手动连接", "不用"),
             arrayOf<Runnable?>(
                 Runnable { applyConnMode(Prefs.MODE_PEER) },
                 null
@@ -1162,7 +1162,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var listenOfferShown = false
 
     /**
-     * 当前是不是「连接对端」模式。
+     * 当前是不是「手动连接」模式。
      *
      * 判断散在十几处（建链、重连、拉 Car+、界面文案），统一走这里 ——
      * 以后再加模式也只改这一处。
@@ -1403,7 +1403,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             startDecoder(h, false)
             watchFirstFrame("engine switch")
         }
-        hint("解码引擎：" + engineName() + "（等对端新的关键帧，约 1~2 秒）")
+        hint("解码引擎：" + engineName() + "（等对方新的关键帧，约 1~2 秒）")
     }
 
     /**
@@ -1568,7 +1568,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             startDecoder(h, false)
             watchFirstFrame("after recovery")
         }
-        hint("黑屏自救：等对端新的关键帧…")
+        hint("黑屏自救：等对方新的关键帧…")
     }
 
     /**
@@ -1745,7 +1745,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             lastCarPlusNudge = now
             AppLog.i(TAG, "Round " + round + ": nobody is listening on the CarLife ports (attempt "
                     + attempt + ") — bringing Car+ back to the foreground so it re-binds them")
-            pushKeepAlive("等待 Car+ 连接", "正在把 Car+ 叫起来", busy = true)
+            pushKeepAlive("等待 Car+ 连接", "去 Car+ 界面点一下连接", busy = true)
             goCarPlus()
         }
     }
@@ -2273,7 +2273,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 不加第五颗按钮：这一栏已经删过四颗「偶尔有用」的东西，长按不会误触。
         val rb = smallButton("重连") { reconnect() }
         rb.setOnLongClickListener {
-            hint("忘记对端档位，按屏幕尺寸重新协商一次分辨率…")
+            hint("忘记对方的分辨率，按屏幕尺寸重新协商一次…")
             reconnect(relearn = true)
             true
         }
@@ -2825,18 +2825,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val hasCar = CarPlusLauncher.hasCarPlus(this)
         h.setNotice(if (listen || hasCar) null
         else "本机没找到 Car+（com.oplus.ocar）—— 自动连接走不通。"
-                + "可在设置里切「连接对端」，去连其他品牌的手机 / 平板。")
+                + "可在设置里切「手动连接」，去连其他品牌的手机 / 平板。")
         val total = CHANNEL_COUNT
         val c = link?.connectedCount() ?: 0
         h.setChannels(c)
         if (!linkWanted) {
-            h.setState("未连接", if (listen) "点下面的按钮开始找对端" else "点下面的按钮开始",
+            h.setState("未连接", if (listen) "点下面的按钮开始找对方设备" else "点下面的按钮开始",
                 0, "开始连接", true)
         } else if (c == 0) {
             h.setState(
-                if (listen) "正在找对端" else "等待 Car+",
+                if (listen) "正在找对方设备" else "等待 Car+",
                 if (listen) "在自己所在的局域网里找开着车联的设备"
-                else "已在本机等端口，会把 Car+ 叫到前台建链",
+                else "还在等 Car+ 开端口，去 Car+ 界面点一下连接",
                 1, "停止等待", true
             )
         } else if (c < total) {
@@ -3189,7 +3189,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         syncEncodeSize()
         showCurtain()               // 盖掉上一轮留在屏幕上的最后那一帧
         startSession()
-        home?.setState("正在等待", "已开始监听，正在打开 Car+ 建链", 1, "停止等待", true)
+        home?.setState("正在等待 Car+", "如果一直没有进展，去 Car+ 界面点一下连接",
+            1, "停止等待", true)
         ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
     }
 
@@ -3235,7 +3236,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         KeepAliveService.stop(this)
         carPlusOpened = false
         showCurtain()
-        home?.setState("正在断开", "等对端把连接收完", 1, "请稍候", false)
+        home?.setState("正在断开", "等对方把连接收完", 1, "请稍候", false)
         val t = Thread({
             lk.disconnect("user stop")
             ui.post {
@@ -3656,7 +3657,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun pickConnMode(anchor: View) {
-        val items = arrayOf("自动连接", "连接对端")
+        val items = arrayOf("自动连接", "手动连接")
         Ui.dropdown(this, anchor, items, prefs?.connMode() ?: Prefs.MODE_AUTO) { idx ->
             applyConnMode(if (idx == 1) Prefs.MODE_PEER else Prefs.MODE_AUTO)
         }
@@ -3665,8 +3666,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 切换连接模式。两种模式的建链方向相反，所以正在连的那条必须拆掉重来。
      *
-     * 切到连接对端时会弹一次说明 —— 这一档要在对端手机上动手（开热点、进车联界面），
-     * 不明确说出来，界面会一直停在「找对端」而人不知道该做什么。
+     * 切到手动连接时会弹一次说明 —— 这一档要在另一台设备上动手（打开车联、选无线连接），
+     * 不明确说出来，界面会一直停在「正在找对端」而人不知道该做什么。
      */
     private fun applyConnMode(v: Int) {
         val p = prefs ?: return
@@ -3684,11 +3685,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (peer) {
             Ui.alert(
                 this,
-                "已切换到连接对端",
-                "本机不再拉起 Car+，改为在局域网里找那台开着车联的设备并连过去。\n\n"
-                        + "对端要做两件事：打开个人热点；在车联界面里选择"
-                        + "「百度CarLife+ 无线连接」，把端口开起来。\n\n"
-                        + "本机连上这个热点后会自动找到它，不用填地址。"
+                "已切换到手动连接",
+                "这一档需要你在另一台设备上手动连接：\n\n"
+                        + "打开车联，选「百度CarLife+ 无线连接」。\n\n"
+                        + "两台设备连在同一个网络里就行（对方开热点、本机连上它最省事），"
+                        + "本机会自己找过去，不用填地址。"
                         + if (linkWanted) "" else "\n\n回首页点「开始连接」开始找。",
                 arrayOf("知道了"),
                 null,
@@ -4325,7 +4326,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         showCurtain()               // 重连的第一秒屏幕上不该还留着上一轮的最后一帧
         val upSent = releaseGesture()
         val listen = peerMode()
-        hint(if (listen) "正在断开旧会话，然后重新找对端…"
+        hint(if (listen) "正在断开旧会话，然后重新找对方设备…"
         else "正在断开旧会话，然后拉起 Car+ 重新发起连接…")
         pushKeepAlive(
             "重连中…",

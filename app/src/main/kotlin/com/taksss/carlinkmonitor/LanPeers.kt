@@ -6,6 +6,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -112,6 +113,27 @@ object LanPeers {
                 s.close()
             } catch (ignored: Throwable) {
             }
+        }
+    }
+
+    /**
+     * 本机 [port] 上有没有人在监听。
+     *
+     * 做法是抢着 bind 一次：抢到了说明没人占，抢不到说明有 —— 比读 `/proc/net/tcp`
+     * 可靠，那几张表从 Android 10 起只给应用看自己的连接。
+     *
+     * 用途是分辨「端口没开」和「开了但连不上」：前者要等 Car+ 启动服务，后者是
+     * 地址族或绑定网卡的问题，改再多握手代码也没用。
+     */
+    fun listening(port: Int): Boolean {
+        return try {
+            val ss = ServerSocket()
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress("0.0.0.0", port), 1)
+            ss.close()
+            false
+        } catch (e: Throwable) {
+            true
         }
     }
 

@@ -31,7 +31,7 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     interface Actions {
         fun onDecoder(anchor: View)
 
-        /** 连接模式（自动连接 / 连接对端）。 */
+        /** 连接模式（自动连接 / 手动连接）。 */
         fun onConnMode(anchor: View)
 
         fun onTheme(anchor: View)
