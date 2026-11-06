@@ -9095,3 +9095,67 @@ return WARN
 | `aapt2 dump badging` | `versionCode='97' versionName='0.2.0'`（用户要求：说 0.3.0 之前不抬版本） |
 | dex 抽查 | `Frosted capture failed` 在（新类进包） |
 | 产物 | `dist/CarLinkMonitor-0.2.0.apk` |
+
+## 94. 0.2.0：底栏高度还原 56，离底收窄，磨砂换成 GPU 实时模糊
+
+### 94.1 上一轮改错了地方
+
+用户原话是「底栏有点太高了」，上一轮理解成**胶囊本身太高**，把 `NAV_HEIGHT` 从 56 压到 48。
+这一轮说清了：是**离屏幕底部太远**，高度要还原。
+
+真正的原因在 inset：
+
+```kotlin
+insets.getInsets(navigationBars() or systemGestures())   // 取两者的并集（各自取大）
+```
+
+`systemGestures` 描述的是「系统要吃掉多大一块做手势识别」，ColorOS 上二三十 dp 起步 ——
+拿它来当留白等于凭空多垫一截。三条加起来就是用户看到的「悬在半空」：
+
+```
+NAV_BOTTOM 12 + max(navigationBars, systemGestures) ≈ 12 + 30 ~ 48 = 40~60dp
+```
+
+改成只用 `navigationBars`（真实导航条高度）+ `NAV_BOTTOM` 6dp，并留 4dp 下限
+（有些 ROM 在手势导航下把 navigationBars 报成 0，不给下限胶囊会被手势条压住一半）。
+落一次日志 `Nav bar insets: navigationBars=… systemGestures=… bottom=…`，下轮有数字可调。
+
+`NAV_HEIGHT` 回到 **56**、item 内边距 3→4dp、圆角跟着 `NAV_HEIGHT / 2` 自动回到 28。
+
+### 94.2 磨砂：从「抓图 + CPU 模糊」换成「显示列表 + GPU 模糊」
+
+上一版是抓 1/6 小图再做盒式模糊，用户的评价是「太假」而且「只在首页有效、不像实时的」。
+三条都对得上：抓的是 `bd.draw(softwareCanvas)` 的**重绘**结果（不是屏幕上真正的那一帧），
+1/6 降采样 + 3×3 盒式模糊必然糊成一坨色块，而且只有滚动监听打点时才更新。
+
+这一版照 COUI 的 `coui-blur`（`layerBackdrop` + `textureBlur`）重写：
+
+```
+beginRecording() → pager.draw(canvas) 录进去 → endRecording() → setRenderEffect(blur)
+绘制：clipPath(胶囊) → drawRenderNode(node) → 盖 tint → 描边
+```
+
+四个要点：
+
+| 事项 | 做法 |
+|---|---|
+| 内容为什么是实时的 | 录进去的是各子 View 的 **RenderNode 引用**，不是像素；子 View 内容一变，引用跟着变 |
+| 模糊谁来算 | `RenderEffect.createBlurEffect(20dp, 20dp, CLAMP)`，每帧在 GPU 上现算 |
+| 边缘为什么不会发黑 | 本 View 比胶囊四周各**大出 2.2 倍模糊半径**，模糊取样够得到真实内容，再裁回胶囊 |
+| 什么时候要重录 | **只有几何变了**（滚动 / 换页 / 布局）：子 View 的位置是录制那一刻定下来的 |
+
+「只在首页有效」也顺带解决：背板不再是「抓首页那一条」，而是三页共用的翻页容器的显示列表。
+
+tint 顺手从 95% 降到约 57%（`0x91`）：上一版几乎不透光，糊得再准也看不出来。
+拿不到模糊（软件画布、`RenderEffect` 抛异常）就退回半透底色，日志 `Frosted …failed`。
+
+### 94.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 47 kt → **121 classes**，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='97' versionName='0.2.0'`（版本号按用户要求不动） |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `nav-frost` / `createBlurEffect` / `drawRenderNode` / `Nav bar insets` 都在（新路径进包） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk` |

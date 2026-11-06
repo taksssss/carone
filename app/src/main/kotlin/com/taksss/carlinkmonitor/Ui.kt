@@ -23,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -88,27 +89,26 @@ internal object Ui {
     const val PAGE_MARGIN = 18
 
     /**
-     * 悬浮底栏（数值是截图像素反推的，密度 3.0；高度 0.2.0 又压了一档）。
+     * 悬浮底栏（数值是截图像素反推的，密度 3.0）。
      *
      * ```
-     * 高    170px / 3 = 56.7dp  → 原取 56，0.2.0 按用户「有点太高」改成 **48**
+     * 高    170px / 3 = 56.7dp  → **56**
      * 宽    873px / 3 = 291dp   → 占屏 873/1272 = **68.6%**
      * 圆角  **全胶囊** = 高的一半（跟着高度自动变，不再是写死的 28）
      * 图标  60px / 3 = 20dp 上下 → 取 24（与系统图标的 24dp 网格对齐）
      * 标签  44px / 3 ≈ 14.7dp 字高 → 11sp
      * ```
      *
-     * 高度 48 不是测量值，是**主观收窄**：投影留白 14 + 胶囊 56 + 离底 12 叠起来，
-     * 底栏在页面下缘占掉将近四分之一屏高的视觉重量，比参考应用更「压」。48 是
-     * Android 底栏的通用档，24dp 图标 + 11sp 标签（`includeFontPadding = false`）
-     * 一共约 47dp，正好装得下 —— 再矮就得砍图标或字号了。
+     * 0.2.0 曾按用户「有点太高了」把高度压到 48，下一轮就还原成 56 了 —— 用户说的
+     * 「太高」指的是**底栏离屏幕底部太远**（[NAV_BOTTOM] 12 + 手势区 inset 叠起来
+     * 有 40dp 上下），不是胶囊本身胖。高度只跟「装得下 24dp 图标 + 11sp 标签」有关。
      *
      * **宽度是屏宽的比例，不是固定 dp**。0.1.3 用「三个 88dp 的 item 撑出 288dp」，
      * 在 424dp 宽的机器上正好等于 291dp，看着没问题；换到 393dp / 360dp 的机器上
      * 就占到了 73% / 80%，一眼比参考应用胖 —— 用户就是这么看出来的。比例才是
      * 「对齐」的本义：任何屏宽都保持 68.6%，左右留白同比例。
      */
-    const val NAV_HEIGHT = 48
+    const val NAV_HEIGHT = 56
 
     /** 底栏宽 / 屏宽。目标应用实测 873px ÷ 1272px。 */
     const val NAV_WIDTH_RATIO = 0.686f
@@ -119,7 +119,15 @@ internal object Ui {
     /** 离屏幕左右边缘的最小留白（窄屏兜底）。 */
     const val NAV_MIN_MARGIN = 24
 
-    const val NAV_BOTTOM = 12
+    /**
+     * 胶囊底边到「导航条上沿」的距离（dp）。
+     *
+     * 0.2.0 原来是 12，用户反馈「离底下太远」—— 原因不只是这个数：inset 取的是
+     * `navigationBars` **和** `systemGestures` 的较大值，手势区 inset 是给「手势识别
+     * 区域」用的（24~48dp），拿来做布局就等于凭空多垫一大截。现在只用
+     * `navigationBars`（真实导航条高度，手势导航时通常只有几个 dp），再加这 6dp。
+     */
+    const val NAV_BOTTOM = 6
 
     /** 全胶囊：圆角 = 高的一半。 */
     const val NAV_RADIUS = NAV_HEIGHT / 2f
@@ -138,6 +146,15 @@ internal object Ui {
 
     /** 投影高度（dp）。COUI 的 FloatingToolbar 默认 4，悬浮导航栏那样的小面板 4~8 都合理。 */
     const val NAV_LIFT = 8
+
+    /**
+     * 底栏磨砂的模糊半径（dp）。
+     *
+     * COUI `coui-blur` 的默认值就是 20 —— 再小像「没擦干净的玻璃」，再大背后什么都
+     * 认不出来。模糊在 GPU 上算，代价跟半径关系不大、跟**面积**关系大，所以背板
+     * 只比胶囊大一圈，不是整屏。
+     */
+    const val FROST_BLUR_DP = 20f
 
     // ------------------------------------------------------------ 颜色（M3 color roles）
 
@@ -1041,8 +1058,8 @@ internal object Ui {
      * Coui 的悬浮底栏（0.1.1 起，0.1.2 按 COUI 库的常量表校正）。
      *
      * ```
-     * 形态   高 48dp、全胶囊（圆角 24）、占屏宽 68.6% 居中、离导航条 12dp
-     * 本体   亮 = 半透磨砂 + 8dp 投影；暗 = 半透磨砂 + 投影 + 1dp 描边
+     * 形态   高 56dp、全胶囊（圆角 28）、占屏宽 68.6% 居中、离导航条 6dp
+     * 本体   亮 = 实时磨砂（GPU 模糊）+ 8dp 投影；暗 = 同左 + 1dp 描边
      * 图标   24dp；选中 filled，未选中 outlined + 次级灰
      * 标签   11sp；选中加粗变实色，未选中常规灰
      * 栏内   左右各 12dp，三个 item 均分
@@ -1053,7 +1070,7 @@ internal object Ui {
      * 胶囊才是看得见的那一块。外层上内边距不能是 0 —— 投影先画到视图外、再由父容器裁，
      * 胶囊顶到外层上边界时上边缘那圈投影会被整条裁掉（0.1.1 就是这样丢掉上半圈阴影的）。
      *
-     * @param backdrop 磨砂要抓的那块背景（三页的翻页容器）。传 null 就退化成纯半透色。
+     * @param backdrop 磨砂要模糊的那块背景（三页的翻页容器）。传 null 就退化成纯半透色。
      */
     @JvmStatic
     fun navigationBar(
@@ -1072,12 +1089,27 @@ internal object Ui {
             setPadding(hMargin, vTop, hMargin, vBottom)
             layoutParams = FrameLayout.LayoutParams(MATCH, WRAP)
         }
-        // 避开手势条：inset 加在外层的下内边距上，胶囊本身高度不变
+        // 避开导航条：inset 加在外层的下内边距上，胶囊本身高度不变。
+        //
+        // **只取 navigationBars，不能并上 systemGestures**：手势区 inset 描述的是
+        // 「系统要吃掉多大一块做手势识别」（24~48dp），本来就不该整块让出来做留白。
+        // 0.2.0 用 max(两者) 的结果是胶囊离屏幕底边 40dp 上下，用户的原话是「太远」。
+        var insetLogged = false
         outer.setOnApplyWindowInsetsListener { v, insets ->
-            val ins = insets.getInsets(
-                WindowInsets.Type.navigationBars() or WindowInsets.Type.systemGestures()
-            )
-            v.setPadding(hMargin, vTop, hMargin, vBottom + max(ins.bottom, 0))
+            val ins = insets.getInsets(WindowInsets.Type.navigationBars())
+            val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
+            // 留一个下限（4dp）：少数 ROM 在手势导航下把 navigationBars 报成 0，
+            // 那样胶囊会贴着屏幕底边、被手势条压住一半。
+            val extra = max(ins.bottom, dp(a, 4f))
+            v.setPadding(hMargin, vTop, hMargin, vBottom + extra)
+            if (!insetLogged) {
+                insetLogged = true
+                AppLog.i(
+                    "NAV", "Nav bar insets: navigationBars=" + ins.bottom
+                            + "px, systemGestures=" + gestures.bottom
+                            + "px, bottom=" + (vBottom + extra) + "px"
+                )
+            }
             insets
         }
 
@@ -1090,11 +1122,12 @@ internal object Ui {
             min((screenW * NAV_WIDTH_RATIO).roundToInt(), screenW - 2 * hMargin)
         )
 
-        // 背景 = **半透磨砂**（[Frosted]）+ elevation 投影。
+        // 背景 = **实时磨砂**（[Frosted]，GPU 模糊）+ elevation 投影。
         //
-        // 0.1.4 试过自绘玻璃又撤掉（滚动时糊成一片）；0.2.0 用户明确要「半透磨砂」，
-        // 所以重做了一版更克制的：只在内容变了的时候抓、抓 1/6 的小图、只抓胶囊那一条。
-        // 胶囊自身的底色是**兜底**：抓不到背景（还没布局）时它就是那层半透色。
+        // 0.1.4 试过自绘玻璃又撤掉（滚动时糊成一片）；0.2.0 先做了一版「抓 1/6 小图 +
+        // CPU 盒式模糊」，用户一眼看出「太假、不像实时的」，于是换成 COUI `coui-blur`
+        // 的路子：把背后内容录成显示列表 → 挂 `RenderEffect` 模糊 → 裁成胶囊。
+        // 胶囊自身的底色是**兜底**：模糊拿不到（软件画布）时它就是那层半透色。
         //
         // 暗色下投影落在纯黑上等于没有，所以补 1dp 描边把轮廓拉出来
         // （对应 COUI 的 `showDivider`）。描边由磨砂层自己画在最上面，
@@ -1112,15 +1145,29 @@ internal object Ui {
             )
         )
 
-        // 磨砂背板：铺在胶囊最底下（在图标/标签之下、在背景之上）
+        // 磨砂背板：铺在胶囊最底下（在图标/标签之下、在背景之上）。
+        //
+        // 它比胶囊四周各**大出 pad**：模糊取样够不到真实像素时会往边缘拉色，胶囊边上
+        // 就会出现一圈发暗的光晕。多录一圈真实内容、画的时候再裁回胶囊，边缘才干净。
+        // pad 取 2.2 倍模糊半径（Skia 的高斯大约扩散到 1.7 倍半径，留点余量）。
         if (backdrop != null) {
+            val blurPx = dp(a, FROST_BLUR_DP).toFloat()
+            val pad = ceil(blurPx * 2.2f).toInt()
             val frost = Frosted(a)
             frost.radiusDp = NAV_RADIUS
+            frost.blurDp = FROST_BLUR_DP
+            frost.padPx = pad
             frost.baseColor = base
-            frost.tint = if (dark) 0x4D000000 else 0x59FFFFFF
+            // tint 不能太厚：0.2.0 第一版盖了 95% 的白，糊得再准也看不见 —— 磨砂的
+            // 观感一半来自「背后的颜色透上来」，留五成上下才像玻璃。
+            frost.tint = if (dark) 0x911A1A1A.toInt() else 0x91FFFFFF.toInt()
             frost.borderColor = NAV_EDGE
             frost.backdrop = backdrop
-            pill.addView(frost, FrameLayout.LayoutParams(MATCH, MATCH))
+            pill.addView(
+                frost, FrameLayout.LayoutParams(
+                    pillW + 2 * pad, dp(a, NAV_HEIGHT.toFloat()) + 2 * pad, Gravity.CENTER
+                )
+            )
             bar.frosted = frost
         }
 
@@ -1138,13 +1185,13 @@ internal object Ui {
         for (i in labels.indices) {
             val item = LinearLayout(a)
             item.orientation = LinearLayout.VERTICAL
-            // CENTER 而不是 CENTER_HORIZONTAL：48dp 里装 24 图标 + 2 间距 + 11sp 标签
-            // 还剩几个 dp，竖直居中才让它上下平分；靠顶对齐会全堆在下面留一条空。
+            // CENTER 而不是 CENTER_HORIZONTAL：竖直居中让「图标 + 标签」这块整体居中，
+            // 靠顶对齐会全堆在上面、底下耷拉一条空的。
             item.gravity = Gravity.CENTER
-            item.setPadding(0, dp(a, 3f), 0, dp(a, 3f))
+            item.setPadding(0, dp(a, 4f), 0, dp(a, 4f))
             item.isClickable = true
             item.isFocusable = true
-            // 可点区域不小于 48dp；整块 item（胶囊高 48dp、等分宽度）都算它
+            // 可点区域不小于 48dp；整块 item（胶囊高 56dp、等分宽度）都算它
             item.minimumHeight = dp(a, 48f)
             item.background = ripple(0, NAV_RADIUS, STATE_12, a)
 

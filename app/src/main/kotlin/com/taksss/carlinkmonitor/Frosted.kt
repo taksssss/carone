@@ -1,85 +1,108 @@
 package com.taksss.carlinkmonitor
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
-import android.os.SystemClock
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.Shader
 import android.view.View
 import kotlin.math.max
 
 /**
- * 底栏的磨砂背板 —— 「半透磨砂」真正落地的那一块。
+ * 底栏的磨砂背板 —— **GPU 实时模糊**，不是抓图后逐帧重画。
  *
- * 系统没有给第三方应用「模糊背后的内容」的能力（`Window.setBackgroundBlurRadius`
- * 模糊的是整个窗口之外，`RenderEffect` 模糊的是**自己**的内容），所以只能自己抓：
+ * 做法照 COUI 的 `coui-blur`（`layerBackdrop` + `textureBlur`）：把身下的内容录成一张
+ * 显示列表，挂一个 [RenderEffect] 的模糊上去，画的时候裁成胶囊。整条链路都在 GPU：
  *
  * ```
- *   1. 把胶囊正下方那一块从 [backdrop] 上抓下来，画进一张 1/6 的小图（缩放后绘制，成本很低）
- *   2. 在这张小图上做两趟盒式模糊（145×28 像素，亚毫秒）
- *   3. 放大铺回胶囊，再盖一层 [tint] —— 看上去就是磨砂玻璃
+ *   beginRecording() → 把 Pager 画进来 → endRecording() → setRenderEffect(blur)
+ *   画的时候：clipPath(胶囊) → drawRenderNode(node) → 盖一层 tint → 描边
  * ```
  *
- * 和 0.1.4 被撤掉的那版自绘玻璃的区别在两处，也是当时「滚动时糊成一片」的两个原因：
- * - **不做逐帧全量重绘**：只在 `dirty`（背后滚动了 / 换页了）或久了（[STALE_MS]）才重抓，
- *   且两次之间至少隔 [MIN_GAP_MS] —— 抓一次 1/6 的小图比每帧重绘整个页面便宜得多
- * - **裁到胶囊范围内**：`clipRect` 之后 ViewGroup 会把不相交的子视图快速跳过，
- *   绘制量只和「压在线下面那几行」有关，不是整页
+ * 三个关键点在「录进去的是什么」：
  *
- * 抓不到（还没布局、页面不可见）时画 [baseColor] 兜底，看起来仍然是半透的底色。
+ * 1. **录的是引用，不是像素**。`pager.draw(canvas)` 走的是 View 树的硬件路径，录进
+ *    显示列表的是各个子 View 的 RenderNode **引用**（不是一个位图）。所以背板内容
+ *    一变（列表滚动、文字刷新、切页），这张显示列表不用重录，画的时候自然是新的。
+ * 2. **模糊每帧现算**。`RenderEffect` 挂在节点上，每次绘制都重新作用于当前内容 ——
+ *    滚动时磨砂是跟手的，没有「抓一次用 400ms」那种滞后感。
+ * 3. **本 View 比胶囊大一圈**（[padPx]）。模糊在取样够不到真实像素时会往边缘拉色
+ *    （CLAMP），落在胶囊边上就是一圈发暗的光晕；所以录的范围往外扩 [padPx]，画的时候
+ *    再裁回胶囊 —— 边上用的是真实内容，不会有光圈。
+ *
+ * 唯一需要重录的情况是**几何变了**（滚动、换页、换尺寸）：子 View 的位置是录进显示
+ * 列表的那一刻定下来的，内容不必重录、位置必须。这些时机由 [markDirty] 打点。
+ *
+ * 模糊拿不到时（软件画布、设备不支持）退回半透底色，不会露白。
  */
 internal class Frosted(c: Context) : View(c) {
 
-    /** 抓取对象（三页的翻页容器）。设进来时会挂上滚动监听。 */
+    /** 要模糊的那块背景（三页的翻页容器）。 */
     var backdrop: View? = null
         set(v) {
+            if (field === v) {
+                return
+            }
+            val old = field
             field = v
-            hook()
+            if (old != null) {
+                old.removeOnLayoutChangeListener(layoutWatch)
+            }
+            v?.addOnLayoutChangeListener(layoutWatch)
+            v?.viewTreeObserver?.let { vt ->
+                // 滚动 / 翻页改的是「子 View 的位置」，而位置是录进显示列表那一刻定下的，
+                // 所以这两个信号要重录；内容本身的刷新不需要（录进去的是节点引用）。
+                vt.addOnScrollChangedListener { markDirty() }
+                vt.addOnGlobalLayoutListener { markDirty() }
+            }
+            markDirty()
         }
 
     /** 胶囊圆角（dp），与底栏的全胶囊一致。 */
-    var radiusDp = 24f
+    var radiusDp = 28f
 
-    /** 降采样倍数：6 表示 1/6 分辨率。越小越省、越糊。 */
-    var scale = 6
+    /** 模糊半径（dp）。COUI 的默认值是 20。 */
+    var blurDp = 20f
 
-    /** 小图上的模糊半径（px）。5 在小图里约等于原图 30px ≈ 8dp 的模糊。 */
-    var blurRadius = 5
+    /** 本 View 比胶囊每边各大出多少 px —— 留给模糊取样，见类注释第 3 条。 */
+    var padPx = 0
 
-    /** 抓不到时铺的底色（半透）。 */
+    /** 抓不到背景时铺的底色（半透）。 */
     var baseColor = 0xF2FFFFFF.toInt()
 
-    /** 磨砂之上再盖的一层半透色，决定「玻璃的偏色」。 */
-    var tint = 0x59FFFFFF
+    /** 磨砂之上盖的一层半透色，决定玻璃的偏色。 */
+    var tint = 0x91FFFFFF.toInt()
 
     /** 一圈描边（0 = 不画）。暗色下投影落在纯黑上等于没有，全靠它拉出轮廓。 */
     var borderColor = 0
 
-    private var bmp: Bitmap? = null
-    private var pixels: IntArray? = null
-    private var scratch: IntArray? = null
-    private var dirty = true
-    private var lastAt = 0L
-    private var hooked: View? = null
-
-    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val node = RenderNode("nav-frost")
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val path = Path()
     private val rrect = RectF()
-    private val dst = Rect()
+    private val me = IntArray(2)
+    private val there = IntArray(2)
 
-    /** 背后的内容变了（滚动 / 换页）—— 下一帧重抓。 */
+    /** 需要重录：几何变了 / 尺寸变了 / 刚设进来。 */
+    private var dirty = true
+
+    /** 录过至少一次、且没坏掉，才敢直接画节点。 */
+    private var recorded = false
+    private var broken = false
+    private var fails = 0
+    private var effectRadius = -1f
+    private var recDX = Int.MIN_VALUE
+    private var recDY = Int.MIN_VALUE
+
+    private val layoutWatch = OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> markDirty() }
+
+    /** 位置/尺寸变了：下一帧重录一遍显示列表。 */
     fun markDirty() {
         dirty = true
         invalidate()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        hook()
     }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
@@ -87,148 +110,138 @@ internal class Frosted(c: Context) : View(c) {
         dirty = true
     }
 
-    private fun hook() {
-        val bd = backdrop ?: return
-        if (hooked === bd) {
-            return
-        }
-        hooked = bd
-        // 页面滚动不会 invalidate 到我们这块（damage 区域不同），所以主动记一笔
-        bd.viewTreeObserver.addOnScrollChangedListener { markDirty() }
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        backdrop?.removeOnLayoutChangeListener(layoutWatch)
     }
 
     override fun onDraw(canvas: Canvas) {
-        val now = SystemClock.uptimeMillis()
-        val stale = now - lastAt >= STALE_MS
-        if (width > 0 && height > 0 && (dirty || stale) && now - lastAt >= MIN_GAP_MS) {
-            dirty = false
-            lastAt = now
-            capture()
-        }
-        val b = bmp
-        if (b == null) {
-            canvas.drawColor(baseColor)
+        val rr = pillRect()
+        if (rr.width() <= 1f || rr.height() <= 1f) {
             return
         }
-        // 圆角裁掉四角：胶囊是全圆角，方形的位图不裁会在两端露出直角
-        val r = Ui.dp(context, radiusDp).toFloat()
-        rrect.set(0f, 0f, width.toFloat(), height.toFloat())
-        path.reset()
-        path.addRoundRect(rrect, r, r, Path.Direction.CW)
+        val bd = backdrop
+        if (bd != null && !broken && canvas.isHardwareAccelerated) {
+            syncEffect()
+            if (dirty || moved(bd)) {
+                record(bd)
+            }
+            if (recorded && !broken && drawBlur(canvas, rr)) {
+                drawBorder(canvas, rr)
+                return
+            }
+        }
+        // 兜底：半透底色。磨砂只是装饰，不能因为它把界面搞坏
         val save = canvas.save()
-        canvas.clipPath(path)
-        dst.set(0, 0, width, height)
-        canvas.drawBitmap(b, null, dst, paint)
-        canvas.drawColor(tint)
+        canvas.clipPath(pillPath(rr))
+        canvas.drawColor(baseColor)
         canvas.restoreToCount(save)
-        // 描边画在裁剪之外：胶囊边缘那半圈不能被自己的 clip 切掉
-        if (borderColor != 0) {
-            val sw = max(1f, Ui.dp(context, 1f).toFloat())
-            strokePaint.color = borderColor
-            strokePaint.strokeWidth = sw
-            rrect.inset(sw / 2f, sw / 2f)
-            canvas.drawRoundRect(rrect, r - sw / 2f, r - sw / 2f, strokePaint)
+        drawBorder(canvas, rr)
+    }
+
+    /** 胶囊在本 View 里的位置：四周各留 [padPx] 给模糊取样。 */
+    private fun pillRect(): RectF {
+        val p = padPx.toFloat()
+        rrect.set(p, p, width - p, height - p)
+        return rrect
+    }
+
+    private fun pillPath(rr: RectF): Path {
+        val r = max(0f, Ui.dp(context, radiusDp).toFloat())
+        path.reset()
+        path.addRoundRect(rr, r, r, Path.Direction.CW)
+        return path
+    }
+
+    /** 把胶囊区域画成「模糊后的背景 + 一层 tint」。 */
+    private fun drawBlur(canvas: Canvas, rr: RectF): Boolean {
+        val save = canvas.save()
+        try {
+            canvas.clipPath(pillPath(rr))
+            canvas.drawRenderNode(node)
+            canvas.drawColor(tint)
+            return true
+        } catch (t: Throwable) {
+            broken = true
+            AppLog.w("NAV", "Frosted blur failed, falling back to a flat tint: " + t.message)
+            return false
+        } finally {
+            canvas.restoreToCount(save)
         }
     }
 
-    /** 抓一次背景：缩放画进小图 → 盒式模糊。 */
-    private fun capture() {
-        val bd = backdrop ?: return
-        if (!bd.isShown || bd.width <= 0 || bd.height <= 0) {
+    private fun drawBorder(canvas: Canvas, rr: RectF) {
+        if (borderColor == 0) {
             return
         }
-        val w = width
-        val h = height
-        val sw = max(12, w / scale)
-        val sh = max(8, h / scale)
-        var b = bmp
-        if (b == null || b.width != sw || b.height != sh) {
-            b = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
-            bmp = b
-            pixels = IntArray(sw * sh)
-            scratch = IntArray(sw * sh)
+        val sw = max(1f, Ui.dp(context, 1f).toFloat())
+        strokePaint.color = borderColor
+        strokePaint.strokeWidth = sw
+        val r = max(0f, Ui.dp(context, radiusDp).toFloat() - sw / 2f)
+        // 用局部变量记原始边界：rr 可能就是共享的 rrect，就地改会把原值一起改掉
+        val l = rr.left
+        val t = rr.top
+        val rt = rr.right
+        val b = rr.bottom
+        rrect.set(l + sw / 2f, t + sw / 2f, rt - sw / 2f, b - sw / 2f)
+        canvas.drawRoundRect(rrect, r, r, strokePaint)
+        rrect.set(l, t, rt, b)
+    }
+
+    /** 模糊半径换算成像素后挂到节点上；半径变了要重录（节点属性与内容无关，但省事）。 */
+    private fun syncEffect() {
+        val r = Ui.dp(context, blurDp).toFloat()
+        if (r == effectRadius) {
+            return
         }
-        val out = pixels ?: return
-        val tmp = scratch ?: return
+        effectRadius = r
         try {
-            val c = Canvas(b)
-            // 先铺底色再画背景：小图是不透明的，后面只算 RGB 就够了
-            c.drawColor(baseColor)
-            val me = IntArray(2)
-            getLocationInWindow(me)
-            val there = IntArray(2)
-            bd.getLocationInWindow(there)
-            val dx = (me[0] - there[0]).toFloat()
-            val dy = (me[1] - there[1]).toFloat()
-            c.scale(sw.toFloat() / w, sh.toFloat() / h)
-            c.translate(-dx, -dy)
-            c.clipRect(dx, dy, dx + w, dy + h)
-            bd.draw(c)
-            b.getPixels(out, 0, sw, 0, 0, sw, sh)
-            if (blurRadius > 0) {
-                boxBlur(out, tmp, sw, sh, blurRadius)
-            }
-            b.setPixels(out, 0, sw, 0, 0, sw, sh)
-        } catch (e: Throwable) {
-            // 抓不到就继续用上一张（或底色）：磨砂只是装饰，不能因为它崩掉界面
-            AppLog.w("NAV", "Frosted capture failed: " + e.message)
+            node.setRenderEffect(
+                if (r <= 0f) null else RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP)
+            )
+        } catch (t: Throwable) {
+            broken = true
+            AppLog.w("NAV", "Frosted: no RenderEffect support: " + t.message)
         }
     }
 
-    companion object {
-        /** 两次抓取的最小间隔（ms）：≈30fps，滚动时够顺、不至于每帧都抓。 */
-        private const val MIN_GAP_MS = 32L
+    /** 背景在窗口里挪过位置（换页、布局变化）就得重录：位置是录进显示列表的。 */
+    private fun moved(bd: View): Boolean {
+        getLocationInWindow(me)
+        bd.getLocationInWindow(there)
+        return there[0] - me[0] != recDX || there[1] - me[1] != recDY
+    }
 
-        /** 多久没抓过就补一次：页面里没有滚动但内容变了（状态文字刷新）也能跟上。 */
-        private const val STALE_MS = 400L
-
-        /**
-         * 两趟可分离盒式模糊（横一趟、竖一趟），等价于半径更大的近似高斯。
-         *
-         * 只算 RGB、A 直接给 255：小图是先铺底色再画背景的，本来就不透明。
-         */
-        private fun boxBlur(px: IntArray, tmp: IntArray, w: Int, h: Int, r: Int) {
-            val d = 2 * r + 1
-            // 横向
-            for (y in 0 until h) {
-                val row = y * w
-                var sr = 0
-                var sg = 0
-                var sb = 0
-                for (i in -r..r) {
-                    val p = px[row + i.coerceIn(0, w - 1)]
-                    sr += p ushr 16 and 0xFF
-                    sg += p ushr 8 and 0xFF
-                    sb += p and 0xFF
-                }
-                for (x in 0 until w) {
-                    tmp[row + x] = (0xFF shl 24) or (sr / d shl 16) or (sg / d shl 8) or (sb / d)
-                    val out = px[row + (x - r).coerceIn(0, w - 1)]
-                    val inn = px[row + (x + r + 1).coerceIn(0, w - 1)]
-                    sr += (inn ushr 16 and 0xFF) - (out ushr 16 and 0xFF)
-                    sg += (inn ushr 8 and 0xFF) - (out ushr 8 and 0xFF)
-                    sb += (inn and 0xFF) - (out and 0xFF)
-                }
+    /**
+     * 重录显示列表。
+     *
+     * `bd.draw(c)` 走的是 View 的硬件路径，录进去的是子 View 的节点引用 —— 所以之后
+     * 内容怎么变都不用再录，只有位置/尺寸变了才需要这一趟。
+     */
+    private fun record(bd: View) {
+        getLocationInWindow(me)
+        bd.getLocationInWindow(there)
+        val dx = there[0] - me[0]
+        val dy = there[1] - me[1]
+        try {
+            node.setPosition(0, 0, width, height)
+            val c = node.beginRecording()
+            try {
+                c.translate(dx.toFloat(), dy.toFloat())
+                bd.draw(c)
+            } finally {
+                // 无论成功失败都要收尾：节点停在「录制中」会让后面所有绘制崩掉
+                node.endRecording()
             }
-            // 纵向
-            for (x in 0 until w) {
-                var sr = 0
-                var sg = 0
-                var sb = 0
-                for (i in -r..r) {
-                    val p = tmp[i.coerceIn(0, h - 1) * w + x]
-                    sr += p ushr 16 and 0xFF
-                    sg += p ushr 8 and 0xFF
-                    sb += p and 0xFF
-                }
-                for (y in 0 until h) {
-                    px[y * w + x] = (0xFF shl 24) or (sr / d shl 16) or (sg / d shl 8) or (sb / d)
-                    val out = tmp[(y - r).coerceIn(0, h - 1) * w + x]
-                    val inn = tmp[(y + r + 1).coerceIn(0, h - 1) * w + x]
-                    sr += (inn ushr 16 and 0xFF) - (out ushr 16 and 0xFF)
-                    sg += (inn ushr 8 and 0xFF) - (out ushr 8 and 0xFF)
-                    sb += (inn and 0xFF) - (out and 0xFF)
-                }
+            recDX = dx
+            recDY = dy
+            recorded = true
+            dirty = false
+        } catch (t: Throwable) {
+            fails++
+            AppLog.w("NAV", "Frosted record failed (" + fails + "): " + t.message)
+            if (fails >= 3) {
+                broken = true
             }
         }
     }
