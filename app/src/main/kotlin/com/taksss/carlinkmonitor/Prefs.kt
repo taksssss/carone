@@ -34,6 +34,25 @@ internal class Prefs(c: Context) {
     }
 
     /**
+     * 连接模式：**自动连接 / 仅监听**，默认自动连接。
+     *
+     * 自动连接是 Car+ 在这一侧的标准路径 —— 把 CarlifeActivity 叫起来，它在
+     * `127.0.0.1` 上开好七条端口，我们再连上去，这一侧是手机侧（客户端）。
+     *
+     * 仅监听反过来：本机自己把七条端口开起来当**车机侧**（服务端），等对端连进来。
+     * 没有 `com.oplus.ocar` 的设备（其他品牌的手机、平板）只能用这一档，
+     * 对端得是普通的 CarLife 手机端，并在车联界面里选「百度CarLife+ 无线连接」。
+     */
+    fun connMode(): Int {
+        val v = sp.getInt("connMode", MODE_AUTO)
+        return if (v == MODE_LISTEN) MODE_LISTEN else MODE_AUTO
+    }
+
+    fun setConnMode(v: Int) {
+        sp.edit().putInt("connMode", if (v == MODE_LISTEN) MODE_LISTEN else MODE_AUTO).commit()
+    }
+
+    /**
      * 投屏方向：**只有横屏 / 竖屏两档，默认横屏**。
      *
      * 以前还有「自动」：等画面宽高出来再决定朝哪边转。它的问题不在判断本身，
@@ -254,6 +273,12 @@ internal class Prefs(c: Context) {
         /** 主题：强制暗色。 */
         const val THEME_DARK = 2
 
+        /** 连接模式：自动连接（拉起 Car+ 并连本机端口，默认）。 */
+        const val MODE_AUTO = 0
+
+        /** 连接模式：仅监听（本机开七条端口当车机侧，等对端连入）。 */
+        const val MODE_LISTEN = 1
+
         /** 偏好文件名。全工程只此一份 —— [DbgApp] 也走这里，别再硬编码一遍。 */
         const val FILE = "cldbg-prefs"
 
@@ -294,5 +319,9 @@ internal class Prefs(c: Context) {
             THEME_DARK -> "暗色"
             else -> "跟随系统"
         }
+
+        /** 设置页那一行和下拉框共用这一个名字，改一处就得一起改。 */
+        @JvmStatic
+        fun connModeName(v: Int): String = if (v == MODE_LISTEN) "仅监听" else "自动连接"
     }
 }

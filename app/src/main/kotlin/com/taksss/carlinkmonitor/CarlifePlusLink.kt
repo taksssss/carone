@@ -4,11 +4,15 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -154,6 +158,25 @@ class CarlifePlusLink {
 
     @Volatile
     private var host = "127.0.0.1"
+
+    /**
+     * 仅监听模式：不开客户端连接，改为在本机七条端口上监听，等对端连进来。
+     *
+     * 两种模式对应 CarLife 的两个角色 ——
+     *
+     * ```
+     *   自动连接（默认）：拉 CarlifeActivity 让 Car+ 开端口 → 这一侧是手机侧（客户端）
+     *   仅监听          ：本机自己开端口等对方连 → 这一侧是车机侧（服务端）
+     * ```
+     *
+     * 后者是给没有 `com.oplus.ocar` 的设备（其他品牌的手机、平板）用的：
+     * 那些机器上只能装普通 CarLife 手机端，由它来连我们。
+     */
+    @Volatile
+    private var serverMode = false
+
+    /** 仅监听模式下已经 bind 的端口。accept 完或失败都要关掉，否则下一轮 bind 会冲突。 */
+    private val servers = ConcurrentHashMap<CarlifeChannel, ServerSocket>()
 
     @Volatile
     private var connectTimeoutMs = 800
@@ -347,6 +370,11 @@ class CarlifePlusLink {
         if (m != null) {
             firstFrame = m
         }
+    }
+
+    /** 切换连接模式。下一轮建链生效 —— 正在跑的会话不会被这一下打断。 */
+    fun setServerMode(v: Boolean) {
+        serverMode = v
     }
 
     /**
@@ -727,6 +755,9 @@ class CarlifePlusLink {
 
     private fun connectAll(round: Int): Boolean {
         val session = ++currentSession
+        if (serverMode) {
+            return acceptAll(round, session)
+        }
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
                 + " (round " + round + ", first-frame policy=" + firstFrame.label + ")")
         notifyState("等待 Car+ 监听端口…", 0, CHANNEL_COUNT)
@@ -790,6 +821,196 @@ class CarlifePlusLink {
         return ok > 0
     }
 
+    /**
+     * 仅监听模式的建链：本机把七条端口开起来当车机侧，等对端连进来。
+     *
+     * 和 [connectAll] 的差别只有「谁先发起」。七条端口**同时** accept ——
+     * 对端的连接顺序不受我们控制，按顺序 accept 会把它先到的那几条压在 backlog 里，
+     * 表现出来就是「连上了却一条通道都建不起来」。
+     *
+     * 全部到齐才算这一轮成功：只来一半的话读线程会立刻空转，而握手必须七条齐备。
+     * 超时就把已经接住的也关掉重来，别留一半的会话在那儿占着端口。
+     */
+    private fun acceptAll(round: Int, session: Int): Boolean {
+        AppLog.i("CarLife+", "Listen mode, round " + round + ": binding the seven CarLife "
+                + "ports and waiting for the peer (this side acts as the head unit)")
+        notifyState("正在监听端口，等待对方连入…", 0, CHANNEL_COUNT)
+        if (!bindServers()) {
+            // 端口被别人占着时重试本身没意义（占用者不会自己让开），但也不能就此收工：
+            // 用户可能正要去强停 Car+。等一会儿再走一轮，顺带把重试压到 20 秒一次，
+            // 免得同一条错误把日志刷满。
+            waitWhileActive(PORT_BUSY_RETRY_MS, session)
+            return false
+        }
+        val arrived = AtomicInteger()
+        try {
+            for (ch in CarlifeChannel.entries) {
+                val t = Thread({
+                    val s = acceptOne(ch, session) ?: return@Thread
+                    adopt(ch, s, "accepted")
+                    val n = arrived.incrementAndGet()
+                    AppLog.i("CarLife+", "Channel " + ch + " is in (" + n + "/"
+                            + CHANNEL_COUNT + ")")
+                    notifyState("正在接入对方", n, CHANNEL_COUNT)
+                }, "carlife-listen-" + ch.name)
+                t.isDaemon = true
+                t.start()
+            }
+            val deadline = System.currentTimeMillis() + LISTEN_WAIT_MS
+            while (running && session == currentSession && arrived.get() < CHANNEL_COUNT
+                && System.currentTimeMillis() < deadline
+            ) {
+                sleep(100)
+            }
+            if (arrived.get() < CHANNEL_COUNT) {
+                val why = if (!running || session != currentSession) "cancelled"
+                else "nothing more arrived within " + (LISTEN_WAIT_MS / 1000) + "s"
+                AppLog.w("CarLife+", "Listen round ended ($why) with " + arrived.get() + "/"
+                        + CHANNEL_COUNT + " channels; closing them and starting over")
+                notifyState("等待对方连接（" + arrived.get() + "/" + CHANNEL_COUNT + "）",
+                    arrived.get(), CHANNEL_COUNT)
+                for (ch in CarlifeChannel.entries) {
+                    close(ch)
+                }
+                return false
+            }
+        } finally {
+            // accept 完就没用了：留着只会让下一轮 bind 撞上自己
+            closeServers()
+        }
+        AppLog.i("CarLife+", "All " + CHANNEL_COUNT + " channels accepted from " + peerNames())
+        notifyState("已连接", CHANNEL_COUNT, CHANNEL_COUNT)
+        startHandshake(session)
+        return true
+    }
+
+    /**
+     * 把七条端口全开起来。**一条都不能漏**：少一条时对端会连到一半再断，
+     * 而且不会告诉我们缺的是哪条。
+     *
+     * 端口被占用是这里最常见的失败（上一轮没关干净，或本机 Car+ 还开着），
+     * 遇到就整组放弃 —— 只开一半比干脆不开更难查。
+     */
+    private fun bindServers(): Boolean {
+        var ok = 0
+        var firstFailure: String? = null
+        var firstError: Throwable? = null
+        for (ch in CarlifeChannel.entries) {
+            try {
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                // 绑 0.0.0.0：同机另一个 App 走 127.0.0.1 能进来，别的设备走局域网 IP
+                // 也能进来 —— 端口号是固定的，不绑通就不必让用户分辨这两种情况。
+                ss.bind(InetSocketAddress("0.0.0.0", ch.port), 4)
+                servers[ch] = ss
+                ok++
+            } catch (e: Throwable) {
+                if (firstFailure == null) {
+                    firstFailure = ch.toString() + ":" + ch.port + " (" + e.javaClass.simpleName + ")"
+                    firstError = e
+                }
+            }
+        }
+        if (ok < CHANNEL_COUNT) {
+            closeServers()
+            // 一条汇总就够：七个端口全被同一原因占住时，重复七遍除了刷日志没有别的用
+            AppLog.e("CarLife+", "Cannot listen on " + (CHANNEL_COUNT - ok) + "/"
+                    + CHANNEL_COUNT + " ports, first failure " + firstFailure
+                    + ": another CarLife process is probably holding them. "
+                    + "Force-stop Car+ and connect again", firstError)
+            notifyState("端口被占用（" + (CHANNEL_COUNT - ok) + " 条没开起来），先强停 Car+",
+                ok, CHANNEL_COUNT)
+            return false
+        }
+        AppLog.i("CarLife+", "Listening on ports " + CarlifeChannel.entries.joinToString("/") {
+            it.port.toString()
+        } + "; the peer should connect to " + localAddresses())
+        return true
+    }
+
+    /**
+     * 守着一条端口的 accept，直到连进来或者这一轮结束。
+     *
+     * `soTimeout` 只为让循环有地方检查 [running] / [epoch] —— accept 是阻塞调用，
+     * 没有超时的话断开会话时这条线程会一直挂着，端口也一直不放。
+     */
+    private fun acceptOne(ch: CarlifeChannel, session: Int): Socket? {
+        val ss = servers[ch] ?: return null
+        try {
+            ss.soTimeout = 1000
+        } catch (ignored: Throwable) {
+        }
+        while (running && session == currentSession) {
+            try {
+                return ss.accept()
+            } catch (te: SocketTimeoutException) {
+                continue
+            } catch (e: Throwable) {
+                if (!running || session != currentSession) {
+                    return null
+                }
+                AppLog.w("CarLife+", "accept on " + ch + " gave up: " + e.javaClass.simpleName)
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun closeServers() {
+        for (ch in CarlifeChannel.entries) {
+            val ss = servers.remove(ch) ?: continue
+            try {
+                ss.close()
+            } catch (ignored: Throwable) {
+            }
+        }
+    }
+
+    /** 等一段时间，但「断开 / 新一轮」能立刻打断它 —— 别让 sleep 挡住重连。 */
+    private fun waitWhileActive(ms: Long, session: Int) {
+        var left = ms
+        while (left > 0 && running && session == currentSession) {
+            sleep(200)
+            left -= 200
+        }
+    }
+
+    /** 本机可被对端连到的 IPv4（日志用：用户要知道去对方那边填哪个地址）。 */
+    private fun localAddresses(): String {
+        val sb = StringBuilder()
+        try {
+            for (nif in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp || nif.isLoopback) {
+                    continue
+                }
+                for (a in Collections.list(nif.inetAddresses)) {
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        if (sb.isNotEmpty()) {
+                            sb.append(", ")
+                        }
+                        sb.append(a.hostAddress)
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            AppLog.w("CarLife+", "Could not enumerate local addresses: $e")
+        }
+        return if (sb.isEmpty()) "127.0.0.1 (no LAN address found)" else sb.toString()
+    }
+
+    /** 「哪条通道对端是谁」—— 监听模式下对端的地址不是固定的，写进日志才好对账。 */
+    private fun peerNames(): String {
+        val sb = StringBuilder()
+        for (ch in CarlifeChannel.entries) {
+            val s = sockets[ch] ?: continue
+            if (sb.isNotEmpty()) {
+                sb.append(", ")
+            }
+            sb.append(ch).append('=').append(s.inetAddress.hostAddress)
+        }
+        return sb.toString()
+    }
+
     private fun sleep(ms: Long) {
         try {
             Thread.sleep(ms)
@@ -816,6 +1037,28 @@ class CarlifePlusLink {
         }
         if (!alive(session)) {
             return
+        }
+        if (serverMode) {
+            // 监听模式下我们是被连的一方。手机侧（客户端）通常连上就发 0x18001，
+            // 这时候再发一遍只是多一个包；但若它其实在等我们先开口，一直不发就是死等。
+            // 所以给它 2 秒：期间有字节进来就让它主导，一点动静都没有才补发。
+            var waited = 0L
+            while (waited < PEER_FIRST_RX_WAIT_MS && alive(session)
+                && !anyRx(CarlifeChannel.CMD)
+            ) {
+                sleep(100)
+                waited += 100
+            }
+            if (anyRx(CarlifeChannel.CMD)) {
+                AppLog.i("CarLife+", "The peer spoke first on CMD ("
+                        + rxOf(CarlifeChannel.CMD) + "B), so 0x18001 is not sent")
+                return
+            }
+            AppLog.i("CarLife+", "Nothing from the peer in "
+                    + (PEER_FIRST_RX_WAIT_MS / 1000) + "s after it connected, sending 0x18001")
+            if (!alive(session)) {
+                return
+            }
         }
         val hello = Pb.hello()
         val ok = sendManual(CarlifeChannel.CMD, MSG_HELLO, false, hello)
@@ -1180,24 +1423,7 @@ class CarlifePlusLink {
             s.tcpNoDelay = true
             s.keepAlive = true
             s.connect(InetSocketAddress(host, ch.port), connectTimeoutMs)
-            // 读超时见 SO_TIMEOUT_MS 的注释：它不是「连接超时」，是给「帧读到一半就断」留证据的
-            try {
-                s.soTimeout = SO_TIMEOUT_MS
-            } catch (ignored: Throwable) {
-            }
-            sockets[ch] = s
-            val sink = Sink(ch, s.getOutputStream())
-            sinks[ch] = sink
-            sink.start()
-            rxBytes.putIfAbsent(ch, AtomicLong())
-            // 重连时必须清掉上一轮的首字节时刻，否则 delay 会算成负数（上一轮的时间戳 - 本轮连接时刻）
-            firstRxAt.remove(ch)
-            connectedAt[ch] = System.currentTimeMillis()
-            AppLog.i("CarLife+", "✓ " + ch + ":" + ch.port + " (header=" + ch.headerSize + "B)")
-            val r = Thread({ readLoop(ch, s) }, "carlife-plus-" + ch.name)
-            r.isDaemon = true
-            readers[ch] = r
-            r.start()
+            adopt(ch, s, "connected")
             return true
         } catch (e: ConnectException) {
             if (verbose) {
@@ -1210,6 +1436,35 @@ class CarlifePlusLink {
             }
             return false
         }
+    }
+
+    /**
+     * 接管一条已经建好的连接：注册发送端、起读线程。
+     *
+     * 客户端（[connect]）和监听模式（[acceptAll]）都走这里 —— 两条路径的差别
+     * 只有「谁先发起」，接头之后的收发、粘包处理、加密判定完全一致。
+     */
+    private fun adopt(ch: CarlifeChannel, s: Socket, how: String) {
+        try {
+            s.tcpNoDelay = true
+            s.keepAlive = true
+            // 读超时见 SO_TIMEOUT_MS 的注释：它不是「连接超时」，是给「帧读到一半就断」留证据的
+            s.soTimeout = SO_TIMEOUT_MS
+        } catch (ignored: Throwable) {
+        }
+        sockets[ch] = s
+        val sink = Sink(ch, s.getOutputStream())
+        sinks[ch] = sink
+        sink.start()
+        rxBytes.putIfAbsent(ch, AtomicLong())
+        // 重连时必须清掉上一轮的首字节时刻，否则 delay 会算成负数（上一轮的时间戳 - 本轮连接时刻）
+        firstRxAt.remove(ch)
+        connectedAt[ch] = System.currentTimeMillis()
+        AppLog.i("CarLife+", "✓ " + ch + ":" + ch.port + " ($how, header=" + ch.headerSize + "B)")
+        val r = Thread({ readLoop(ch, s) }, "carlife-plus-" + ch.name)
+        r.isDaemon = true
+        readers[ch] = r
+        r.start()
     }
 
     private fun readLoop(ch: CarlifeChannel, s: Socket) {
@@ -1506,12 +1761,14 @@ class CarlifePlusLink {
      * @param why 这次断开的原因（「重连」/「退出」/「停止」），直接进日志
      */
     fun disconnect(why: String) {
-        val hadAny = running || sockets.isNotEmpty()
+        val hadAny = running || sockets.isNotEmpty() || servers.isNotEmpty()
         val t0 = System.currentTimeMillis()
         // 让建链线程和读线程都别再以为自己在服务。epoch+1 之后旧线程只会自己收摊，
         // 不会去改下一轮的状态（曾经就是这里没隔离，导致重连一直连不上）。
         running = false
         epoch++
+        // 监听模式下 accept 正阻塞着，只置标志没人看得到 —— 关掉端口让它抛出来
+        closeServers()
         if (!hadAny) {
             notifyState("已断开", 0, CHANNEL_COUNT)
             return
@@ -1961,6 +2218,30 @@ class CarlifePlusLink {
 
         /** CMD 未就绪时的轮询间隔（700ms；次数由 [setMaxCmdAttempts] 决定）。 */
         private const val CMD_RETRY_MS = 700L
+
+        /**
+         * 仅监听模式下等对端把七条通道连齐的上限（ms）。
+         *
+         * 用户在车联界面里点「无线连接」要几秒到几十秒，取 60 秒留足余量；
+         * 超时不是失败 —— 关掉重新 bind 再来一轮，界面上一直停在「等待对方连入」。
+         */
+        private const val LISTEN_WAIT_MS = 60_000L
+
+        /**
+         * 端口被占用之后隔多久再试（ms）。
+         *
+         * 占用者（多半是 Car+）不会自己让开，重试只是等用户去强停它。
+         * 20 秒一次既不至于让日志刷屏，也不至于用户处理完还要干等。
+         */
+        private const val PORT_BUSY_RETRY_MS = 20_000L
+
+        /**
+         * 监听模式下，对端连进来之后先给它多久先开口（ms）。
+         *
+         * 手机侧（客户端）通常连上就发 `0x18001`，这时候我们再发一遍是多余的。
+         * 但也不能一直等：对端要是也在等我们，两边就干瞪着，所以 2 秒没动静就补一发。
+         */
+        private const val PEER_FIRST_RX_WAIT_MS = 2000L
 
         /**
          * 半关之后给对端多少时间把它那一侧也关掉（ms）。

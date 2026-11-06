@@ -30,14 +30,19 @@ OUT="$ROOT_WIN/build/CarLinkMonitor.apk"
 PY="${PYTHON:-python}"
 
 # 版本号
-#   VCODE  构建号，同时是 Android 的 versionCode：覆盖安装只认它，必须单调递增。
-#   VBASE  「0.1.0 那一版的 VCODE」。VNAME = 0.1.<VCODE - VBASE>，由 VCODE 派生。
-#   日常只改 VCODE 一行。构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看关于页
-#   和启动日志第一行。
-#   重置显示版本时**抬 VBASE**，不要降 VCODE。
-VBASE=89
-VCODE=89
-VNAME="0.1.$((VCODE - VBASE))"
+#   VCODE   构建号，同时是 Android 的 versionCode：覆盖安装只认它，必须单调递增。
+#   VMAJOR / VMINOR  显示版本的前两段，功能层面换档时才动。
+#   VBASE   「当前 MAJOR.MINOR.0 那一版的 VCODE」。
+#   VNAME = <VMAJOR>.<VMINOR>.<VCODE - VBASE>
+#
+#   日常只改 VCODE 一行 → 末段 +1。开了新的次版本（例如 0.2.0）就把 VMINOR +1、
+#   把 VBASE 抬到这一版的 VCODE、VCODE 本身继续往上加（versionCode 不能倒退）。
+#   构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看关于页和启动日志第一行。
+VMAJOR=0
+VMINOR=2
+VBASE=90
+VCODE=90
+VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
 # Kotlin 编译器跑在 JVM 上，自己的 classpath 是一堆 jar。

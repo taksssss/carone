@@ -203,7 +203,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         Ui.section(body, c, "连 接")
         val conn = Ui.card(c)
         // 默认关：一打开就自动连，返回键会弹菜单、退出要多按一次，很多人当成「卡住了」
-        autoRow = Ui.switchRow(c, "打开应用自动连接", null, p.autoConnect()) { _, checked ->
+        // 名字里不带「自动连接」四个字：设置页有一项叫「连接模式 / 自动连接」，
+        // 那是「怎么连」，这一开关只管「打开应用要不要马上连」，两个词撞在一起容易看混。
+        autoRow = Ui.switchRow(c, "打开应用即连接", null, p.autoConnect()) { _, checked ->
             if (!binding) {
                 a.onAutoConnect(checked)
             }

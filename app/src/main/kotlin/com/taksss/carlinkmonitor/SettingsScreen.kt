@@ -31,6 +31,9 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     interface Actions {
         fun onDecoder(anchor: View)
 
+        /** 连接模式（自动连接 / 仅监听）。 */
+        fun onConnMode(anchor: View)
+
         fun onTheme(anchor: View)
 
         fun onDebug(v: Boolean)
@@ -51,6 +54,7 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     }
 
     private val decoderRow: Ui.Row
+    private val connRow: Ui.Row
     private val pipRow: Ui.Row
     private val themeRow: Ui.Row
     private val logRow: Ui.Row
@@ -95,6 +99,10 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         // 这一组只剩解码方式 —— 它是纯本机实现细节，首页不该出现。
         Ui.section(body, c, "投 屏")
         val cast = Ui.card(c)
+        // 连接模式放在这一组第一行：它决定「谁来开那七条端口」，其余几项都排在它后面。
+        connRow = Ui.row(
+            c, "连接模式", null, Prefs.connModeName(p.connMode()), true
+        ) { v -> a.onConnMode(v) }
         decoderRow = Ui.row(c, "解码方式", null, Prefs.decoderName(p.decoder()), true) { v -> a.onDecoder(v) }
         // 画中画（默认开）：控制「离开应用时缩成浮窗」这件事。
         // 放在投屏组，和解码方式同一类 —— 都是「投屏怎么present」的选择。
@@ -103,6 +111,8 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
                 a.onPip(checked)
             }
         }
+        cast.addView(connRow.view)
+        Ui.divider(cast, c)
         cast.addView(decoderRow.view)
         Ui.divider(cast, c)
         cast.addView(pipRow.view)
@@ -162,6 +172,7 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         binding = true
         try {
             decoderRow.value?.text = Prefs.decoderName(p.decoder())
+            connRow.value?.text = Prefs.connModeName(p.connMode())
             themeRow.value?.text = Prefs.themeName(p.themeMode())
             setToggle(debugRow.toggle, p.debug())
             setToggle(pipRow.toggle, p.pip())

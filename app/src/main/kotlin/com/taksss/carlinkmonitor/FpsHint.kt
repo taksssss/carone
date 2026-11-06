@@ -107,6 +107,6 @@ object FpsHint {
         SKIP_UNKNOWN -> "对端没报帧率，不提示"
         SKIP_ENOUGH -> "帧率够用，不提示"
         SKIP_MEASURED -> "实测画面超过 30 帧，按 60 帧档处理，不提示"
-        else -> "帧率不足，提示用户去 Car+ 改"
+        else -> "帧率不足，提示用户去车机端改"
     }
 }
