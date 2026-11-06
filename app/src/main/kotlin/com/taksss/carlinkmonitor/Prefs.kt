@@ -39,10 +39,12 @@ internal class Prefs(c: Context) {
      * 自动连接是 Car+ 在这一侧的标准路径 —— 把 CarlifeActivity 叫起来，它在
      * `127.0.0.1` 上开好七条端口，我们再连上去（本机回环，不涉及网络）。
      *
-     * 手动连接走的是另一条路：本机不碰 Car+，而是作为车机侧去连**另一台开着车联的
-     * 手机/平板**。CarLife 的端口是分角色的（手机侧 7240/8240/…，车机侧 7200/8200/…），
-     * 手机侧监听、车机侧连接 —— 所以这一档要做的是「找到对端地址并连过去」，
-     * 而不是自己守着端口等。对端地址靠网关与网段扫描自动确定，见 [LanPeers]。
+     * 手动连接走的是另一条路：本机不碰 Car+（`com.oplus.ocar` 只属于 ColorOS / 一加），
+     * 而是作为车机侧去连**开着的车联网端口** —— 那可能是另一品牌的手机 / 平板，也可能是
+     * 本机自己（用户自己打开车联、选「百度CarLife+ 无线连接」）。CarLife 的端口是分角色的
+     * （手机侧 7240/8240/…，车机侧 7200/8200/…），手机侧监听、车机侧连接 —— 所以这一档
+     * 要做的是「找到对端地址并连过去」，而不是自己守着端口等。地址靠本机回环、网关与
+     * 网段扫描自动确定，见 [LanPeers]。
      */
     fun connMode(): Int {
         val v = sp.getInt("connMode", MODE_AUTO)
@@ -214,7 +216,7 @@ internal class Prefs(c: Context) {
      */
     fun peerActive(): Boolean = sp.getBoolean("peerActive", false)
 
-    /** w/h > 0：学到（或用户选定）了档位，并且**当前就用它**。 */
+    /** 只把档位记成「不生效」（用户选了「按屏幕尺寸协商」）：尺寸本身留着，随时能选回来。 */
     fun setPeerProfile(w: Int, h: Int) {
         if (w > 0 && h > 0) {
             sp.edit().putInt("peerW", w).putInt("peerH", h)
@@ -223,6 +225,27 @@ internal class Prefs(c: Context) {
             // 只是「不再跟随」：档位本身留着，好让下拉框还能把它列出来让用户选回去
             sp.edit().putBoolean("peerActive", false).commit()
         }
+    }
+
+    /**
+     * 投屏画面尺寸：**按屏幕尺寸协商**（不限制长宽）还是**按屏幕尺寸缩放**（最长边 1920）。
+     *
+     * `-1` = 用户没选过 —— 这时由链路按「对端是谁」决定默认值：
+     * ```
+     *   本机自己（127.0.0.1 / 自动连接） → 协商，不限制长宽
+     *   局域网里另一台设备               → 缩放到最长边 1920（对端不一定编得动车机屏尺寸）
+     * ```
+     * 用户一旦自己选过，就一直沿用他的选择，不再按对端推断。
+     */
+    fun sizeMode(): Int {
+        val v = sp.getInt("sizeMode", SIZE_UNSET)
+        return if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+    }
+
+    /** `-1` 写回「没选过」，让默认推断重新生效。 */
+    fun setSizeMode(v: Int) {
+        val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+        sp.edit().putInt("sizeMode", nv).commit()
     }
 
     /**
@@ -277,8 +300,23 @@ internal class Prefs(c: Context) {
         /** 连接模式：自动连接（拉起 Car+ 并连本机端口，默认）。 */
         const val MODE_AUTO = 0
 
-        /** 连接模式：手动连接（不碰 Car+，主动去连另一台开着车联的设备）。 */
+        /** 连接模式：手动连接（不碰 Car+，主动去连开着的车联：本机自己或另一台设备）。 */
         const val MODE_PEER = 1
+
+        /**
+         * 投屏画面尺寸档。值定义在 [EncodeSize] 里（那一层不依赖 Android，链路和自测都要用），
+         * 这里只给界面层留一套同名常量，省得到处写 `EncodeSize.SIZE_xxx`。
+         */
+        const val SIZE_UNSET = EncodeSize.SIZE_UNSET
+
+        /** 投屏画面尺寸：按屏幕尺寸协商，不限制长宽。 */
+        const val SIZE_SCREEN = EncodeSize.SIZE_SCREEN
+
+        /** 投屏画面尺寸：按屏幕尺寸缩放，最长边压到 1920。 */
+        const val SIZE_SCALED = EncodeSize.SIZE_SCALED
+
+        /** 「按屏幕尺寸缩放」那一档的长边上限（CarLife 的经典档位）。 */
+        const val SCALE_LONG_EDGE = EncodeSize.SCALE_LONG_EDGE
 
         /** 偏好文件名。全工程只此一份 —— [DbgApp] 也走这里，别再硬编码一遍。 */
         const val FILE = "cldbg-prefs"

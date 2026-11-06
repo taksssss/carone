@@ -46,6 +46,19 @@ object EncodeSize {
     const val FALLBACK_H = 1080
 
     /**
+     * 投屏画面尺寸档：**用户没选过**（按对端推断）、**协商不限制长宽**、**缩放最长边 1920**。
+     *
+     * 放在这里而不是 [Prefs]：这几个值参与尺寸换算，而 [CarlifePlusLink] 与自测都要用它们 ——
+     * `Prefs` 依赖 Android 的 `SharedPreferences`，自测环境里编不了。
+     */
+    const val SIZE_UNSET = -1
+    const val SIZE_SCREEN = 0
+    const val SIZE_SCALED = 1
+
+    /** 「按屏幕尺寸缩放」那一档的长边上限（CarLife 的经典档位）。 */
+    const val SCALE_LONG_EDGE = 1920
+
+    /**
      * 对齐粒度：**2**（偶数）。
      *
      * 只做 YUV 4:2:0 要求的色度对齐 —— 这是唯一有规范依据的下限。8 对齐会白丢
@@ -103,6 +116,42 @@ object EncodeSize {
         ww = ww / ALIGN * ALIGN
         hh = hh / ALIGN * ALIGN
         return intArrayOf(max(ww, MIN_W), max(hh, MIN_H))
+    }
+
+    /**
+     * 「按屏幕尺寸缩放」那一档：保持宽高比，把**最长边**压到 [cap] 以内。
+     *
+     * 用途是手动连接（局域网里的另一台手机 / 平板）：把 2772×1272 这种车机屏尺寸原样报过去，
+     * 对端要按它编码、再走无线传回来，带宽和算力都不一定吃得下。压到 1920 一带最稳，
+     * 画面层按 FIT 放大到全屏，肉眼差别很小。
+     *
+     * ```
+     * scaleToLongEdge(2772, 1272, 1920)  → 1920×880   横屏
+     * scaleToLongEdge(1272, 2772, 1920)  → 880×1920   竖屏（长边是高）
+     * scaleToLongEdge(1920, 1080, 1920)  → 1920×1080  本来就没超，原样
+     * scaleToLongEdge(2772, 1272, 0)     → 2772×1272  0 = 不封顶
+     * ```
+     *
+     * 缩放后仍走 [fit]：偶数对齐 + 下限保护。短边按比例取整可能变成奇数，必须再收一次。
+     *
+     * @param cap 最长边上限；`<= 0` 表示不限制（此时等价于 [fit]）
+     * @return `intArrayOf(宽, 高)`
+     */
+    @JvmStatic
+    fun scaleToLongEdge(w: Int, h: Int, cap: Int): IntArray {
+        if (w < MIN_W || h < MIN_H) {
+            return intArrayOf(FALLBACK_W, FALLBACK_H)
+        }
+        if (cap <= 0) {
+            return fit(w, h)
+        }
+        val edge = max(w, h)
+        if (edge <= cap) {
+            return fit(w, h)
+        }
+        val ww = (w.toLong() * cap / edge).toInt()
+        val hh = (h.toLong() * cap / edge).toInt()
+        return fit(ww, hh)
     }
 
     /** 日志用的一句话：`2772×1272（2.18:1）`。 */

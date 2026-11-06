@@ -48,7 +48,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         fun onPickFit(anchor: View)
 
-        /** 点「投屏画面」那一行：选编码分辨率是「按屏幕尺寸协商」还是「跟随车联设定」。 */
+        /** 点「投屏画面」那一行：选编码尺寸 —— 协商 / 缩放（最长边 1920）/ 跟随车联设定。 */
         fun onPickResolution(anchor: View)
 
         fun onAutoConnect(v: Boolean)
@@ -220,7 +220,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         val res = Ui.card(c)
         // 两行都是「本机视角」：上面是 CarLife 送过来的那块画面，下面是这台手机自己的屏。
         // 不再写「车机屏」—— 我们扮演的是车机侧，屏幕却是手机的，那个名字只会让人算错比例。
-        // 「投屏画面」这一行**可点**：点开选「按屏幕尺寸协商 / 跟随车联设定」。
+        // 「投屏画面」这一行**可点**：点开选「协商 / 缩放（最长边 1920）/ 跟随车联设定」。
         //
         // 这个选择决定的是「向 Car+ 声明哪个编码尺寸」，落点就是这块画面本身，
         // 所以挂在「投屏画面」下面而不是「手机屏幕」下面。它同时解决

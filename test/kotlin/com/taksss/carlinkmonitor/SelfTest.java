@@ -381,6 +381,28 @@ public final class SelfTest {
 
         s = EncodeSize.fit(1, 1);
         check("异常小值抬到下限 320×240", s[0] == 320 && s[1] == 240);
+
+        // 「按屏幕尺寸缩放」：保持宽高比，最长边压到 1920
+        s = EncodeSize.scaleToLongEdge(2772, 1272, 1920);
+        check("缩放 2772×1272 → 1920×880（横屏，长边是宽）", s[0] == 1920 && s[1] == 880);
+        check("缩放后仍保持原比例（误差 <1%）",
+                Math.abs(s[0] / (double) s[1] - 2772 / 1272.0) < 0.01);
+        check("缩放后宽高仍是偶数", s[0] % 2 == 0 && s[1] % 2 == 0);
+
+        s = EncodeSize.scaleToLongEdge(1272, 2772, 1920);
+        check("竖屏缩放 → 880×1920（长边是高）", s[0] == 880 && s[1] == 1920);
+
+        s = EncodeSize.scaleToLongEdge(1920, 1080, 1920);
+        check("本来就没超上限 → 原样 1920×1080", s[0] == 1920 && s[1] == 1080);
+
+        s = EncodeSize.scaleToLongEdge(2772, 1272, 0);
+        check("cap=0 表示不封顶 → 等于 snap", s[0] == 2772 && s[1] == 1272);
+
+        s = EncodeSize.scaleToLongEdge(0, 0, 1920);
+        check("拿不到屏幕时缩放档也退回 1920×1080", s[0] == 1920 && s[1] == 1080);
+
+        s = EncodeSize.scaleToLongEdge(4000, 3000, 1920);
+        check("4:3 缩放 → 1920×1440", s[0] == 1920 && s[1] == 1440);
     }
 
     private static void testParseVideoFormat() {

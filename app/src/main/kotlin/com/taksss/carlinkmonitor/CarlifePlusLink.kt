@@ -331,6 +331,15 @@ class CarlifePlusLink {
     private var screenSize = intArrayOf(0, 0)
 
     /**
+     * 用户选的投屏画面尺寸档（[EncodeSize.SIZE_UNSET] = 没选过，按对端推断）。
+     *
+     * 存的是「用户的选择」而不是「当前生效的档」—— 后者要结合对端算，见 [sizeMode]。
+     * 这样用户切回自动连接时不用做任何事，「本机就协商」自动回来。
+     */
+    @Volatile
+    private var sizePref = EncodeSize.SIZE_UNSET
+
+    /**
      * 对端**自己的**分辨率档位：Car+ 在「手动档位」下不采纳我们的请求时会记在这里。
      *
      * Car+ 的分辨率设置有两档语义：
@@ -411,6 +420,10 @@ class CarlifePlusLink {
      * 而分档开关就在 0x18052 的 `DISABLE_RESOLUTION_OPTION` 里（见 [Pb.featureConfig]）。
      * 换算只剩偶数对齐，见 [EncodeSize]：本机横屏 2772×1272、竖屏 1272×2772。
      *
+     * **唯一的例外是「按屏幕尺寸缩放」那一档**（[sizeMode] == `SIZE_SCALED`）：那时
+     * 保持宽高比把最长边压到 1920（[EncodeSize.scaleToLongEdge]）。手动连接另一台设备
+     * 默认走这一档 —— 让对端按 2772 宽编码再无线传回来，很多机器吃不消。
+     *
      * 若对端有自己的档位（[peerOwnFormat] 非空），这里**无条件**改报它的值 —— 这样下一轮
      * 握手不会和它对冲，也就不会再弹「需要确认修改分辨率」。
      *
@@ -425,7 +438,12 @@ class CarlifePlusLink {
      */
     fun setCarScreen(w: Int, h: Int) {
         screenSize = intArrayOf(w, h)
-        val want = EncodeSize.snap(w, h)
+        val cap = capLongEdge()
+        val want = if (cap > 0) {
+            EncodeSize.scaleToLongEdge(w, h, cap)
+        } else {
+            EncodeSize.snap(w, h)
+        }
         val own = peerOwnFormat
         val size = if (own != null) intArrayOf(own[0], own[1]) else want
         val before = encodeSize
@@ -437,12 +455,14 @@ class CarlifePlusLink {
             "?"
         }
         val adjusted = w > 0 && h > 0 && (size[0] != w || size[1] != h)
+        val scaled = cap > 0 && w > 0 && h > 0 && maxOf(w, h) > cap
         AppLog.i("CMD", "Encoder size for 0x18007: screen " + w + "x" + h + " (aspect " + aspect
                 + (if (w > 0 && h > 0 && EncodeSize.isLandscape(w, h)) ", landscape"
                    else if (w > 0 && h > 0) ", portrait" else "")
                 + ") -> " + EncodeSize.label(size[0], size[1])
                 + (if (own != null) " [peer-own profile]"
                    else if (w <= 0 || h <= 0) " [fallback]"
+                   else if (scaled) " [scaled to " + cap + "]"
                    else if (adjusted) " [even-aligned]" else " [native]")
                 + (if (own != null && w > 0 && h > 0
                         && EncodeSize.isLandscape(own[0], own[1]) != EncodeSize.isLandscape(w, h))
@@ -568,6 +588,88 @@ class CarlifePlusLink {
 
     /** 当前要声明的编码分辨率（宽, 高）。 */
     fun encodeSize(): IntArray = encodeSize
+
+    /**
+     * 用户选的投屏画面尺寸档：`SIZE_SCREEN`（协商、不限制）/ `SIZE_SCALED`（缩放、最长边 1920）。
+     *
+     * 用户没选过时**按对端推断**：
+     * ```
+     *   自动连接 / 手动连到本机回环  → 协商，不限制长宽（本机编 2772×1272 毫无压力）
+     *   手动连到局域网里另一台设备    → 缩放（对端要编它、再无线传回来，1920 更稳）
+     * ```
+     * 推断放在链路里而不是界面里：只有这里知道「这一轮到底连的是谁」。
+     */
+    fun sizeMode(): Int {
+        val p = sizePref
+        return if (p == EncodeSize.SIZE_SCREEN || p == EncodeSize.SIZE_SCALED) p else defaultSizeMode()
+    }
+
+    /**
+     * 改投屏画面尺寸档。只影响**下一次**握手（0x18007 不补发，见 [setCarScreen]），
+     * 正连着时要由调用方自己走一次重连。
+     *
+     * @param mode [EncodeSize.SIZE_SCREEN] / [EncodeSize.SIZE_SCALED] / [EncodeSize.SIZE_UNSET]（恢复按对端推断）
+     */
+    fun setSizeMode(mode: Int) {
+        val nv = if (mode == EncodeSize.SIZE_SCREEN || mode == EncodeSize.SIZE_SCALED) mode
+        else EncodeSize.SIZE_UNSET
+        if (nv == sizePref) {
+            return
+        }
+        val before = sizeMode()
+        sizePref = nv
+        if (before != sizeMode()) {
+            applyEncodeSize("size mode -> " + sizeModeName(sizeMode()))
+        }
+    }
+
+    /**
+     * 用户没选过时的默认档：先看这一轮连的是谁。
+     *
+     * `peerHost` 是手动模式扫描出来的地址；自动连接下它一直是 null（走 127.0.0.1），
+     * 所以「自动连接 → 协商」这一条自动成立。手动模式还没扫到人时按「远端」算 ——
+     * 那一档本来就是给别的设备准备的。
+     */
+    private fun defaultSizeMode(): Int {
+        if (!peerMode) {
+            return EncodeSize.SIZE_SCREEN
+        }
+        val ph = peerHost ?: return EncodeSize.SIZE_SCALED
+        return if (ph == PeerPick.SELF) EncodeSize.SIZE_SCREEN else EncodeSize.SIZE_SCALED
+    }
+
+    /** 这一档要不要封长边；0 = 不封。 */
+    private fun capLongEdge(): Int =
+        if (sizeMode() == EncodeSize.SIZE_SCALED) EncodeSize.SCALE_LONG_EDGE else 0
+
+    /** 日志用：`screen` / `scaled-1920` / `auto(screen)` 之类，一句话能看出为什么是这个值。 */
+    private fun sizeModeName(mode: Int): String {
+        val tail = if (sizePref == EncodeSize.SIZE_UNSET) ", inferred" else ""
+        return (if (mode == EncodeSize.SIZE_SCALED)
+            "scaled to " + EncodeSize.SCALE_LONG_EDGE else "screen size") + tail
+    }
+
+    /** 屏幕尺寸、尺寸档或对端变了：按当前设置重算一次要报的尺寸（不补发 0x18007）。 */
+    private fun applyEncodeSize(reason: String) {
+        val sc = screenSize
+        if (sc[0] <= 0 || sc[1] <= 0) {
+            return
+        }
+        val cap = capLongEdge()
+        val want = if (cap > 0) {
+            EncodeSize.scaleToLongEdge(sc[0], sc[1], cap)
+        } else {
+            EncodeSize.snap(sc[0], sc[1])
+        }
+        val own = peerOwnFormat
+        val next = if (own != null) intArrayOf(own[0], own[1]) else want
+        // 结果没变就别再走一遍 setCarScreen：那会重复打一条完整日志，看起来像换了尺寸
+        if (next[0] == encodeSize[0] && next[1] == encodeSize[1]) {
+            return
+        }
+        AppLog.i("CMD", "Re-deriving the encoder size ($reason)")
+        setCarScreen(sc[0], sc[1])
+    }
 
     /** @param n 等待 CMD 端口的次数；`<= 0` 表示一直等（独立调试器用这个）。 */
     fun setMaxCmdAttempts(n: Int) {
@@ -831,7 +933,7 @@ class CarlifePlusLink {
         if (scan > 1) {
             AppLog.i("CarLife+", "Peer mode: scan " + scan + " on port " + cmdPort)
         }
-        notifyState("正在局域网里找对方设备…", 0, CHANNEL_COUNT)
+        notifyState("正在找车联设备…", 0, CHANNEL_COUNT)
         val found = LanPeers.scan(cmdPort) { running }
         val pick = PeerPick.choose(selfOpen, found)
         if (pick == null) {
@@ -852,21 +954,18 @@ class CarlifePlusLink {
         val session = ++currentSession
         val cmdPort = CarlifeChannel.CMD.port
         if (peerMode) {
-            // 手动连接不只能连另一台设备，也能「自己连自己」（Car+ 就在这台设备上），
-            // 所以这一档同样需要 Car+ 被叫起来：网段里什么都没有的时候催一次界面去拉起它，
-            // 用户在 Car+ 里点一次「连接」，下一遍扫描就能连上自己的回环端口。
+            // 手动连接不只能连另一台设备，也能「自己连自己」（车联就在这台设备上）。
+            // 两条路都靠用户自己打开车联、选「百度CarLife+ 无线连接」—— 这一档**不拉起
+            // Car+**（它可能是别的系统、或者另一台手机），所以我们只管一遍遍找。
             var pass = 0
             var peer: String? = null
             while (running && session == currentSession && peer == null) {
                 pass++
                 peer = findPeer(pass)
                 if (peer == null && running && session == currentSession) {
-                    notifyState("还没找到可以连的设备，继续找…", 0, CHANNEL_COUNT)
-                    try {
-                        listener?.onNeedCarPlus(round, pass)
-                    } catch (t: Throwable) {
-                        AppLog.e("CarLife+", "onNeedCarPlus callback threw (ignored)", t)
-                    }
+                    // 这里**不回调 onNeedCarPlus**：手动连接不碰 Car+，而这条循环每两秒
+                    // 走一遍，回调过去只会在日志里刷「没人在监听」—— 那句话在这一档没有意义。
+                    notifyState("还没找到车联设备，继续找…", 0, CHANNEL_COUNT)
                     waitWhileActive(PEER_RESCAN_MS, session)
                 }
             }
@@ -874,6 +973,9 @@ class CarlifePlusLink {
                 return false
             }
             host = peer
+            // 对端从「还没找到」变成「已知」，默认尺寸档会从 scaled 翻成 screen（或者反过来）：
+            // 这一步必须在 connect(CMD) 之前重算，否则这次握手就用了错的尺寸。
+            applyEncodeSize("peer resolved to " + peer)
         }
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
                 + " (round " + round + (if (peerMode) ", peer mode" else "")
