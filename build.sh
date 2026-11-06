@@ -37,10 +37,12 @@ PY="${PYTHON:-python}"
 #
 #   日常只改 VCODE 一行 → 末段 +1。开了新的次版本（例如 0.2.0）就把 VMINOR +1、
 #   把 VBASE 抬到这一版的 VCODE、VCODE 本身继续往上加（versionCode 不能倒退）。
-#   构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看关于页和启动日志第一行。
+#   构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看启动日志第一行（关于页不再显示）。
 VMAJOR=0
 VMINOR=2
-VBASE=90
+# 0.2.0 定稿（第 91 章）：把基准点抬到当前 VCODE，显示版本回到 0.2.0。
+# VCODE 不倒退 —— 覆盖安装只认它。下次改动从 0.2.1 开始（VCODE 98）。
+VBASE=97
 VCODE=97
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"

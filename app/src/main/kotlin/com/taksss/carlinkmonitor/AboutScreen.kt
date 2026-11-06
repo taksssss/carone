@@ -10,8 +10,9 @@ import android.widget.ScrollView
 /**
  * 关于页 —— 底栏的第三个目的地。
  *
- * 只放版本信息与说明：一行显示 [Ver.VERSION]，另一行显示构建时刻 [Ver.STAMP]。
- * 构建时刻精确到分钟、每个包唯一，是「装的到底是哪个包」在调试关着时唯一能核对的地方。
+ * 只放版本信息与说明：一行显示 [Ver.VERSION]、设备与系统。
+ * 构建时刻（[Ver.STAMP]）**不再上屏** —— 版本号已经能自证是哪个包，多一行只是噪音；
+ * 真要对包，调试面板启动日志第一行和「导出日志」里的 info 都带着它。
  *
  * 「关 注」分组列三个平台（抖音 / 小红书 / 酷安），行首图标统一取自 [Arcticons] 的
  * 48 网格线描，颜色跟行文字走，亮暗都不用手动调；跳转先试 App 的 scheme，不行再走
@@ -53,10 +54,6 @@ internal class AboutScreen(c: Context, private val a: Actions) : ScrollView(c) {
         Ui.section(body, c, "版 本")
         val ver = Ui.card(c)
         ver.addView(Ui.row(c, "版本", null, Ver.VERSION, false, click = null).view)
-        Ui.divider(ver, c)
-        // 构建时刻：VNAME 一直是「0.1」，光看版本行分不出 56 / 57。这一行让每包自证身份
-        // —— 报问题时先对这里，省得拿旧包说新事。
-        ver.addView(Ui.row(c, "构建", null, Ver.STAMP, false, click = null).view)
         Ui.divider(ver, c)
         ver.addView(
             Ui.row(c, "设备", null, Build.MANUFACTURER + " " + Build.MODEL, false, click = null).view

@@ -6001,8 +6001,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
          * 说清了才知道为什么车联要开在**本机或另一台手机**上，而不是本机。
          */
         internal const val MANUAL_MODE_BODY = "当前手机充当车机端。\n\n" +
-                "在当前手机或局域网内其他手机中，打开车联，并选「百度CarLife+」通道的「无线连接」。\n\n" +
-                "本机会自己找过去，不用填地址。"
+                "在当前手机或局域网内其他手机中，打开车联，并选「百度CarLife+」通道的「无线连接」。"
 
         /**
          * 进程级链路：Activity 没了也不丢。

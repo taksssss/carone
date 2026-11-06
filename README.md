@@ -7,7 +7,7 @@
 不修改 Car+ 的任何代码，全部通信都走 `127.0.0.1` 回环，不联网、不代理外部流量。
 
 - 包名 `com.taksss.carlinkmonitor`，minSdk 33 / targetSdk 36
-- 45 个 Kotlin 文件、约 2.1 万行，零 Gradle、零 androidx 依赖
+- 46 个 Kotlin 文件、约 2.2 万行，零 Gradle、零 androidx 依赖
 - 依赖只有 media3（ExoPlayer）—— 用作第二种解码/渲染路线
 
 ## 功能
@@ -112,7 +112,7 @@ kotlinc 编译 → d8 转 dex → aapt2 打资源与清单 → R8 混淆 → zip
 
 # 2) 出包
 ./build.sh
-#    → dist/CarLinkMonitor-0.2.7.apk
+#    → dist/CarLinkMonitor-0.2.0.apk
 
 # 只编译、不打包（改完代码先跑这个）
 ./check.sh
@@ -233,8 +233,11 @@ app/src/main/
 
 ## 开发日志
 
-`docs/DEVLOG.md` 是逐轮开发记录（86 章），保留了每一次改动的原因、现场日志片段
+`docs/DEVLOG.md` 是逐轮开发记录（91 章），保留了每一次改动的原因、现场日志片段
 和被推翻的推断。上面的「协议要点」都是从那里提炼出来的结论。
+
+面向使用者的版本变更写在 `CHANGELOG.txt`：0.1.0 是首个对外版本（全功能），
+0.2.0 增加了手动连接与「投屏画面」三档、并修掉一批体感问题。
 
 ## 许可
 
