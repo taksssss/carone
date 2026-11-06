@@ -207,16 +207,16 @@ internal class Prefs(c: Context) {
     fun peerH(): Int = sp.getInt("peerH", 0)
 
     /**
-     * 「跟随车联设定」现在是**正在生效**，还是只留着一份历史值？
+     * 「随车联设置」现在是**正在生效**，还是只留着一份历史值？
      *
      * 「学到的档位」和「当前是否用它」是两件事。若 `relearnSize()` 连 w/h 一起清，
-     * 选过一次「本机屏幕」之后下拉框里就永远写着「跟随车联设置（还没学到）」——
+     * 选过一次「屏幕分辨率」之后下拉框里就永远写着「随车联设置（还没学到）」——
      * 明明上一秒还在跟着它。所以 w/h 作为**历史值**一直留着（只有学到新的才覆盖），
      * 是否生效看这一位。
      */
     fun peerActive(): Boolean = sp.getBoolean("peerActive", false)
 
-    /** 只把档位记成「不生效」（用户选了「本机屏幕」或「缩放到 1920」）：尺寸本身留着，随时能选回来。 */
+    /** 只把档位记成「不生效」（用户选了「屏幕分辨率」或「缩放分辨率」）：尺寸本身留着，随时能选回来。 */
     fun setPeerProfile(w: Int, h: Int) {
         if (w > 0 && h > 0) {
             sp.edit().putInt("peerW", w).putInt("peerH", h)
@@ -228,10 +228,10 @@ internal class Prefs(c: Context) {
     }
 
     /**
-     * 投屏画面尺寸：**本机屏幕原尺寸**（不限制长宽）还是**缩放到最长边 1920**。
+     * 投屏画面尺寸：**屏幕原生尺寸**（不限制长宽）还是**缩放到最长边 1920**。
      *
-     * `-1` = 用户没选过 —— 这时一律用**缩放**（0.2.6 定案，不分自动/手动、也不再看连的是谁）：
-     * 全分辨率出问题的代价（编码端吃力、无线带宽、对端压不住）远大于画面小一点。
+     * `-1` = 用户没选过 —— 这时用**缩放分辨率**（0.2.7 定案，见 `CarlifePlusLink.sizeMode`）：
+     * 全分辨率在无线链路上容易卡/花，缩放只是画面小一点，要全分辨率自己选一次。
      * 用户一旦自己选过，就一直沿用他的选择。
      */
     fun sizeMode(): Int {
@@ -239,7 +239,7 @@ internal class Prefs(c: Context) {
         return if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
     }
 
-    /** `-1` 写回「没选过」，让默认推断重新生效。 */
+    /** `-1` 写回「没选过」，让默认档重新生效。 */
     fun setSizeMode(v: Int) {
         val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
         sp.edit().putInt("sizeMode", nv).commit()
@@ -306,13 +306,13 @@ internal class Prefs(c: Context) {
          */
         const val SIZE_UNSET = EncodeSize.SIZE_UNSET
 
-        /** 投屏画面尺寸：本机屏幕原尺寸，不限制长宽。 */
+        /** 投屏画面尺寸：屏幕原生尺寸，不限制长宽。 */
         const val SIZE_SCREEN = EncodeSize.SIZE_SCREEN
 
-        /** 投屏画面尺寸：缩放到最长边 1920（**默认**）。 */
+        /** 投屏画面尺寸：缩放到最长边 1920（**默认**，下拉框第一项）。 */
         const val SIZE_SCALED = EncodeSize.SIZE_SCALED
 
-        /** 「按屏幕尺寸缩放」那一档的长边上限（CarLife 的经典档位）。 */
+        /** 「缩放分辨率」那一档的长边上限（CarLife 的经典档位）。 */
         const val SCALE_LONG_EDGE = EncodeSize.SCALE_LONG_EDGE
 
         /** 偏好文件名。全工程只此一份 —— [DbgApp] 也走这里，别再硬编码一遍。 */

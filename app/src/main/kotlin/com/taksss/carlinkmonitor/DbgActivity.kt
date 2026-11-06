@@ -623,13 +623,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // syncEncodeSize 走的是 setCarScreen，它内部会看 link 有没有记住的对端档位。
         val pw = prefs?.peerW() ?: 0
         val ph = prefs?.peerH() ?: 0
-        // 只有「上一次是在跟随车联设定」才装回去。历史值仍然留在偏好里：
-        // 选过「本机屏幕」之后它不会被删，只是不生效 —— 界面上还能选回来。
+        // 只有「上一次是在随车联设置」才装回去。历史值仍然留在偏好里：
+        // 选过「屏幕分辨率」之后它不会被删，只是不生效 —— 界面上还能选回来。
         if (pw > 0 && ph > 0 && prefs?.peerActive() == true) {
             lk.setPeerProfile(pw, ph)
         }
-        // 投屏画面尺寸档：用户选过的装回去；没选过传「未设置」，由链路按对端推断
-        // （本机 → 不限制长宽；局域网另一台 → 最长边 1920）。也要在 syncEncodeSize 之前。
+        // 投屏画面尺寸档：用户选过的装回去；没选过传「未设置」，由链路取默认值
+        // （0.2.7 起默认 = 缩放分辨率，不分自动/手动）。也要在 syncEncodeSize 之前。
         lk.setSizeMode(prefs?.sizeMode() ?: Prefs.SIZE_UNSET)
         // 编码分辨率：我们扮的是车机侧，所以「车机屏幕」就是这台手机的屏幕。
         // 0x18007 里声明它 —— 能不能被采纳不取决于宽，而取决于握手时 0x18052 里的
@@ -1120,7 +1120,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         + "to connect to; offering the listen-only mode")
                 if (!offerListenMode()) {
                     // 弹过窗就不再叠一条提示：没得切的时候才用一句话交代清楚
-                    alert("本机没有 Car+（com.oplus.ocar），这条路用不了")
+                    alert("本机没有车机端（com.oplus.ocar），这条路用不了")
                 }
             }
         }
@@ -1677,7 +1677,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 分辨率同理不再进标题 —— 那也是一串会变、容易不一致的数字。
             val title = when {
                 !linkWanted -> "已断开"
-                connected == 0 -> if (peerMode()) "正在找对端" else "等待 Car+ 连接"
+                connected == 0 -> if (peerMode()) "正在找对端" else "等待车机端连接"
                 !all -> "正在连接…"
                 else -> "投屏中"
             }
@@ -1759,7 +1759,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             AppLog.i(TAG, "Round " + round + ": nothing answers on the CarLife ports (attempt "
                     + attempt + ") — opening Car+ so its seven ports can come up")
-            pushKeepAlive("等待连接", "去 Car+ 界面点一下连接", busy = true)
+            pushKeepAlive("等待连接", "去车机端界面点一下连接", busy = true)
             goCarPlus()
         }
     }
@@ -2838,8 +2838,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val listen = p.connMode() == Prefs.MODE_PEER
         val hasCar = CarPlusLauncher.hasCarPlus(this)
         h.setNotice(if (listen || hasCar) null
-        else "本机没找到 Car+（com.oplus.ocar）—— 自动连接走不通。"
-                + "可切到「手动连接」，连其他品牌的手机或让本机充当车机端。")
+        else "本机没找到车机端（com.oplus.ocar）—— 自动连接走不通。"
+                + "可切到「手动连接」，连其他品牌的手机或充当车机端。")
         val total = CHANNEL_COUNT
         val c = link?.connectedCount() ?: 0
         h.setChannels(c)
@@ -2849,9 +2849,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 0, "开始连接", true)
         } else if (c == 0) {
             h.setState(
-                if (listen) "正在找车联设备" else "等待 Car+",
+                if (listen) "正在找车联设备" else "等待车机端",
                 if (listen) "在当前手机或其他手机上打开车联，选「无线连接」"
-                else "还在等 Car+ 开端口，去 Car+ 界面点一下连接",
+                else "还在等车机端开端口，去车机端界面点一下连接",
                 1, "停止等待", true
             )
         } else if (c < total) {
@@ -2980,7 +2980,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             this, "音频正在走互联通道",
             "CarLife 正在把音频传到应用再解码播放。\n"
                     + "多一次编码、传输和再解码，音质会比手机直接播放差。\n\n"
-                    + "在 Car+ 的互联设置里关掉「互联通道音频」，让手机自己出声即可。",
+                    + "在车机端设置里关掉「互联通道音频」，让手机自己出声即可。",
             arrayOf("不再提醒", "知道了"),
             arrayOf<Runnable?>(
                 Runnable { p.setHideAudioHint(true) },
@@ -3158,7 +3158,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             action = "开始连接"
             tone = 0
         } else if (connected == 0) {
-            title = if (peerMode()) "正在找对端" else "等待 Car+"
+            title = if (peerMode()) "正在找对端" else "等待车机端"
             action = "停止等待"
             tone = 1
         } else if (!all) {
@@ -3235,7 +3235,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             home?.setState("正在找车联设备",
                 "在当前手机或其他手机上打开车联，选「无线连接」", 1, "停止", true)
         } else {
-            home?.setState("正在等待 Car+", "如果一直没有进展，去 Car+ 界面点一下连接",
+            home?.setState("正在等待车机端", "如果一直没有进展，去车机端界面点一下连接",
                 1, "停止等待", true)
         }
         ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
@@ -3459,20 +3459,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 「换方向」两个看不见的动作 —— 而这一行是界面上唯一常态显示分辨率的地方，
      * 让它承担这个选择最省事，也不用新增一行 / 一颗按钮。
      *
-     * 三项**不是常驻模式，而是一次动作**：
+     * 三项**不是常驻模式，而是一次动作**（顺序 = 默认在前）：
      * ```
-     *   本机屏幕              报本机屏幕原生尺寸（不限制长宽）→ 下一次握手生效（正连着就立刻重谈）
-     *   本机屏幕缩放到 1920    同一套比例，最长边压到 1920 —— 对端是另一台设备时更稳
-     *   跟随车联设置          报记着的那一对尺寸；从没记过就只提示「还没学到」
+     *   缩放分辨率      同一套比例，最长边压到 1920 —— **默认**，对端是另一台设备时更稳
+     *   屏幕分辨率      报本机屏幕原生尺寸（不限制长宽）→ 下一次握手生效（正连着就立刻重谈）
+     *   随车联设置      报记着的那一对尺寸；从没记过就只提示「还没学到」
      * ```
      * 三项的文字都写成「结果」而不是「机制」：括号里就是选完之后画面真的会是多大。
+     * 名字只有两三个字，一眼能扫完 —— 之前那版「本机屏幕缩放到 1920」光念一遍就占满一行。
      *
-     * 「跟随车联设置」**能选回去**：w/h 作为历史值一直留着，另用 `peerActive`
-     * 记「当前是否在用它」。若 `relearnSize()` 把 w/h 一起清掉，选过一次「本机屏幕」
+     * 「随车联设置」**能选回去**：w/h 作为历史值一直留着，另用 `peerActive`
+     * 记「当前是否在用它」。若 `relearnSize()` 把 w/h 一起清掉，选过一次「屏幕分辨率」
      * 之后这里就永远写着「还没学到」—— 明明上一秒还在跟着它。
      *
-     * 前两项**没选过时默认是「缩放到 1920」**（见 `CarlifePlusLink.sizeMode`）：
-     * 要全分辨率得自己选一次，选过就一直沿用。所以这里的 `cur` 要问链路，不能只看偏好。
+     * **没选过时默认是「缩放分辨率」**（见 `CarlifePlusLink.sizeMode`），所以它排第一；
+     * 想要全分辨率选第二项，选过就一直沿用。所以这里的 `cur` 要问链路，不能只看偏好。
      */
     private fun pickResolution(anchor: View) {
         val lk = link ?: return
@@ -3486,26 +3487,27 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val kh = if (ph > 0) ph else live[1]
         val known = kw > 0 && kh > 0
         val screenItem = if (s[0] > 0) {
-            "本机屏幕（" + s[0] + "×" + s[1] + "）"
+            "屏幕分辨率（" + s[0] + "×" + s[1] + "）"
         } else {
-            "本机屏幕"
+            "屏幕分辨率"
         }
         val scaledItem = if (s[0] > 0) {
             val sc = EncodeSize.scaleToLongEdge(s[0], s[1], Prefs.SCALE_LONG_EDGE)
-            "本机屏幕缩放到 " + Prefs.SCALE_LONG_EDGE + "（" + sc[0] + "×" + sc[1] + "）"
+            "缩放分辨率（" + sc[0] + "×" + sc[1] + "）"
         } else {
-            "本机屏幕缩放到 " + Prefs.SCALE_LONG_EDGE
+            "缩放分辨率"
         }
         val peerItem = if (known) {
-            "跟随车联设置（" + kw + "×" + kh + "）"
+            "随车联设置（" + kw + "×" + kh + "）"
         } else {
-            "跟随车联设置（还没学到）"
+            "随车联设置（还没学到）"
         }
-        val items = arrayOf(screenItem, scaledItem, peerItem)
+        // 顺序 = 默认在前：0 缩放（默认） / 1 屏幕 / 2 随车联设置
+        val items = arrayOf(scaledItem, screenItem, peerItem)
         val cur = when {
             live[0] > 0 -> 2
-            lk.sizeMode() == Prefs.SIZE_SCALED -> 1
-            else -> 0
+            lk.sizeMode() == Prefs.SIZE_SCALED -> 0
+            else -> 1
         }
         Ui.dropdown(this, anchor, items, cur) { idx ->
             if (idx == 2) {
@@ -3521,16 +3523,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         + (if (live[0] > 0) ", it was already the active one"
                            else ", back from the screen size"))
                 if (castingLive() || lk.connectedCount() > 0) {
-                    hint("已改成跟随车联设置（" + kw + "×" + kh + "），正在按它重新握手…")
+                    hint("已改成随车联设置（" + kw + "×" + kh + "），正在按它重新握手…")
                     // 不清记忆的那条重连：这次正是要带着这个尺寸再谈一次
                     reconnect()
                 } else {
-                    hint("已改成跟随车联设置（" + kw + "×" + kh + "），下一次连接生效")
+                    hint("已改成随车联设置（" + kw + "×" + kh + "），下一次连接生效")
                 }
                 return@dropdown
             }
-            // 前两项：先停止跟随车联设置（历史值留着，随时能选回来），再定尺寸档。
-            val wantScaled = idx == 1
+            // 前两项（0 缩放 / 1 屏幕）：先停止随车联设置（历史值留着，随时能选回来），再定尺寸档。
+            val wantScaled = idx == 0
             lk.relearnSize()
             // 再显式落一次「不跟随」：万一内存里本来就没有档位，relearnSize 的
             // 回调语义在某些时序下不足以覆盖持久化那一份。
@@ -3540,7 +3542,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             syncEncodeSize()
             val now = castingLive() || lk.connectedCount() > 0
             val got = lk.encodeSize()
-            val what = (if (wantScaled) "本机屏幕缩放" else "本机屏幕") +
+            val what = (if (wantScaled) "缩放分辨率" else "屏幕分辨率") +
                     "（" + got[0] + "×" + got[1] + "）"
             AppLog.i(TAG, "Resolution source -> " + (if (wantScaled) "scaled" else "screen")
                     + " (" + s[0] + "x" + s[1] + " -> " + got[0] + "x" + got[1] + "), "
@@ -3764,7 +3766,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 0
             )
         } else {
-            alert("已切回自动连接：会拉起 Car+ 再连本机端口")
+            alert("已切回自动连接：会拉起车机端再连本机端口")
         }
         if (linkWanted) {
             reconnectImpl(false)
@@ -4304,7 +4306,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun goCarPlus() {
         lastCarPlusNudge = System.currentTimeMillis()
         if (!CarPlusLauncher.hasCarPlus(this)) {
-            notifyUser("本机没有 Car+（com.oplus.ocar），这条路用不了")
+            notifyUser("本机没有车机端（com.oplus.ocar），这条路用不了")
             return
         }
         // 先压住点火开关：接下来 Surface 会被销毁（但仅当还没握手；已握手时压不住任何东西）
@@ -4317,9 +4319,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 0.2.6 整条删掉了：它在真机上判不准 —— 用户明明已经点过、链路正在重试时
             // 照样弹；而且这句指引本身就摆在屏幕上（首页状态 + 保活通知），再弹一个
             // 弹窗只会让人以为出错了。
-            hint("在 Car+ 里点一次「连接」，然后按返回键切回本应用")
+            hint("在车机端界面点一次「连接」，然后按返回键切回本应用")
         } else {
-            notifyUser("拉起 Car+ 失败，日志里有原因")
+            notifyUser("拉起车机端失败，日志里有原因")
         }
     }
 
@@ -4397,10 +4399,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val upSent = releaseGesture()
         val listen = peerMode()
         hint(if (listen) "正在断开旧会话，然后重新找车联设备…"
-        else "正在断开旧会话，然后拉起 Car+ 重新发起连接…")
+        else "正在断开旧会话，然后拉起车机端重新发起连接…")
         pushKeepAlive(
             "重连中…",
-            if (listen) "正在断开旧会话并重新找车联设备" else "正在断开旧会话并拉起 Car+",
+            if (listen) "正在断开旧会话并重新找车联设备" else "正在断开旧会话并拉起车机端",
             busy = true
         )
         // 断开必须放后台：半关之后要等对端收尾，堵在 UI 线程上就是「点了没反应」

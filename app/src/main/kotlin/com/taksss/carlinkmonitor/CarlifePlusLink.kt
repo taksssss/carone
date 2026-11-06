@@ -420,9 +420,9 @@ class CarlifePlusLink {
      * 而分档开关就在 0x18052 的 `DISABLE_RESOLUTION_OPTION` 里（见 [Pb.featureConfig]）。
      * 换算只剩偶数对齐，见 [EncodeSize]：本机横屏 2772×1272、竖屏 1272×2772。
      *
-     * **唯一的例外是「按屏幕尺寸缩放」那一档**（[sizeMode] == `SIZE_SCALED`）：那时
-     * 保持宽高比把最长边压到 1920（[EncodeSize.scaleToLongEdge]）。手动连接另一台设备
-     * 默认走这一档 —— 让对端按 2772 宽编码再无线传回来，很多机器吃不消。
+     * **唯一的例外是「缩放分辨率」那一档**（[sizeMode] == `SIZE_SCALED`）：那时
+     * 保持宽高比把最长边压到 1920（[EncodeSize.scaleToLongEdge]）。这一档要用户自己选
+     * （**默认就是它**）；让对端按 2772 宽编码再无线传回来，很多机器吃不消。
      *
      * 若对端有自己的档位（[peerOwnFormat] 非空），这里**无条件**改报它的值 —— 这样下一轮
      * 握手不会和它对冲，也就不会再弹「需要确认修改分辨率」。
@@ -589,10 +589,9 @@ class CarlifePlusLink {
     /**
      * 用户选的投屏画面尺寸档：`SIZE_SCREEN`（本机屏幕原尺寸）/ `SIZE_SCALED`（缩放到最长边 1920）。
      *
-     * 用户没选过时**一律用缩放档**（0.2.6 定案）：把 3392×2399 这种车机屏尺寸原样报过去，
-     * 对端要按它编码、再走无线传回来，很多机器吃不消 —— 出问题的代价（卡、压不住、连不上）
-     * 远大于「画面小一点」。要全分辨率就自己在「投屏画面」里选「本机屏幕」，
-     * 那个选择会一直沿用（见 [Prefs.sizeMode]，`-1` = 没选过）。
+     * 用户没选过时**一律用缩放档**（见 [defaultSizeMode]）：把 3392×2399 这种车机屏尺寸原样
+     * 报过去，对端要按它编码、再走无线传回来，很多机器吃不消。要全分辨率就自己在
+     * 「投屏画面」里选「屏幕分辨率」，那个选择会一直沿用（见 [Prefs.sizeMode]，`-1` = 没选过）。
      */
     fun sizeMode(): Int {
         val p = sizePref
@@ -619,13 +618,13 @@ class CarlifePlusLink {
     }
 
     /**
-     * 用户没选过时的默认档：**一律缩放**。
+     * 用户没选过时的默认档：**缩放分辨率**。
      *
-     * 0.2.5 曾经按「这一轮连的是谁」推断（连本机就全分辨率、连局域网另一台才缩放），
-     * 0.2.6 起取消推断：不管自动连接还是手动连接，默认都把最长边压到 1920。
-     * 理由是这个默认值宁可保守 —— 全分辨率出问题（编码端吃力、无线带宽、对端压不住）
-     * 的表现是「卡 / 花 / 干脆连不上」，而缩放的代价只是画面小一点，且真要全分辨率
-     * 在「投屏画面」里选一次就行。
+     * 历史：0.2.5 按「这一轮连的是谁」推断（连本机就全分辨率、连局域网另一台才缩放）；
+     * 0.2.6 收敛成一律缩放；0.2.7 一度改回屏幕分辨率，同版又改回**缩放**并把它排在
+     * 下拉框第一项。理由：全分辨率出问题（编码端吃力、无线带宽、对端压不住）的表现是
+     * 「卡 / 花 / 连不上」，而缩放的代价只是画面小一点 —— 真要全分辨率选一次就行，
+     * 选过就永远沿用（`Prefs.sizeMode()` = 0/1）。
      */
     private fun defaultSizeMode(): Int = EncodeSize.SIZE_SCALED
 
@@ -814,7 +813,7 @@ class CarlifePlusLink {
                             + "duplicate session, so auto-reconnect stops here. Check that no "
                             + "stale session is left in Car+, then press RECONNECT")
                     notifyState(
-                        "自动重连已停（Car+ 在拒绝重复建链）——去 Car+ 点一次「断开」，再按「重连」",
+                        "自动重连已停（车机端在拒绝重复建链）——去车机端点一次「断开」，再按「重连」",
                         0, total
                     )
                     break
@@ -980,7 +979,7 @@ class CarlifePlusLink {
                 return false
             }
             host = peer
-            // 0.2.6 起默认档不再随对端变化（一律缩放），这里重算一次只是兜底：
+            // 默认档不随「连的是谁」变化（0.2.7 起一律缩放分辨率），这里重算一次只是兜底：
             // 万一以后又把某个默认值挂在「连的是谁」上，重算必须发生在 connect(CMD) 之前，
             // 否则这次握手就用了错的尺寸。尺寸没变时 applyEncodeSize 会自己早退，不打日志。
             applyEncodeSize("peer resolved to " + peer)
@@ -988,8 +987,8 @@ class CarlifePlusLink {
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
                 + " (round " + round + (if (peerMode) ", peer mode" else "")
                 + ", first-frame policy=" + firstFrame.label + ")")
-        notifyState(if (!peerMode) "等待 Car+ 监听端口…"
-        else if (host == PeerPick.SELF) "正在连接本机 Car+…"
+        notifyState(if (!peerMode) "等待车机端监听端口…"
+        else if (host == PeerPick.SELF) "正在连接本机的车机端…"
         else "正在连接 " + host + "…",
             0, CHANNEL_COUNT)
 
@@ -1012,11 +1011,11 @@ class CarlifePlusLink {
                                 + "not started its CarLife service. Open Car+ and tap CONNECT "
                                 + "there, then this side picks it up by itself")
                     }
-                    notifyState("正在打开 Car+ 建链，等它把端口监听起来", 0, total)
+                    notifyState("正在打开车机端建链，等它把端口监听起来", 0, total)
                 }
             } else if (attempt % 10 == 0) {
                 notifyState(if (peerMode) "对方仍然没接（第 " + attempt + " 次）"
-                else "仍在等 Car+ 把端口监听起来（第 " + attempt + " 次）", 0, total)
+                else "仍在等车机端把端口监听起来（第 " + attempt + " 次）", 0, total)
                 AppLog.i("CarLife+", "CMD port not up yet, still waiting (attempt $attempt)")
             }
             // 重连场景里 Car+ 会收掉自己的服务、等着车机来连（改完分辨率之后就是这样），
@@ -1042,7 +1041,7 @@ class CarlifePlusLink {
                 }
                 AppLog.w("CarLife+", "CMD port refused " + attempt + " times: " + why)
                 notifyState(if (peerMode) "连不上：先确认两台设备在同一个网络"
-                else "还没就绪：Car+ 那边没建链", 0, total)
+                else "还没就绪：车机端那边没建链", 0, total)
                 return false
             }
             if (!running) {
