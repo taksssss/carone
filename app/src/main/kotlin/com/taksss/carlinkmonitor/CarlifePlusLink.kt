@@ -4,15 +4,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
-import java.net.Inet4Address
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
-import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
-import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -175,9 +171,9 @@ class CarlifePlusLink {
      * 就是这个意思：HU 连自己的 7200，落到手机的 7240 上）。本类是车机侧，
      * 所以对端模式下要做的是**去连对端的 7240/8240/…**，而不是自己守端口。
      *
-     * 因此一轮的顺序是：先在局域网里找到开着 7240 的对端并连上去；一个都找不到
-     * 才把本机端口开起来等一轮 —— 那是对端反过来连我们的情形（少数实现会这样），
-     * 也顺便让日志能区分「对端没开端口」和「对端开了但我们握手不通」。
+     * 对端不会反向连车机（手机侧只在用户点了「无线连接」之后开始监听），所以
+     * 一轮就是：在局域网里找开着 7240 的对端、连上去；没找到就等两秒再找一遍，
+     * 直到用户停止。守着自己的端口等是白等 —— 那头永远不会有人来敲。
      */
     @Volatile
     private var peerMode = false
@@ -192,18 +188,6 @@ class CarlifePlusLink {
     /** 已经确定的对端地址；找到一次就一直用它，直到成功建成链。 */
     @Volatile
     private var peerHost: String? = null
-
-    /**
-     * 这一轮是「对端连进来」还是「我们连出去」。
-     *
-     * 只影响握手的第一步让谁开口：[acceptAll] 进来的会话要先把发言权让给对端 2 秒，
-     * 我们自己连出去的会话必须按车机侧的老规矩先发 0x18001。
-     */
-    @Volatile
-    private var acceptedSession = false
-
-    /** 等待对端连入时已经 bind 的端口。accept 完或失败都要关掉，否则下一轮 bind 会冲突。 */
-    private val servers = ConcurrentHashMap<CarlifeChannel, ServerSocket>()
 
     @Volatile
     private var connectTimeoutMs = 800
@@ -795,11 +779,12 @@ class CarlifePlusLink {
      * 对端模式下找「可以连的对端地址」。
      *
      * 先探网关（连着对端热点时网关就是对端自己，命中率最高），再扫一遍本机所在的
-     * /24。找到一次就记住，后面的轮次直接复用 —— 每轮重扫一遍网段既慢又吵。
+     * /24。找到一次就记住，后面的轮次直接复用 —— 每次都重扫一遍网段既慢又吵。
      *
-     * @return 对端地址；一个都没有时返回 null，调用方转去等对端连入。
+     * @param scan 第几遍（只用于日志）
+     * @return 对端地址；这一遍没扫到时返回 null，调用方隔两秒再来一遍
      */
-    private fun findPeer(round: Int): String? {
+    private fun findPeer(scan: Int): String? {
         val cmdPort = CarlifeChannel.CMD.port
         val known = peerHost
         if (known != null) {
@@ -807,7 +792,7 @@ class CarlifePlusLink {
                 return known
             }
             AppLog.i("CarLife+", "Peer mode: " + known + " stopped answering on " + cmdPort
-                    + ", looking again (round " + round + ")")
+                    + ", looking again (scan " + scan + ")")
             peerHost = null
         }
         val hint = peerHint
@@ -825,6 +810,9 @@ class CarlifePlusLink {
             AppLog.i("CarLife+", "Peer mode: no gateway on the current network, scanning "
                     + "the local /24 for an open " + cmdPort)
         }
+        if (scan > 1) {
+            AppLog.i("CarLife+", "Peer mode: scan " + scan + " on port " + cmdPort)
+        }
         notifyState("正在局域网里找对端…", 0, CHANNEL_COUNT)
         val found = LanPeers.scan(cmdPort) { running }
         val first = found.firstOrNull()
@@ -839,12 +827,21 @@ class CarlifePlusLink {
     private fun connectAll(round: Int): Boolean {
         val session = ++currentSession
         val cmdPort = CarlifeChannel.CMD.port
-        acceptedSession = false
         if (peerMode) {
-            val peer = findPeer(round)
+            // 对端得由用户在它那边点「百度CarLife+ 无线连接」把端口开起来，什么时候开
+            // 我们不知道 —— 所以找不到就隔一会儿再扫，别退回去守端口。
+            var pass = 0
+            var peer: String? = null
+            while (running && session == currentSession && peer == null) {
+                pass++
+                peer = findPeer(pass)
+                if (peer == null && running && session == currentSession) {
+                    notifyState("还没找到对端，稍后继续找…", 0, CHANNEL_COUNT)
+                    waitWhileActive(PEER_RESCAN_MS, session)
+                }
+            }
             if (peer == null) {
-                // 局域网里没有任何设备开着 7240：要么对端还没进车联界面，要么它反过来来连我们。
-                return acceptAll(round, session)
+                return false
             }
             host = peer
         }
@@ -877,7 +874,7 @@ class CarlifePlusLink {
                 }
             }
             // 对端模式有自己的上限：这里等的是「扫描命中的那个端口一直开着」，不是
-            // 等 Car+ 慢慢把端口建起来，所以几秒拿不到就退出去重扫（顺带也进一次兜底监听）。
+            // 等 Car+ 慢慢把端口建起来，所以几秒拿不到就退出去重扫。
             // 自动模式仍然用调用方给的值 —— 那一档是「无限等 Car+」，不能在这里截断。
             val cap = if (peerMode) PEER_CMD_ATTEMPTS else maxCmdAttempts
             if (cap > 0 && attempt >= cap) {
@@ -925,157 +922,6 @@ class CarlifePlusLink {
         return ok > 0
     }
 
-    /**
-     * 对端模式的兜底：本机把七条端口开起来，等对端反过来连进来。
-     *
-     * 正常路径是 [connectAll] 主动连对端（手机侧监听、车机侧连接），这一条只在
-     * 「局域网里扫不到任何开着 7240 的对端」时才走 —— 那种情况下要么对端还没打开
-     * 车联界面，要么对端实现成了反过来连车机的那一类。两种情况都值得等一轮：
-     * 前者用户马上就会去开，后者能直接接上。
-     *
-     * 七条端口**同时** accept：对端的连接顺序不受我们控制，按顺序 accept 会把它
-     * 先到的那几条压在 backlog 里，表现出来就是「连上了却一条通道都建不起来」。
-     *
-     * 全部到齐才算这一轮成功：只来一半的话读线程会立刻空转，而握手必须七条齐备。
-     * 超时就把已经接住的也关掉重来，别留一半的会话在那儿占着端口。
-     */
-    private fun acceptAll(round: Int, session: Int): Boolean {
-        acceptedSession = true
-        AppLog.i("CarLife+", "No peer answered on " + CarlifeChannel.CMD.port
-                + ", so round " + round + " now binds the seven ports and waits for a "
-                + "peer-initiated connection")
-        notifyState("没找到对端，改为等待对方连入…", 0, CHANNEL_COUNT)
-        if (!bindServers()) {
-            // 端口被别人占着时重试本身没意义（占用者不会自己让开），但也不能就此收工：
-            // 用户可能正要去强停 Car+。等一会儿再走一轮，顺带把重试压到 20 秒一次，
-            // 免得同一条错误把日志刷满。
-            waitWhileActive(PORT_BUSY_RETRY_MS, session)
-            return false
-        }
-        val arrived = AtomicInteger()
-        try {
-            for (ch in CarlifeChannel.entries) {
-                val t = Thread({
-                    val s = acceptOne(ch, session) ?: return@Thread
-                    adopt(ch, s, "accepted")
-                    val n = arrived.incrementAndGet()
-                    AppLog.i("CarLife+", "Channel " + ch + " is in (" + n + "/"
-                            + CHANNEL_COUNT + ")")
-                    notifyState("正在接入对方", n, CHANNEL_COUNT)
-                }, "carlife-listen-" + ch.name)
-                t.isDaemon = true
-                t.start()
-            }
-            val deadline = System.currentTimeMillis() + LISTEN_WAIT_MS
-            while (running && session == currentSession && arrived.get() < CHANNEL_COUNT
-                && System.currentTimeMillis() < deadline
-            ) {
-                sleep(100)
-            }
-            if (arrived.get() < CHANNEL_COUNT) {
-                val why = if (!running || session != currentSession) "cancelled"
-                else "nothing more arrived within " + (LISTEN_WAIT_MS / 1000) + "s"
-                AppLog.w("CarLife+", "Listen round ended ($why) with " + arrived.get() + "/"
-                        + CHANNEL_COUNT + " channels; closing them and starting over")
-                notifyState("等待对方连接（" + arrived.get() + "/" + CHANNEL_COUNT + "）",
-                    arrived.get(), CHANNEL_COUNT)
-                for (ch in CarlifeChannel.entries) {
-                    close(ch)
-                }
-                return false
-            }
-        } finally {
-            // accept 完就没用了：留着只会让下一轮 bind 撞上自己
-            closeServers()
-        }
-        AppLog.i("CarLife+", "All " + CHANNEL_COUNT + " channels accepted from " + peerNames())
-        notifyState("已连接", CHANNEL_COUNT, CHANNEL_COUNT)
-        startHandshake(session)
-        return true
-    }
-
-    /**
-     * 把七条端口全开起来。**一条都不能漏**：少一条时对端会连到一半再断，
-     * 而且不会告诉我们缺的是哪条。
-     *
-     * 端口被占用是这里最常见的失败（上一轮没关干净，或本机 Car+ 还开着），
-     * 遇到就整组放弃 —— 只开一半比干脆不开更难查。
-     */
-    private fun bindServers(): Boolean {
-        var ok = 0
-        var firstFailure: String? = null
-        var firstError: Throwable? = null
-        for (ch in CarlifeChannel.entries) {
-            try {
-                val ss = ServerSocket()
-                ss.reuseAddress = true
-                // 绑 0.0.0.0：同机另一个 App 走 127.0.0.1 能进来，别的设备走局域网 IP
-                // 也能进来 —— 端口号是固定的，不绑通就不必让用户分辨这两种情况。
-                ss.bind(InetSocketAddress("0.0.0.0", ch.port), 4)
-                servers[ch] = ss
-                ok++
-            } catch (e: Throwable) {
-                if (firstFailure == null) {
-                    firstFailure = ch.toString() + ":" + ch.port + " (" + e.javaClass.simpleName + ")"
-                    firstError = e
-                }
-            }
-        }
-        if (ok < CHANNEL_COUNT) {
-            closeServers()
-            // 一条汇总就够：七个端口全被同一原因占住时，重复七遍除了刷日志没有别的用
-            AppLog.e("CarLife+", "Cannot listen on " + (CHANNEL_COUNT - ok) + "/"
-                    + CHANNEL_COUNT + " ports, first failure " + firstFailure
-                    + ": another CarLife process is probably holding them. "
-                    + "Force-stop Car+ and connect again", firstError)
-            notifyState("端口被占用（" + (CHANNEL_COUNT - ok) + " 条没开起来），先强停 Car+",
-                ok, CHANNEL_COUNT)
-            return false
-        }
-        AppLog.i("CarLife+", "Listening on ports " + CarlifeChannel.entries.joinToString("/") {
-            it.port.toString()
-        } + "; the peer should connect to " + localAddresses())
-        return true
-    }
-
-    /**
-     * 守着一条端口的 accept，直到连进来或者这一轮结束。
-     *
-     * `soTimeout` 只为让循环有地方检查 [running] / [epoch] —— accept 是阻塞调用，
-     * 没有超时的话断开会话时这条线程会一直挂着，端口也一直不放。
-     */
-    private fun acceptOne(ch: CarlifeChannel, session: Int): Socket? {
-        val ss = servers[ch] ?: return null
-        try {
-            ss.soTimeout = 1000
-        } catch (ignored: Throwable) {
-        }
-        while (running && session == currentSession) {
-            try {
-                return ss.accept()
-            } catch (te: SocketTimeoutException) {
-                continue
-            } catch (e: Throwable) {
-                if (!running || session != currentSession) {
-                    return null
-                }
-                AppLog.w("CarLife+", "accept on " + ch + " gave up: " + e.javaClass.simpleName)
-                return null
-            }
-        }
-        return null
-    }
-
-    private fun closeServers() {
-        for (ch in CarlifeChannel.entries) {
-            val ss = servers.remove(ch) ?: continue
-            try {
-                ss.close()
-            } catch (ignored: Throwable) {
-            }
-        }
-    }
-
     /** 等一段时间，但「断开 / 新一轮」能立刻打断它 —— 别让 sleep 挡住重连。 */
     private fun waitWhileActive(ms: Long, session: Int) {
         var left = ms
@@ -1083,42 +929,6 @@ class CarlifePlusLink {
             sleep(200)
             left -= 200
         }
-    }
-
-    /** 本机可被对端连到的 IPv4（日志用：用户要知道去对方那边填哪个地址）。 */
-    private fun localAddresses(): String {
-        val sb = StringBuilder()
-        try {
-            for (nif in Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!nif.isUp || nif.isLoopback) {
-                    continue
-                }
-                for (a in Collections.list(nif.inetAddresses)) {
-                    if (a is Inet4Address && !a.isLoopbackAddress) {
-                        if (sb.isNotEmpty()) {
-                            sb.append(", ")
-                        }
-                        sb.append(a.hostAddress)
-                    }
-                }
-            }
-        } catch (e: Throwable) {
-            AppLog.w("CarLife+", "Could not enumerate local addresses: $e")
-        }
-        return if (sb.isEmpty()) "127.0.0.1 (no LAN address found)" else sb.toString()
-    }
-
-    /** 「哪条通道对端是谁」—— 监听模式下对端的地址不是固定的，写进日志才好对账。 */
-    private fun peerNames(): String {
-        val sb = StringBuilder()
-        for (ch in CarlifeChannel.entries) {
-            val s = sockets[ch] ?: continue
-            if (sb.isNotEmpty()) {
-                sb.append(", ")
-            }
-            sb.append(ch).append('=').append(s.inetAddress.hostAddress)
-        }
-        return sb.toString()
     }
 
     /** 这条 socket 的对端地址（`ip:port`）。取不到时返回 `?`，不让日志因为读属性抛异常而丢行。 */
@@ -1156,30 +966,6 @@ class CarlifePlusLink {
         }
         if (!alive(session)) {
             return
-        }
-        if (acceptedSession) {
-            // 兜底监听这条路上我们是被连的一方。对端实现成手机侧时通常连上就自己发
-            // 0x18001，这时候再发一遍只是多一个包；但若它其实在等我们先开口，一直不发
-            // 就是死等。所以给它 2 秒：期间有字节进来就让它主导，一点动静都没有才补发。
-            //
-            // 主动连出去的那条路不走这里 —— 车机侧必须是先开口的一方，这点和自动模式一样。
-            var waited = 0L
-            while (waited < PEER_FIRST_RX_WAIT_MS && alive(session)
-                && !anyRx(CarlifeChannel.CMD)
-            ) {
-                sleep(100)
-                waited += 100
-            }
-            if (anyRx(CarlifeChannel.CMD)) {
-                AppLog.i("CarLife+", "The peer spoke first on CMD ("
-                        + rxOf(CarlifeChannel.CMD) + "B), so 0x18001 is not sent")
-                return
-            }
-            AppLog.i("CarLife+", "Nothing from the peer in "
-                    + (PEER_FIRST_RX_WAIT_MS / 1000) + "s after it connected, sending 0x18001")
-            if (!alive(session)) {
-                return
-            }
         }
         val hello = Pb.hello()
         val ok = sendManual(CarlifeChannel.CMD, MSG_HELLO, false, hello)
@@ -1562,8 +1348,8 @@ class CarlifePlusLink {
     /**
      * 接管一条已经建好的连接：注册发送端、起读线程。
      *
-     * 客户端（[connect]）和监听模式（[acceptAll]）都走这里 —— 两条路径的差别
-     * 只有「谁先发起」，接头之后的收发、粘包处理、加密判定完全一致。
+     * 只有 [connect] 一条路径进来，但注册发送端 / 起读线程 / 粘包处理 / 加密判定
+     * 这几件事都集中在这里，改动时只需要看这一处。
      */
     private fun adopt(ch: CarlifeChannel, s: Socket, how: String) {
         try {
@@ -1885,14 +1671,12 @@ class CarlifePlusLink {
      * @param why 这次断开的原因（「重连」/「退出」/「停止」），直接进日志
      */
     fun disconnect(why: String) {
-        val hadAny = running || sockets.isNotEmpty() || servers.isNotEmpty()
+        val hadAny = running || sockets.isNotEmpty()
         val t0 = System.currentTimeMillis()
         // 让建链线程和读线程都别再以为自己在服务。epoch+1 之后旧线程只会自己收摊，
         // 不会去改下一轮的状态（曾经就是这里没隔离，导致重连一直连不上）。
         running = false
         epoch++
-        // 监听模式下 accept 正阻塞着，只置标志没人看得到 —— 关掉端口让它抛出来
-        closeServers()
         if (!hadAny) {
             notifyState("已断开", 0, CHANNEL_COUNT)
             return
@@ -2347,33 +2131,18 @@ class CarlifePlusLink {
          * 对端模式下 CMD 的重试次数上限（8 次 ≈ 5.6 秒）。
          *
          * 这一档要等的是「扫描命中的端口一直开着」，不是等对方慢慢把端口建起来 ——
-         * 拿不到就退出去重扫网段、顺带进一次兜底监听，比原地死等有用。
+         * 拿不到就退出去重扫网段，比原地死等有用。
          */
         private const val PEER_CMD_ATTEMPTS = 8
 
         /**
-         * 等对端把七条通道连齐的上限（ms）。
+         * 两次扫描之间的间隔（ms）。
          *
-         * 对端在车联界面里点「无线连接」要几秒到几十秒，取 60 秒留足余量；
-         * 超时不是失败 —— 关掉重新来一轮，界面上一直停在「正在找对端」。
+         * 一轮 /24 扫描约 1.5 秒，中间再歇 2 秒 —— 太密只是白烧电，太疏用户在对端
+         * 点了「无线连接」之后要干等。这一档不设总次数上限：什么时候开端口由用户
+         * 在对面决定，他随时可以自己停。
          */
-        private const val LISTEN_WAIT_MS = 60_000L
-
-        /**
-         * 端口被占用之后隔多久再试（ms）。
-         *
-         * 占用者（多半是 Car+）不会自己让开，重试只是等用户去强停它。
-         * 20 秒一次既不至于让日志刷屏，也不至于用户处理完还要干等。
-         */
-        private const val PORT_BUSY_RETRY_MS = 20_000L
-
-        /**
-         * 监听模式下，对端连进来之后先给它多久先开口（ms）。
-         *
-         * 手机侧（客户端）通常连上就发 `0x18001`，这时候我们再发一遍是多余的。
-         * 但也不能一直等：对端要是也在等我们，两边就干瞪着，所以 2 秒没动静就补一发。
-         */
-        private const val PEER_FIRST_RX_WAIT_MS = 2000L
+        private const val PEER_RESCAN_MS = 2000L
 
         /**
          * 半关之后给对端多少时间把它那一侧也关掉（ms）。

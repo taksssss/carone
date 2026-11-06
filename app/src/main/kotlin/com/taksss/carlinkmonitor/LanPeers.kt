@@ -56,7 +56,9 @@ object LanPeers {
             val props = cm.getLinkProperties(net) ?: return null
             for (r in props.routes) {
                 val gw: InetAddress = r.gateway ?: continue
-                if (gw is Inet4Address && gw.hostAddress != null) {
+                // 没有默认路由时有些 ROM 会给出 0.0.0.0 而不是 null，照抄下去会变成
+                // 「去连 0.0.0.0:7240」，白等 260ms 还写一行看不懂的日志。
+                if (gw is Inet4Address && !gw.isAnyLocalAddress && gw.hostAddress != null) {
                     return gw.hostAddress
                 }
             }
