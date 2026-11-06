@@ -2579,8 +2579,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val nav = Ui.navigationBar(
             this,
             arrayOf("首页", "设置", "关于"),
-            intArrayOf(M3Icon.HOME, M3Icon.TUNE, M3Icon.INFO)
-        ) { i -> onNavPick(i) }
+            intArrayOf(M3Icon.HOME, M3Icon.TUNE, M3Icon.INFO),
+            { i -> onNavPick(i) },
+            pg
+        )
         navBar = nav
         rt.addView(
             nav.view, FrameLayout.LayoutParams(
@@ -2590,9 +2592,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             )
         )
 
-        // 底栏是实色胶囊 + 投影，没有玻璃磨砂：ColorOS 的柔性玻璃走系统私有的渲染
-        // 通道，第三方应用拿不到；自绘的降采样 + 盒式模糊在滚动时只会糊成一片。
-        // 系统能力拿不到就不做，不留等效实现。
+        // 底栏是**半透磨砂**胶囊（见 Ui.Frosted）：把身下那一块背景抓成 1/6 小图、
+        // 模糊后铺回来，滚动/换页时才重抓。系统没有给第三方「模糊背后内容」的通道，
+        // 这一版是自己抓的，成本压在「只抓胶囊那一条」上。
 
         // 日志面板压在最上面（它的可见性自己管）
         buildLogPanel(rt)

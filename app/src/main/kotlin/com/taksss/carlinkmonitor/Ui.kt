@@ -88,22 +88,27 @@ internal object Ui {
     const val PAGE_MARGIN = 18
 
     /**
-     * 悬浮底栏（数值全部是截图像素反推的，密度 3.0）。
+     * 悬浮底栏（数值是截图像素反推的，密度 3.0；高度 0.2.0 又压了一档）。
      *
      * ```
-     * 高    170px / 3 = 56.7dp  → 56
+     * 高    170px / 3 = 56.7dp  → 原取 56，0.2.0 按用户「有点太高」改成 **48**
      * 宽    873px / 3 = 291dp   → 占屏 873/1272 = **68.6%**
-     * 圆角  **全胶囊** = 高的一半
+     * 圆角  **全胶囊** = 高的一半（跟着高度自动变，不再是写死的 28）
      * 图标  60px / 3 = 20dp 上下 → 取 24（与系统图标的 24dp 网格对齐）
      * 标签  44px / 3 ≈ 14.7dp 字高 → 11sp
      * ```
+     *
+     * 高度 48 不是测量值，是**主观收窄**：投影留白 14 + 胶囊 56 + 离底 12 叠起来，
+     * 底栏在页面下缘占掉将近四分之一屏高的视觉重量，比参考应用更「压」。48 是
+     * Android 底栏的通用档，24dp 图标 + 11sp 标签（`includeFontPadding = false`）
+     * 一共约 47dp，正好装得下 —— 再矮就得砍图标或字号了。
      *
      * **宽度是屏宽的比例，不是固定 dp**。0.1.3 用「三个 88dp 的 item 撑出 288dp」，
      * 在 424dp 宽的机器上正好等于 291dp，看着没问题；换到 393dp / 360dp 的机器上
      * 就占到了 73% / 80%，一眼比参考应用胖 —— 用户就是这么看出来的。比例才是
      * 「对齐」的本义：任何屏宽都保持 68.6%，左右留白同比例。
      */
-    const val NAV_HEIGHT = 56
+    const val NAV_HEIGHT = 48
 
     /** 底栏宽 / 屏宽。目标应用实测 873px ÷ 1272px。 */
     const val NAV_WIDTH_RATIO = 0.686f
@@ -994,6 +999,10 @@ internal object Ui {
         @JvmField
         var kinds: IntArray = IntArray(0)
 
+        /** 磨砂背板（没有传 backdrop 时为 null，胶囊是纯半透色）。 */
+        @JvmField
+        var frosted: Frosted? = null
+
         @JvmField
         var selected = -1
 
@@ -1004,6 +1013,8 @@ internal object Ui {
          * 没有药丸、没有指示器。
          */
         fun select(index: Int) {
+            // 换页 = 背后换了内容：磨砂那一层要重抓（翻页是平移，不会触发滚动回调）
+            frosted?.markDirty()
             if (index == selected || index < 0 || index >= icons.size) {
                 return
             }
@@ -1030,21 +1041,24 @@ internal object Ui {
      * Coui 的悬浮底栏（0.1.1 起，0.1.2 按 COUI 库的常量表校正）。
      *
      * ```
-     * 形态   高 56dp、全胶囊（圆角 28）、内容宽 288dp 居中、离导航条 12dp
-     * 本体   亮 = 纯白 + 8dp 投影；暗 = #1C1C1C + 投影 + 1dp 描边
+     * 形态   高 48dp、全胶囊（圆角 24）、占屏宽 68.6% 居中、离导航条 12dp
+     * 本体   亮 = 半透磨砂 + 8dp 投影；暗 = 半透磨砂 + 投影 + 1dp 描边
      * 图标   24dp；选中 filled，未选中 outlined + 次级灰
      * 标签   11sp；选中加粗变实色，未选中常规灰
-     * 栏内   左右各 12dp，三个 item 均分（各 88dp）
+     * 栏内   左右各 12dp，三个 item 均分
      * 指示器 **没有** —— Coui 不用药丸，靠图标与字重区分
      * ```
      *
      * 结构是「外层留白 + 内层胶囊」：外层负责边距、导航条 inset 和**投影的落脚处**，
      * 胶囊才是看得见的那一块。外层上内边距不能是 0 —— 投影先画到视图外、再由父容器裁，
      * 胶囊顶到外层上边界时上边缘那圈投影会被整条裁掉（0.1.1 就是这样丢掉上半圈阴影的）。
+     *
+     * @param backdrop 磨砂要抓的那块背景（三页的翻页容器）。传 null 就退化成纯半透色。
      */
     @JvmStatic
     fun navigationBar(
-        a: Activity, labels: Array<String>, kinds: IntArray, onPick: (Int) -> Unit
+        a: Activity, labels: Array<String>, kinds: IntArray, onPick: (Int) -> Unit,
+        backdrop: View? = null
     ): NavBar {
         val bar = NavBar()
 
@@ -1076,20 +1090,18 @@ internal object Ui {
             min((screenW * NAV_WIDTH_RATIO).roundToInt(), screenW - 2 * hMargin)
         )
 
-        // 背景是**实色胶囊 + elevation 投影**。
+        // 背景 = **半透磨砂**（[Frosted]）+ elevation 投影。
         //
-        // 0.1.4 这里换成了自绘玻璃（把 Pager 画进位图 → 降采样 → 盒式模糊），
-        // 0.1.5 撤掉：ColorOS 的「柔性玻璃」走系统私有渲染通道，第三方拿不到，
-        // 自绘出来的东西在滚动时只会糊成一片。实色反而干净。
+        // 0.1.4 试过自绘玻璃又撤掉（滚动时糊成一片）；0.2.0 用户明确要「半透磨砂」，
+        // 所以重做了一版更克制的：只在内容变了的时候抓、抓 1/6 的小图、只抓胶囊那一条。
+        // 胶囊自身的底色是**兜底**：抓不到背景（还没布局）时它就是那层半透色。
         //
         // 暗色下投影落在纯黑上等于没有，所以补 1dp 描边把轮廓拉出来
-        // （对应 COUI 的 `showDivider`）。
+        // （对应 COUI 的 `showDivider`）。描边由磨砂层自己画在最上面，
+        // 否则会被背板盖住。
+        val base = if (dark) 0xF21A1A1A.toInt() else 0xF2FFFFFF.toInt()
         val pill = FrameLayout(a).apply {
-            background = if (dark) {
-                stroke(CONTAINER, NAV_RADIUS, NAV_EDGE, 1f, a)
-            } else {
-                bg(CONTAINER, NAV_RADIUS, a)
-            }
+            background = bg(base, NAV_RADIUS, a)
             elevation = dp(a, NAV_LIFT.toFloat()).toFloat()
             clipChildren = false
             clipToPadding = false
@@ -1099,6 +1111,18 @@ internal object Ui {
                 pillW, dp(a, NAV_HEIGHT.toFloat()), Gravity.CENTER_HORIZONTAL
             )
         )
+
+        // 磨砂背板：铺在胶囊最底下（在图标/标签之下、在背景之上）
+        if (backdrop != null) {
+            val frost = Frosted(a)
+            frost.radiusDp = NAV_RADIUS
+            frost.baseColor = base
+            frost.tint = if (dark) 0x4D000000 else 0x59FFFFFF
+            frost.borderColor = NAV_EDGE
+            frost.backdrop = backdrop
+            pill.addView(frost, FrameLayout.LayoutParams(MATCH, MATCH))
+            bar.frosted = frost
+        }
 
         val row = LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1114,11 +1138,13 @@ internal object Ui {
         for (i in labels.indices) {
             val item = LinearLayout(a)
             item.orientation = LinearLayout.VERTICAL
-            item.gravity = Gravity.CENTER_HORIZONTAL
-            item.setPadding(0, dp(a, 6f), 0, dp(a, 6f))
+            // CENTER 而不是 CENTER_HORIZONTAL：48dp 里装 24 图标 + 2 间距 + 11sp 标签
+            // 还剩几个 dp，竖直居中才让它上下平分；靠顶对齐会全堆在下面留一条空。
+            item.gravity = Gravity.CENTER
+            item.setPadding(0, dp(a, 3f), 0, dp(a, 3f))
             item.isClickable = true
             item.isFocusable = true
-            // 可点区域不小于 48dp；整块 item（56dp 高、等分宽度）都算它
+            // 可点区域不小于 48dp；整块 item（胶囊高 48dp、等分宽度）都算它
             item.minimumHeight = dp(a, 48f)
             item.background = ripple(0, NAV_RADIUS, STATE_12, a)
 
