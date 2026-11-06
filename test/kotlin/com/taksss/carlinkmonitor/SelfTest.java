@@ -134,6 +134,9 @@ public final class SelfTest {
         System.out.println("[28] 帧率提示：检测到不足 60 帧才弹，60 帧/没报都不弹");
         testFpsHint();
 
+        System.out.println("[29] 手动连接连谁：另一台设备优先，一台都没有就连本机自己");
+        testPeerPick();
+
         System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
         if (fail > 0) {
             System.exit(1);
@@ -2036,6 +2039,36 @@ public final class SelfTest {
         check("条目名里没有目录分隔符", namesOk);
         check("UTF-8 内容原样回来", contentOk);
         check("重名自动变 dup-2.log 且内容不串", dupHandled);
+    }
+
+    // ------------------------------------------------------------ 手动连接连谁
+
+    /**
+     * 「这一遍连谁」只有三条规矩，写死在这里：
+     * 网段里真有另一台设备 → 连它；一台都没有 → 连本机回环；两个都没有 → 这一遍找不到。
+     *
+     * 顺带钉住「空字符串不算命中」：扫描结果里混进一个空地址就会连到 `:7240` 去，
+     * 现场表现为「扫到了却连不上」。
+     */
+    private static void testPeerPick() {
+        List<String> none = new ArrayList<String>();
+        List<String> one = new ArrayList<String>();
+        one.add("192.168.31.7");
+
+        check("网段里有另一台 → 连它（即使本机回环也开着）",
+                "192.168.31.7".equals(PeerPick.choose(true, one)));
+        check("网段里有另一台、本机没开 → 还是连它",
+                "192.168.31.7".equals(PeerPick.choose(false, one)));
+        check("网段里一台都没有、本机开着 → 连本机自己",
+                PeerPick.SELF.equals(PeerPick.choose(true, none)));
+        check("两个都没有 → 这一遍没有结果", PeerPick.choose(false, none) == null);
+        check("本机地址就是 127.0.0.1", "127.0.0.1".equals(PeerPick.SELF));
+
+        List<String> blank = new ArrayList<String>();
+        blank.add("");
+        check("空字符串不算命中", PeerPick.choose(false, blank) == null);
+        check("空字符串不算命中（本机开着时退回本机）",
+                PeerPick.SELF.equals(PeerPick.choose(true, blank)));
     }
 
     private static void check(String name, boolean ok) {        if (ok) {

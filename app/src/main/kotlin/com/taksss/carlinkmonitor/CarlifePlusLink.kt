@@ -172,8 +172,12 @@ class CarlifePlusLink {
      * 所以对端模式下要做的是**去连对端的 7240/8240/…**，而不是自己守端口。
      *
      * 对端不会反向连车机（手机侧只在用户点了「无线连接」之后开始监听），所以
-     * 一轮就是：在局域网里找开着 7240 的对端、连上去；没找到就等两秒再找一遍，
-     * 直到用户停止。守着自己的端口等是白等 —— 那头永远不会有人来敲。
+     * 一轮就是：找开着 7240 的那一头、连上去；没找到就等两秒再找一遍，直到用户停止。
+     * 守着自己的端口等是白等 —— 那头永远不会有人来敲。
+     *
+     * 「那一头」既可能是另一台设备，**也可能是本机自己**：Car+ 和我们在同一台手机上时，
+     * 手动连接（用户自己点的那一下）照样要能连它 —— 自动连接与本档的区别只是「谁来
+     * 触发」，不是「连谁」。见 [findPeer] 与 [PeerPick]。
      */
     @Volatile
     private var peerMode = false
@@ -776,13 +780,21 @@ class CarlifePlusLink {
     }
 
     /**
-     * 对端模式下找「可以连的对端地址」。
+     * 对端模式下找「这一遍该连谁」。
      *
-     * 先探网关（连着对端热点时网关就是对端自己，命中率最高），再扫一遍本机所在的
-     * /24。找到一次就记住，后面的轮次直接复用 —— 每次都重扫一遍网段既慢又吵。
+     * 三条线索，顺序是**网段里有没有另一台设备**优先：
+     *
+     * 1. **本机回环**。Car+ 就在这台设备上，手动连接同样要能「自己连自己」。
+     *    必须先探它：扫网段时会跳过本机地址，光靠扫描永远找不到自己。
+     * 2. **网关**。连着对端热点时网关就是对端自己，命中率最高。
+     * 3. **网段**。同路由器（不是热点）的部署里网关是路由器，得靠扫。
+     *
+     * 命中一次就记住，后面的遍直接复用 —— 每次都重扫一遍网段既慢又吵。
+     * 选择规则本身在 [PeerPick.choose] 里（纯逻辑，自测覆盖）：网段里真有另一台时
+     * 连它，一台都没有才连本机自己。
      *
      * @param scan 第几遍（只用于日志）
-     * @return 对端地址；这一遍没扫到时返回 null，调用方隔两秒再来一遍
+     * @return 要连的地址；这一遍什么都没找到时返回 null，调用方隔两秒再来一遍
      */
     private fun findPeer(scan: Int): String? {
         val cmdPort = CarlifeChannel.CMD.port
@@ -794,6 +806,12 @@ class CarlifePlusLink {
             AppLog.i("CarLife+", "Peer mode: " + known + " stopped answering on " + cmdPort
                     + ", looking again (scan " + scan + ")")
             peerHost = null
+        }
+        // 本机自己：Car+ 的七条端口就在这台设备上。先探回环，扫网段时问不到它。
+        val selfOpen = LanPeers.open(PeerPick.SELF, cmdPort)
+        if (selfOpen && scan == 1) {
+            AppLog.i("CarLife+", "Peer mode: this device itself listens on " + cmdPort
+                    + " (Car+ is running here), so " + PeerPick.SELF + " is a candidate too")
         }
         val hint = peerHint
         if (hint != null) {
@@ -815,36 +833,40 @@ class CarlifePlusLink {
         }
         notifyState("正在局域网里找对方设备…", 0, CHANNEL_COUNT)
         val found = LanPeers.scan(cmdPort) { running }
-        val first = found.firstOrNull()
-        if (first != null) {
-            peerHost = first
-            AppLog.i("CarLife+", "Peer mode: peer is " + first + " (" + found.size
+        val pick = PeerPick.choose(selfOpen, found)
+        if (pick == null) {
+            return null
+        }
+        peerHost = pick
+        if (pick == PeerPick.SELF) {
+            AppLog.i("CarLife+", "Peer mode: nothing else answers on " + cmdPort
+                    + ", connecting to this device itself (" + pick + ")")
+        } else {
+            AppLog.i("CarLife+", "Peer mode: peer is " + pick + " (" + found.size
                     + " candidate(s), using the first)")
         }
-        return first
+        return pick
     }
 
     private fun connectAll(round: Int): Boolean {
         val session = ++currentSession
         val cmdPort = CarlifeChannel.CMD.port
         if (peerMode) {
-            // 本机自己在监听 7240，说明这台设备正跑着车联的手机侧（Car+ 开着）。手动连接
-            // 要的是**另一台**设备当手机侧，所以扫描会一直扫不到 —— 写清楚比让人盯着
-            // 「正在找对方设备」猜要省事。
-            if (LanPeers.listening(cmdPort)) {
-                AppLog.w("CarLife+", "This device itself listens on $cmdPort (Car+ is running "
-                        + "the phone side here). Manual mode needs another device to be the "
-                        + "phone side; scanning anyway, but this one cannot find itself")
-            }
-            // 对端得由用户在它那边点「百度CarLife+ 无线连接」把端口开起来，什么时候开
-            // 我们不知道 —— 所以找不到就隔一会儿再扫，别退回去守端口。
+            // 手动连接不只能连另一台设备，也能「自己连自己」（Car+ 就在这台设备上），
+            // 所以这一档同样需要 Car+ 被叫起来：网段里什么都没有的时候催一次界面去拉起它，
+            // 用户在 Car+ 里点一次「连接」，下一遍扫描就能连上自己的回环端口。
             var pass = 0
             var peer: String? = null
             while (running && session == currentSession && peer == null) {
                 pass++
                 peer = findPeer(pass)
                 if (peer == null && running && session == currentSession) {
-                    notifyState("还没找到对方设备，稍后继续找…", 0, CHANNEL_COUNT)
+                    notifyState("还没找到可以连的设备，继续找…", 0, CHANNEL_COUNT)
+                    try {
+                        listener?.onNeedCarPlus(round, pass)
+                    } catch (t: Throwable) {
+                        AppLog.e("CarLife+", "onNeedCarPlus callback threw (ignored)", t)
+                    }
                     waitWhileActive(PEER_RESCAN_MS, session)
                 }
             }
@@ -856,7 +878,9 @@ class CarlifePlusLink {
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
                 + " (round " + round + (if (peerMode) ", peer mode" else "")
                 + ", first-frame policy=" + firstFrame.label + ")")
-        notifyState(if (peerMode) "正在连接 " + host + "…" else "等待 Car+ 监听端口…",
+        notifyState(if (!peerMode) "等待 Car+ 监听端口…"
+        else if (host == PeerPick.SELF) "正在连接本机 Car+…"
+        else "正在连接 " + host + "…",
             0, CHANNEL_COUNT)
 
         var attempt = 0

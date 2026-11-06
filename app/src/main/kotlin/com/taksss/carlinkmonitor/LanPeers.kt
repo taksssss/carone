@@ -33,6 +33,35 @@ import java.util.concurrent.TimeUnit
  *
  * 只探 CMD 端口：七条通道是同生共死的，7240 不通就没有必要问其余的。
  */
+/**
+ * 手动连接里「这一遍到底连谁」的选择规则。
+ *
+ * 单独抽出来是因为它有唯一正确答案、且不看环境：网段里真有另一台设备时，那台才是用户
+ * 要连的（他大概率是特意把车联开在那边）；只有网段里什么都没有，才轮到本机自己 ——
+ * 那一档其实就是「自己连自己」，和自动连接连的是同一个 Car+。
+ *
+ * 纯逻辑，PC 端自测直接调（见 SelfTest 的 [PeerPick] 段）。
+ */
+object PeerPick {
+
+    /** 指向本机的地址：Car+ 和我们在同一台设备上，走回环最直接。 */
+    const val SELF = "127.0.0.1"
+
+    /**
+     * @param selfOpen 本机 127.0.0.1 上的 CMD 端口开着（Car+ 已经在这台设备上监听了）
+     * @param lanHits  这一遍扫网段命中的地址（不含本机 —— 扫描本来就会跳过自己）
+     * @return 这一遍要连的地址；一个都没有时返回 null，调用方继续找不到
+     */
+    @JvmStatic
+    fun choose(selfOpen: Boolean, lanHits: List<String>): String? {
+        val first = lanHits.firstOrNull()
+        if (first != null && first.isNotEmpty()) {
+            return first
+        }
+        return if (selfOpen) SELF else null
+    }
+}
+
 object LanPeers {
 
     /** CMD 通道的端口，也是判断「对端准备好没有」的唯一依据。 */

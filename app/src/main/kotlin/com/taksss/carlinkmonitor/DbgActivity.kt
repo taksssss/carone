@@ -980,6 +980,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ) {
             ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
         }
+        // Car+ 被拉到前台过、回来后却一条通道都没连上 —— 那就是「没在里面点连接」。
+        // 这一步不点，端口不会开，光等着是等不到的：补一句可照做的说明。
+        // 只讲一遍（carPlusAsked），而且先让它把布局做完，别和上面的补拉抢一帧。
+        if (linkWanted && carPlusLaunched && !carPlusAsked
+            && page != PAGE_CAST && (link?.connectedCount() ?: 0) == 0
+        ) {
+            ui.postDelayed({ askCarPlusStep() }, 500)
+        }
     }
 
     override fun onPause() {
@@ -1721,31 +1729,33 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 端口一直没建起来 —— 把 Car+ 叫醒。
      *
-     * 现场：在 Car+ 的车机界面里**手动改分辨率**之后，Car+ 会收掉自己的
-     * CarLife 服务，然后等车机来连 —— 真实场景里手机靠蓝牙发现车机、主动发起，我们这条
-     * 127.0.0.1 回环没有蓝牙，它就一直不监听，界面上只剩「等待 Car+ 监听端口…」。
+     * 两个来源都会走到这里：
      *
-     * 唯一能推动它的动作就是 `startActivity`：Car+ 的 Activity 一起来就会重新 bind 那七条
-     * 端口。所以重连时每 6 秒最多催一次（[CAR_PLUS_NUDGE_MS]），别把它刷成"反复抢前台"。
+     * ```
+     *   自动连接：127.0.0.1 上没人监听（Car+ 没起服务 / 刚改完分辨率它收掉了服务）
+     *   手动连接：网关和整个 /24 都没有设备开着 7240 —— 那就只剩「连本机自己」这一条，
+     *             同样得先把 Car+ 叫起来
+     * ```
+     *
+     * **Car+ 不会自己把七条端口开出来**：它要把界面亮出来、用户在里面点一次「连接」，
+     * 那之后 7240 才开始监听。这一下点击谁也替不了 —— 所以这里既拉它，也把「还差
+     * 这一步」记在 [carPlusLaunched] 上，用户空手回来时 [askCarPlusStep] 会补一句说明。
+     *
+     * 每 6 秒最多催一次（[CAR_PLUS_NUDGE_MS]），别把它刷成「反复抢前台」。
      */
     override fun onNeedCarPlus(round: Int, attempt: Int) {
         ui.post {
             if (quitting || !linkWanted || !resumed) {
                 return@post
             }
-            // 对端模式不会有这条回调（[CarlifePlusLink] 在那一档根本不催），
-            // 保险起见再挡一次：把 Car+ 拉起来会顶掉用户正在用的车联界面。
-            if (peerMode()) {
-                return@post
-            }
             val now = System.currentTimeMillis()
             if (now - lastCarPlusNudge < CAR_PLUS_NUDGE_MS) {
                 return@post
             }
-            lastCarPlusNudge = now
-            AppLog.i(TAG, "Round " + round + ": nobody is listening on the CarLife ports (attempt "
-                    + attempt + ") — bringing Car+ back to the foreground so it re-binds them")
-            pushKeepAlive("等待 Car+ 连接", "去 Car+ 界面点一下连接", busy = true)
+            AppLog.i(TAG, "Round " + round + ": nothing answers on the CarLife ports (attempt "
+                    + attempt + ") — opening Car+ so its seven ports can come up"
+                    + if (peerMode()) " (manual mode: this device as its own peer)" else "")
+            pushKeepAlive("等待连接", "去 Car+ 界面点一下连接", busy = true)
             goCarPlus()
         }
     }
@@ -2830,12 +2840,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val c = link?.connectedCount() ?: 0
         h.setChannels(c)
         if (!linkWanted) {
-            h.setState("未连接", if (listen) "点下面的按钮开始找对方设备" else "点下面的按钮开始",
+            h.setState("未连接", if (listen) "点下面的按钮开始找（本机或另一台设备）"
+            else "点下面的按钮开始",
                 0, "开始连接", true)
         } else if (c == 0) {
             h.setState(
-                if (listen) "正在找对方设备" else "等待 Car+",
-                if (listen) "在自己所在的局域网里找开着车联的设备"
+                if (listen) "正在找设备" else "等待 Car+",
+                if (listen) "本机和局域网里都还没有开着的车联端口"
                 else "还在等 Car+ 开端口，去 Car+ 界面点一下连接",
                 1, "停止等待", true
             )
@@ -3159,6 +3170,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         AppLog.i(TAG, "User pressed CONNECT")
         linkWanted = true
         carPlusOpened = false
+        // 新一轮：Car+ 还没被拉起过，「还差一步」也重新讲一次
+        carPlusLaunched = false
+        carPlusAsked = false
         // 用户主动连接 = 新一轮协商：允许（最多一次）「学到对端档位后自动重握」，
         // 见 onPeerProfile 里那段注释。
         autoRelearnLeft = 1
@@ -3204,7 +3218,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (quitting || reconnecting || carPlusOpened || !linkWanted) {
             return
         }
-        // 对端模式下没有 Car+ 可拉 —— 车联服务在对端那台机器上
+        // 手动连接不在这里拉 Car+：它一上来先自己找一圈（本机回环 + 网关 + 网段），
+        // 真有另一台设备开着车联时，把 Car+ 顶到前台纯属多余。一圈都没找到，链路那边
+        // 会走 [onNeedCarPlus] 把 Car+ 叫起来（连本机自己也要靠它）。
         if (peerMode()) {
             return
         }
@@ -3235,6 +3251,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 注意与「按 Home 回桌面」区分 —— 那条路不断链也不撤通知。
         KeepAliveService.stop(this)
         carPlusOpened = false
+        carPlusLaunched = false
+        carPlusAsked = false
         showCurtain()
         home?.setState("正在断开", "等对方把连接收完", 1, "请稍候", false)
         val t = Thread({
@@ -3666,8 +3684,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 切换连接模式。两种模式的建链方向相反，所以正在连的那条必须拆掉重来。
      *
-     * 切到手动连接时会弹一次说明 —— 这一档要在另一台设备上动手（打开车联、选无线连接），
-     * 不明确说出来，界面会一直停在「正在找对端」而人不知道该做什么。
+     * 切到手动连接时会弹一次说明 —— 这一档既可以连另一台设备，也可以连本机自己
+     * （就是自动连接连的那个 Car+，只是要用户自己点一下开始），不写清楚用户会以为
+     * 「手动 = 只能连别人」。
      */
     private fun applyConnMode(v: Int) {
         val p = prefs ?: return
@@ -3680,17 +3699,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         link?.setPeerHint(if (peer) LanPeers.gateway(this) else null)
         settings?.refresh(p)
         AppLog.i(TAG, "Connection mode -> " + Prefs.connModeName(v)
-                + (if (peer) " (the peer runs the CarLife side, this side connects out)"
+                + (if (peer) " (look for a CarLife phone side: this device or another one)"
         else " (launch Car+ and connect to its local ports)"))
         if (peer) {
             Ui.alert(
                 this,
                 "已切换到手动连接",
-                "这一档需要你在另一台设备上手动连接：\n\n"
-                        + "打开车联，选「百度CarLife+ 无线连接」。\n\n"
+                "这一档在点「开始连接」之后去找开着的车联端口，两种来源都试：\n\n"
+                        + "本机自己 —— 在车联界面点一次「连接」；\n"
+                        + "另一台设备 —— 在那边打开车联，选「百度CarLife+ 无线连接」。\n\n"
                         + "两台设备连在同一个网络里就行（对方开热点、本机连上它最省事），"
-                        + "本机会自己找过去，不用填地址。"
-                        + if (linkWanted) "" else "\n\n回首页点「开始连接」开始找。",
+                        + "本机会自己找过去，不用填地址。",
                 arrayOf("知道了"),
                 null,
                 0
@@ -4242,15 +4261,64 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 先压住点火开关：接下来 Surface 会被销毁（但仅当还没握手；已握手时压不住任何东西）
         link?.let { if (!it.videoStarted()) it.setHoldVideoAck(true) }
         if (CarPlusLauncher.launch(this)) {
-            // 拉起成功后这条是**操作指引**，不是失败，走 [hint]
-            // —— 调试模式关着就不显示（没开调试时不需要提示去 Car+ 里点「连接」）。
-            // 正式用户看到 Car+ 被拉到前台就够了，
-            // 「去点连接」是排障语境下才需要的下一句。下面两条是失败，
-            // 必须让人知道，仍走 notifyUser（不受调试开关约束）。
+            // 拉起成功**不等于**端口起来了：Car+ 还要用户在它界面里点一次「连接」。
+            // 这一句是操作指引（走 hint，只在调试模式显示），用户空手回来时由
+            // [askCarPlusStep] 用弹窗再讲一遍 —— 那一条不受调试开关约束，
+            // 因为它是「为什么连不上」的答案，不是排障细节。
+            carPlusLaunched = true
             hint("在 Car+ 里点一次「连接」，然后按返回键切回本应用")
         } else {
             notifyUser("拉起 Car+ 失败，日志里有原因")
         }
+    }
+
+    /**
+     * 已经拉起过 Car+，但用户还没在里面点「连接」。
+     *
+     * 只用来决定「要不要解释这一步」：[askCarPlusStep] 一次连接只讲一遍。
+     * 每轮连接开始时清（[startConnect] / [stopConnect]）。
+     */
+    private var carPlusLaunched = false
+
+    /** 「还差在 Car+ 里点一次连接」这条说明本轮讲过没有。 */
+    private var carPlusAsked = false
+
+    /**
+     * 用户从 Car+ 回来了，可一条通道都没连上 —— 说明他只看到了 Car+ 的界面，没点那个
+     * 「连接」。这一步不点，7240 永远不会开始监听，界面上就只剩「等待 Car+」。
+     *
+     * 文案只讲两件事：点了哪一下（「连接」）、点完会发生什么（本应用自己在后台接上）。
+     * 顺带给一个「去 Car+」的按钮，省得用户自己找入口。
+     */
+    private fun askCarPlusStep() {
+        if (quitting || !linkWanted || carPlusAsked) {
+            return
+        }
+        if ((link?.connectedCount() ?: 0) > 0) {
+            return
+        }
+        carPlusAsked = true
+        AppLog.i(TAG, "Explaining the missing step: Car+ only starts listening after CONNECT is "
+                + "tapped inside Car+")
+        // 字符串在花括号里拼的时候，`+` 必须留在行尾：下一行开头的 `+` 会被当成一个
+        // 新的（一元加）语句。
+        val body = if (peerMode()) {
+            "本机和局域网里都没找到开着的车联端口。\n\n" +
+                    "要连本机自己：在车联界面点一次「连接」。\n" +
+                    "要连另一台设备：在那台设备上打开车联，选「百度CarLife+ 无线连接」。"
+        } else {
+            "Car+ 已经打开了，但它那七个端口还没起来 —— 必须由你在 Car+ 里点一下「连接」，" +
+                    "它才会开始监听。\n\n" +
+                    "点完不用管这边：本应用会在后台自己连上，回来就是画面。"
+        }
+        Ui.alert(
+            this,
+            "还差一步",
+            body,
+            arrayOf("去 Car+", "知道了"),
+            arrayOf<Runnable?>(Runnable { goCarPlus() }, null),
+            0
+        )
     }
 
     /**
