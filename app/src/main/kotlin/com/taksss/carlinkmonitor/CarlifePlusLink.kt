@@ -438,12 +438,8 @@ class CarlifePlusLink {
      */
     fun setCarScreen(w: Int, h: Int) {
         screenSize = intArrayOf(w, h)
+        val want = requestedSize()
         val cap = capLongEdge()
-        val want = if (cap > 0) {
-            EncodeSize.scaleToLongEdge(w, h, cap)
-        } else {
-            EncodeSize.snap(w, h)
-        }
         val own = peerOwnFormat
         val size = if (own != null) intArrayOf(own[0], own[1]) else want
         val before = encodeSize
@@ -515,8 +511,9 @@ class CarlifePlusLink {
         if (w <= 0 || h <= 0) {
             return
         }
-        val s = screenSize
-        val want = EncodeSize.snap(s[0], s[1])
+        // 基准是「我们实际请求的那一对」而不是屏幕原生尺寸：缩放档下两者不同，
+        // 拿屏幕当基准会把「对端听话地照缩放值编」误判成「对端有自己的档位」。
+        val want = requestedSize()
         if (w == want[0] && h == want[1]) {
             // 对端照我们的请求编 → 它是「默认档位」，别留旧记忆
             if (peerOwnFormat != null) {
@@ -540,7 +537,7 @@ class CarlifePlusLink {
             return
         }
         peerOwnFormat = intArrayOf(w, h)
-        AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while the screen is "
+        AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
                 + want[0] + "x" + want[1] + " - Car+ has its own resolution profile, "
                 + "following it from the next handshake on (no more confirm dialog)")
         try {
@@ -590,14 +587,12 @@ class CarlifePlusLink {
     fun encodeSize(): IntArray = encodeSize
 
     /**
-     * 用户选的投屏画面尺寸档：`SIZE_SCREEN`（协商、不限制）/ `SIZE_SCALED`（缩放、最长边 1920）。
+     * 用户选的投屏画面尺寸档：`SIZE_SCREEN`（本机屏幕原尺寸）/ `SIZE_SCALED`（缩放到最长边 1920）。
      *
-     * 用户没选过时**按对端推断**：
-     * ```
-     *   自动连接 / 手动连到本机回环  → 协商，不限制长宽（本机编 2772×1272 毫无压力）
-     *   手动连到局域网里另一台设备    → 缩放（对端要编它、再无线传回来，1920 更稳）
-     * ```
-     * 推断放在链路里而不是界面里：只有这里知道「这一轮到底连的是谁」。
+     * 用户没选过时**一律用缩放档**（0.2.6 定案）：把 3392×2399 这种车机屏尺寸原样报过去，
+     * 对端要按它编码、再走无线传回来，很多机器吃不消 —— 出问题的代价（卡、压不住、连不上）
+     * 远大于「画面小一点」。要全分辨率就自己在「投屏画面」里选「本机屏幕」，
+     * 那个选择会一直沿用（见 [Prefs.sizeMode]，`-1` = 没选过）。
      */
     fun sizeMode(): Int {
         val p = sizePref
@@ -608,7 +603,7 @@ class CarlifePlusLink {
      * 改投屏画面尺寸档。只影响**下一次**握手（0x18007 不补发，见 [setCarScreen]），
      * 正连着时要由调用方自己走一次重连。
      *
-     * @param mode [EncodeSize.SIZE_SCREEN] / [EncodeSize.SIZE_SCALED] / [EncodeSize.SIZE_UNSET]（恢复按对端推断）
+     * @param mode [EncodeSize.SIZE_SCREEN] / [EncodeSize.SIZE_SCALED] / [EncodeSize.SIZE_UNSET]（回到默认：缩放）
      */
     fun setSizeMode(mode: Int) {
         val nv = if (mode == EncodeSize.SIZE_SCREEN || mode == EncodeSize.SIZE_SCALED) mode
@@ -624,19 +619,15 @@ class CarlifePlusLink {
     }
 
     /**
-     * 用户没选过时的默认档：先看这一轮连的是谁。
+     * 用户没选过时的默认档：**一律缩放**。
      *
-     * `peerHost` 是手动模式扫描出来的地址；自动连接下它一直是 null（走 127.0.0.1），
-     * 所以「自动连接 → 协商」这一条自动成立。手动模式还没扫到人时按「远端」算 ——
-     * 那一档本来就是给别的设备准备的。
+     * 0.2.5 曾经按「这一轮连的是谁」推断（连本机就全分辨率、连局域网另一台才缩放），
+     * 0.2.6 起取消推断：不管自动连接还是手动连接，默认都把最长边压到 1920。
+     * 理由是这个默认值宁可保守 —— 全分辨率出问题（编码端吃力、无线带宽、对端压不住）
+     * 的表现是「卡 / 花 / 干脆连不上」，而缩放的代价只是画面小一点，且真要全分辨率
+     * 在「投屏画面」里选一次就行。
      */
-    private fun defaultSizeMode(): Int {
-        if (!peerMode) {
-            return EncodeSize.SIZE_SCREEN
-        }
-        val ph = peerHost ?: return EncodeSize.SIZE_SCALED
-        return if (ph == PeerPick.SELF) EncodeSize.SIZE_SCREEN else EncodeSize.SIZE_SCALED
-    }
+    private fun defaultSizeMode(): Int = EncodeSize.SIZE_SCALED
 
     /** 这一档要不要封长边；0 = 不封。 */
     private fun capLongEdge(): Int =
@@ -655,20 +646,36 @@ class CarlifePlusLink {
         if (sc[0] <= 0 || sc[1] <= 0) {
             return
         }
-        val cap = capLongEdge()
-        val want = if (cap > 0) {
-            EncodeSize.scaleToLongEdge(sc[0], sc[1], cap)
-        } else {
-            EncodeSize.snap(sc[0], sc[1])
-        }
-        val own = peerOwnFormat
-        val next = if (own != null) intArrayOf(own[0], own[1]) else want
+        val next = peerOwnFormat?.let { intArrayOf(it[0], it[1]) } ?: requestedSize()
         // 结果没变就别再走一遍 setCarScreen：那会重复打一条完整日志，看起来像换了尺寸
         if (next[0] == encodeSize[0] && next[1] == encodeSize[1]) {
             return
         }
         AppLog.i("CMD", "Re-deriving the encoder size ($reason)")
         setCarScreen(sc[0], sc[1])
+    }
+
+    /**
+     * **我们自己想报的**尺寸：屏幕原生（[SIZE_SCREEN]）或缩放后的（[SIZE_SCALED]），
+     * 还没考虑对端自有档位。
+     *
+     * 这个值是「判断对端有没有改我们尺寸」的唯一基准。以前两处判据（[notePeerSize] 与
+     * `0x10008` 那条日志）都拿 `snap(屏幕)` 当基准，于是在「按屏幕尺寸缩放」那一档必然
+     * 误判：我们请的是 1920×1358，对端老老实实编 1920×1358，它和屏幕 3392×2399 不等，
+     * 就被当成「对端有自己的档位」记下来 —— 用户刚选的「缩放」下一秒自己跳到
+     * 「跟随车联设定」。
+     */
+    private fun requestedSize(): IntArray {
+        val sc = screenSize
+        if (sc[0] <= 0 || sc[1] <= 0) {
+            return intArrayOf(EncodeSize.FALLBACK_W, EncodeSize.FALLBACK_H)
+        }
+        val cap = capLongEdge()
+        return if (cap > 0) {
+            EncodeSize.scaleToLongEdge(sc[0], sc[1], cap)
+        } else {
+            EncodeSize.snap(sc[0], sc[1])
+        }
     }
 
     /** @param n 等待 CMD 端口的次数；`<= 0` 表示一直等（独立调试器用这个）。 */
@@ -973,8 +980,9 @@ class CarlifePlusLink {
                 return false
             }
             host = peer
-            // 对端从「还没找到」变成「已知」，默认尺寸档会从 scaled 翻成 screen（或者反过来）：
-            // 这一步必须在 connect(CMD) 之前重算，否则这次握手就用了错的尺寸。
+            // 0.2.6 起默认档不再随对端变化（一律缩放），这里重算一次只是兜底：
+            // 万一以后又把某个默认值挂在「连的是谁」上，重算必须发生在 connect(CMD) 之前，
+            // 否则这次握手就用了错的尺寸。尺寸没变时 applyEncodeSize 会自己早退，不打日志。
             applyEncodeSize("peer resolved to " + peer)
         }
         AppLog.i("CarLife+", "Connecting CarLife+ -> " + host
@@ -1346,12 +1354,15 @@ class CarlifePlusLink {
             // DISABLE_RESOLUTION_OPTION 之后它应该原样接受；仍被改小就说明压它的是
             // 别的层（厂商 mix 适配层）——或者 Car+ 那边是**手动档位**，坚持用自己的。
             // 后者要记住它的值，否则每次重连都要跟它对冲（车机上弹「需要确认修改分辨率」）。
+            // 基准用 [requestedSize]（本次真正报出去的那一对），不是裸屏幕尺寸 ——
+            // 缩放档下两者不同，拿屏幕当基准会把这个尺寸误记成「对端自有档位」。
+            val want = requestedSize()
             val s = screenSize
-            val want = EncodeSize.snap(s[0], s[1])
             val drifted = fmt[0] != want[0] || fmt[1] != want[1]
             AppLog.i("CMD", "Peer video format " + fmt[0] + "x" + fmt[1] + "@" + fmt[2]
                     + (if (drifted)
-                        " - we asked " + want[0] + "x" + want[1] + ", the peer clamped it"
+                        " - we asked " + want[0] + "x" + want[1] + " (screen " + s[0] + "x" + s[1]
+                                + "), the peer clamped it"
                       else ", as requested")
                     + " (the real size still comes from SPS)")
             notePeerSize(fmt[0], fmt[1])

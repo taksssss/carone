@@ -178,6 +178,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private var fpsWindowEnd = 0L
 
+    /**
+     * 预热期的截止时刻（`uptimeMillis`；0 = 还没开始）。
+     *
+     * 第一帧上屏之后先跳过这一段再取样，见 [FPS_WARMUP_MS]。
+     */
+    private var fpsWarmUntil = 0L
+
     /** 该弹帧率提示时不在投屏页 —— 等进了投屏页再弹。 */
     private var pendingFpsWarn = false
 
@@ -617,7 +624,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val pw = prefs?.peerW() ?: 0
         val ph = prefs?.peerH() ?: 0
         // 只有「上一次是在跟随车联设定」才装回去。历史值仍然留在偏好里：
-        // 选过「按屏幕尺寸协商」之后它不会被删，只是不生效 —— 界面上还能选回来。
+        // 选过「本机屏幕」之后它不会被删，只是不生效 —— 界面上还能选回来。
         if (pw > 0 && ph > 0 && prefs?.peerActive() == true) {
             lk.setPeerProfile(pw, ph)
         }
@@ -982,17 +989,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             && link != null && link!!.connectedCount() == 0
         ) {
             ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
-        }
-        // Car+ 被拉到前台过、回来后却一条通道都没连上 —— 才可能是「没在里面点连接」。
-        //
-        // 这里必须**等够时间再判**：用户点了「连接」之后端口才开始监听，而我们的重试有
-        // 节奏（实测从回到前台到 CMD 连上要 1.5 秒左右）。原来只等 500ms，用户明明已经
-        // 点过、链路正在重试，弹窗照样跳出来 —— 那就是「连上了还瞎弹」。等 3 秒，弹之前
-        // [askCarPlusStep] 里再复查一次通道数。
-        if (linkWanted && carPlusLaunched && !carPlusAsked
-            && page != PAGE_CAST && (link?.connectedCount() ?: 0) == 0
-        ) {
-            ui.postDelayed({ askCarPlusStep() }, 3000)
         }
     }
 
@@ -1740,8 +1736,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 去打开车联、选「百度CarLife+ 无线连接」，不由我们替他把 Car+ 顶到前台。
      *
      * **Car+ 不会自己把七条端口开出来**：它要把界面亮出来、用户在里面点一次「连接」，
-     * 那之后 7240 才开始监听。这一下点击谁也替不了 —— 所以这里既拉它，也把「还差
-     * 这一步」记在 [carPlusLaunched] 上，用户空手回来时 [askCarPlusStep] 会补一句说明。
+     * 那之后 7240 才开始监听。这一下点击谁也替不了 —— 所以这里拉它，并在首页状态 /
+     * 保活通知上写清「去 Car+ 界面点一下连接」。
      *
      * 每 6 秒最多催一次（[CAR_PLUS_NUDGE_MS]），别把它刷成「反复抢前台」。
      */
@@ -2854,7 +2850,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         } else if (c == 0) {
             h.setState(
                 if (listen) "正在找车联设备" else "等待 Car+",
-                if (listen) "打开车联，选「百度CarLife+ 无线连接」"
+                if (listen) "在当前手机或其他手机上打开车联，选「无线连接」"
                 else "还在等 Car+ 开端口，去 Car+ 界面点一下连接",
                 1, "停止等待", true
             )
@@ -3011,6 +3007,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 峰值不高才回头看协商值。峰值只用来「证明够顺」，不用来「证明卡」——
      * 静止画面测到 5 帧说明不了任何问题。
      */
+    /**
+     * 已经**上屏**多少帧（两个解码引擎各有一套计数，见 [stats]）。
+     *
+     * 只用来回答「画面到底开始了没有」：换分辨率重连之后对端要先吐一个新的 IDR
+     * （现场 IDR 间隔 4 秒左右），这段时间里 [fps] 恒为 0，拿它当「帧率低」的证据就是误报。
+     */
+    private fun renderedFrames(): Long =
+        if (useM3) (m3?.rendered() ?: 0) else (decoder?.rendered() ?: 0)
+
     private fun maybeWarnFps() {
         val p = prefs ?: return
         if (saidFpsWarn) {
@@ -3019,9 +3024,27 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (fps > fpsPeak) {
             fpsPeak = fps.toInt()
         }
+        val now = SystemClock.uptimeMillis()
+        // ★ 一帧都还没上屏时**不开始计时**。
+        //
+        // 换分辨率重连之后要先等对端吐一个新的 IDR（现场实测 IDR 间隔 4 秒左右，
+        // 这段时间日志里是 `waiting for a fresh IDR, all P-frames are dropped`）。
+        // 原来的窗口从「进投屏页后 1.6 秒」就开始算 3 秒，正好整段落在「没有画面」上：
+        // 峰值 0，协商值 30 → 判定「投屏只有 30 帧」。用户看到的就是「明明不卡却提示帧率低」。
+        // 现在窗口从「真的开始出帧」起算，并且先跳过预热期（解码器从刚起来跑到满帧那一段）。
+        if (renderedFrames() <= 0) {
+            ui.postDelayed({ maybeWarnFps() }, FPS_SAMPLE_MS)
+            return
+        }
+        if (fpsWarmUntil == 0L) {
+            fpsWarmUntil = now + FPS_WARMUP_MS
+        }
+        if (now < fpsWarmUntil) {
+            ui.postDelayed({ maybeWarnFps() }, FPS_SAMPLE_MS)
+            return
+        }
         // 窗口还没走完就继续等：这几秒正是解码器从「刚起来」跑到满帧的那一段，
         // 太早下结论就会把 60 帧档判成 30（V78 用户的抱怨就是这个）。
-        val now = SystemClock.uptimeMillis()
         if (fpsWindowEnd == 0L) {
             fpsWindowEnd = now + FPS_WINDOW_MS
         }
@@ -3178,9 +3201,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         AppLog.i(TAG, "User pressed CONNECT")
         linkWanted = true
         carPlusOpened = false
-        // 新一轮：Car+ 还没被拉起过，「还差一步」也重新讲一次
-        carPlusLaunched = false
-        carPlusAsked = false
         // 用户主动连接 = 新一轮协商：允许（最多一次）「学到对端档位后自动重握」，
         // 见 onPeerProfile 里那段注释。
         autoRelearnLeft = 1
@@ -3213,7 +3233,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         startSession()
         if (peerMode()) {
             home?.setState("正在找车联设备",
-                "打开车联，选「百度CarLife+ 无线连接」", 1, "停止", true)
+                "在当前手机或其他手机上打开车联，选「无线连接」", 1, "停止", true)
         } else {
             home?.setState("正在等待 Car+", "如果一直没有进展，去 Car+ 界面点一下连接",
                 1, "停止等待", true)
@@ -3264,8 +3284,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 注意与「按 Home 回桌面」区分 —— 那条路不断链也不撤通知。
         KeepAliveService.stop(this)
         carPlusOpened = false
-        carPlusLaunched = false
-        carPlusAsked = false
         showCurtain()
         home?.setState("正在断开", "等对方把连接收完", 1, "请稍候", false)
         val t = Thread({
@@ -3443,16 +3461,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * 三项**不是常驻模式，而是一次动作**：
      * ```
-     *   按屏幕尺寸协商   报屏幕原生尺寸（不限制长宽）→ 下一次握手生效（正连着就立刻重谈）
-     *   按屏幕尺寸缩放   同一套尺寸，最长边压到 1920 —— 对端是另一台设备时更稳
-     *   跟随车联设定     报记着的那一对尺寸；从没记过就只提示「还没学到」
+     *   本机屏幕              报本机屏幕原生尺寸（不限制长宽）→ 下一次握手生效（正连着就立刻重谈）
+     *   本机屏幕缩放到 1920    同一套比例，最长边压到 1920 —— 对端是另一台设备时更稳
+     *   跟随车联设置          报记着的那一对尺寸；从没记过就只提示「还没学到」
      * ```
-     * 「跟随车联设定」**能选回去**：w/h 作为历史值一直留着，另用 `peerActive`
-     * 记「当前是否在用它」。若 `relearnSize()` 把 w/h 一起清掉，选过一次「按屏幕」
+     * 三项的文字都写成「结果」而不是「机制」：括号里就是选完之后画面真的会是多大。
+     *
+     * 「跟随车联设置」**能选回去**：w/h 作为历史值一直留着，另用 `peerActive`
+     * 记「当前是否在用它」。若 `relearnSize()` 把 w/h 一起清掉，选过一次「本机屏幕」
      * 之后这里就永远写着「还没学到」—— 明明上一秒还在跟着它。
      *
-     * 前两项的**默认值**由链路按对端推断（见 `CarlifePlusLink.sizeMode`）：连本机不限长宽，
-     * 连局域网里另一台设备就缩到 1920。所以这里的 `cur` 也要问链路，不能只看偏好。
+     * 前两项**没选过时默认是「缩放到 1920」**（见 `CarlifePlusLink.sizeMode`）：
+     * 要全分辨率得自己选一次，选过就一直沿用。所以这里的 `cur` 要问链路，不能只看偏好。
      */
     private fun pickResolution(anchor: View) {
         val lk = link ?: return
@@ -3466,20 +3486,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val kh = if (ph > 0) ph else live[1]
         val known = kw > 0 && kh > 0
         val screenItem = if (s[0] > 0) {
-            "按屏幕尺寸协商（" + s[0] + "×" + s[1] + "）"
+            "本机屏幕（" + s[0] + "×" + s[1] + "）"
         } else {
-            "按屏幕尺寸协商"
+            "本机屏幕"
         }
         val scaledItem = if (s[0] > 0) {
             val sc = EncodeSize.scaleToLongEdge(s[0], s[1], Prefs.SCALE_LONG_EDGE)
-            "按屏幕尺寸缩放（" + sc[0] + "×" + sc[1] + "）"
+            "本机屏幕缩放到 " + Prefs.SCALE_LONG_EDGE + "（" + sc[0] + "×" + sc[1] + "）"
         } else {
-            "按屏幕尺寸缩放（最长边 " + Prefs.SCALE_LONG_EDGE + "）"
+            "本机屏幕缩放到 " + Prefs.SCALE_LONG_EDGE
         }
         val peerItem = if (known) {
-            "跟随车联设定（" + kw + "×" + kh + "）"
+            "跟随车联设置（" + kw + "×" + kh + "）"
         } else {
-            "跟随车联设定（还没学到）"
+            "跟随车联设置（还没学到）"
         }
         val items = arrayOf(screenItem, scaledItem, peerItem)
         val cur = when {
@@ -3490,7 +3510,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         Ui.dropdown(this, anchor, items, cur) { idx ->
             if (idx == 2) {
                 if (!known) {
-                    hint("还没学到车联的档位 —— 先连一次，它不采纳屏幕尺寸时会自动记下来")
+                    hint("还没学到车联的设置 —— 先连一次，它不接受我们报的尺寸时会自动记下来")
                     return@dropdown
                 }
                 // 切回「跟随」：把记着的那一对重新装进链路，并按它重谈一次。
@@ -3501,15 +3521,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         + (if (live[0] > 0) ", it was already the active one"
                            else ", back from the screen size"))
                 if (castingLive() || lk.connectedCount() > 0) {
-                    hint("已改成跟随车联设定（" + kw + "×" + kh + "），正在按它重新握手…")
+                    hint("已改成跟随车联设置（" + kw + "×" + kh + "），正在按它重新握手…")
                     // 不清记忆的那条重连：这次正是要带着这个尺寸再谈一次
                     reconnect()
                 } else {
-                    hint("已改成跟随车联设定（" + kw + "×" + kh + "），下一次连接生效")
+                    hint("已改成跟随车联设置（" + kw + "×" + kh + "），下一次连接生效")
                 }
                 return@dropdown
             }
-            // 前两项：先停止跟随车联档位（历史值留着，随时能选回来），再定尺寸档。
+            // 前两项：先停止跟随车联设置（历史值留着，随时能选回来），再定尺寸档。
             val wantScaled = idx == 1
             lk.relearnSize()
             // 再显式落一次「不跟随」：万一内存里本来就没有档位，relearnSize 的
@@ -3520,7 +3540,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             syncEncodeSize()
             val now = castingLive() || lk.connectedCount() > 0
             val got = lk.encodeSize()
-            val what = (if (wantScaled) "按屏幕尺寸缩放" else "按屏幕尺寸协商") +
+            val what = (if (wantScaled) "本机屏幕缩放" else "本机屏幕") +
                     "（" + got[0] + "×" + got[1] + "）"
             AppLog.i(TAG, "Resolution source -> " + (if (wantScaled) "scaled" else "screen")
                     + " (" + s[0] + "x" + s[1] + " -> " + got[0] + "x" + got[1] + "), "
@@ -3528,8 +3548,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     + (if (known) ", stopped following the peer profile " + kw + "x" + kh
                        else ""))
             if (now) {
-                hint("已改成" + what + "，正在重新协商…（若车联仍是手动档位，"
-                        + "它会退回自己那一档，属正常）")
+                hint("已改成" + what + "，正在重新协商…（若车联用的是它自己的档位，"
+                        + "它会退回那一档，属正常）")
                 // 重新握手才会真的把新尺寸报过去；reconnect(relearn = true) 里会再清一次
                 // 记忆（此时已经是空的，等于空操作），但会多做一次 syncEncodeSize。
                 reconnect(relearn = true)
@@ -3717,7 +3737,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 切换连接模式。两种模式的建链方向相反，所以正在连的那条必须拆掉重来。
      *
      * 切到手动连接时会弹一次说明。两种用法（连本机自己 / 连另一台设备）**要做的事是
-     * 同一件**：打开车联，选「百度CarLife+ 无线连接」。所以文案只讲这一句，不再分叉 ——
+     * 同一件**：打开车联，选「百度CarLife+」通道下的「无线连接」。所以文案只讲这一句，
+     * 并先说清这一档的身份 —— **本机是车机端**，车联要开在本机或局域网里另一台手机上。
      * 分叉讲反而让人以为「手动 = 只能连别人」。
      */
     private fun applyConnMode(v: Int) {
@@ -3737,8 +3758,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             Ui.alert(
                 this,
                 "已切换到手动连接",
-                "本机自己跟另一台设备，都是打开车联，选「百度CarLife+ 无线连接」。\n\n"
-                        + "本机会自己找到开着的车联连过去，不用填地址。",
+                MANUAL_MODE_BODY,
                 arrayOf("知道了"),
                 null,
                 0
@@ -4291,62 +4311,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         link?.let { if (!it.videoStarted()) it.setHoldVideoAck(true) }
         if (CarPlusLauncher.launch(this)) {
             // 拉起成功**不等于**端口起来了：Car+ 还要用户在它界面里点一次「连接」。
-            // 这一句是操作指引（走 hint，只在调试模式显示），用户空手回来时由
-            // [askCarPlusStep] 用弹窗再讲一遍 —— 那一条不受调试开关约束，
-            // 因为它是「为什么连不上」的答案，不是排障细节。
-            carPlusLaunched = true
+            // 这句是操作指引，走 [hint]（只跟调试开关走）。
+            //
+            // 曾经在这里挂过一个「还差一步」的弹窗（用户空手回来时把这句话再讲一遍），
+            // 0.2.6 整条删掉了：它在真机上判不准 —— 用户明明已经点过、链路正在重试时
+            // 照样弹；而且这句指引本身就摆在屏幕上（首页状态 + 保活通知），再弹一个
+            // 弹窗只会让人以为出错了。
             hint("在 Car+ 里点一次「连接」，然后按返回键切回本应用")
         } else {
             notifyUser("拉起 Car+ 失败，日志里有原因")
         }
-    }
-
-    /**
-     * 已经拉起过 Car+，但用户还没在里面点「连接」。
-     *
-     * 只用来决定「要不要解释这一步」：[askCarPlusStep] 一次连接只讲一遍。
-     * 每轮连接开始时清（[startConnect] / [stopConnect]）。
-     */
-    private var carPlusLaunched = false
-
-    /** 「还差在 Car+ 里点一次连接」这条说明本轮讲过没有。 */
-    private var carPlusAsked = false
-
-    /**
-     * 用户从 Car+ 回来了，可一条通道都没连上 —— 说明他只看到了 Car+ 的界面，没点那个
-     * 「连接」。这一步不点，7240 永远不会开始监听，界面上就只剩「等待 Car+」。
-     *
-     * 文案只讲两件事：点了哪一下（「连接」）、点完会发生什么（本应用自己在后台接上）。
-     * 顺带给一个「去 Car+」的按钮，省得用户自己找入口。
-     *
-     * **手动连接不弹**：那一档根本不碰 Car+（车联可能是另一台设备上的，也可能用户自己
-     * 打开），拿「去 Car+ 点连接」去指挥人只会更绕。
-     */
-    private fun askCarPlusStep() {
-        if (quitting || !linkWanted || carPlusAsked || peerMode()) {
-            return
-        }
-        // 双重保险：延迟这段时间里链路可能已经连上了（用户其实点过「连接」），
-        // 那就什么都不用说 —— 弹这个窗的前提是「确实还没连上」。
-        if (castingLive()) {
-            return
-        }
-        carPlusAsked = true
-        AppLog.i(TAG, "Explaining the missing step: Car+ only starts listening after CONNECT is "
-                + "tapped inside Car+")
-        // 字符串在花括号里拼的时候，`+` 必须留在行尾：下一行开头的 `+` 会被当成一个
-        // 新的（一元加）语句。
-        val body = "Car+ 已经打开了，但它那七个端口还没起来 —— 必须由你在 Car+ 里点一下「连接」，" +
-                "它才会开始监听。\n\n" +
-                "点完不用管这边：本应用会在后台自己连上，回来就是画面。"
-        Ui.alert(
-            this,
-            "还差一步",
-            body,
-            arrayOf("去 Car+", "知道了"),
-            arrayOf<Runnable?>(Runnable { goCarPlus() }, null),
-            0
-        )
     }
 
     /**
@@ -4530,6 +4504,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 证明这一轮够顺（换了档位正好要重新判）。
         fpsPeak = 0
         fpsWindowEnd = 0L
+        fpsWarmUntil = 0L
         // 音频提示是「一旦收到成规模 PCM 就永久闭嘴」的语义，不按轮重置：
         // 它不是建议，是既成事实的通知（见 maybeWarnTunnelAudio）。
         videoW = 0
@@ -6017,6 +5992,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         private const val TAG = "DBG"
 
         /**
+         * 「手动连接」到底要用户做什么 —— **全应用只此一份**（切换模式、找不到车联、
+         * 首页状态、保活通知都用它，改一处就全改）。
+         *
+         * 顺序按「先讲身份、再讲动作」排：手动连接最容易误会的一点是「我这台是车机还是手机」，
+         * 说清了才知道为什么车联要开在**本机或另一台手机**上，而不是本机。
+         */
+        internal const val MANUAL_MODE_BODY = "当前手机充当车机端。\n\n" +
+                "在当前手机或局域网内其他手机中，打开车联，并选「百度CarLife+」通道的「无线连接」。\n\n" +
+                "本机会自己找过去，不用填地址。"
+
+        /**
          * 进程级链路：Activity 没了也不丢。
          *
          * 「首页返回桌面还是会断联」的成因：moveTaskToBack 本身不断链，但个别
@@ -6113,6 +6099,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
          * 提示（30 帧档的用户多等 3 秒也能接受）。
          */
         private const val FPS_WINDOW_MS = 3000L
+
+        /**
+         * 帧率提示的**预热期**（ms）：第一帧上屏后再等这么久才开始取样。
+         *
+         * 重连（尤其是换分辨率之后）头一两秒解码器还在追时间轴（日志里的
+         * `Playback speed 1.30x ... catching up`），这一段的 [fps] 本来就偏低。
+         */
+        private const val FPS_WARMUP_MS = 1200L
 
         /** 观察窗口内的采样间隔（ms）。[fps] 本身每秒才算一次，500ms 采一次不会漏峰。 */
         private const val FPS_SAMPLE_MS = 500L

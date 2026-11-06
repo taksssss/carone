@@ -161,6 +161,15 @@ internal class CarlifeAudio(ctx: Context?) {
     private var thread: Thread? = null
     private var rebuild = true
 
+    /** 这条轨已经 play() 过没有（false = 还在预热，见 [primeLeft]）。 */
+    private var started = false
+
+    /** 预热还要写多少字节才 play()；0 = 不用预热。 */
+    private var primeLeft = 0
+
+    /** 预热总量（只用于日志）。 */
+    private var primeBytes = 0
+
     fun bytesOut(): Long = bytesOut
 
     fun bytesIn(): Long = bytesIn
@@ -417,7 +426,8 @@ internal class CarlifeAudio(ctx: Context?) {
         t.isDaemon = true
         t.start()
         thread = t
-        AppLog.i("AUD", "Audio output thread started (waiting for the MEDIA config frame 0x30001; "
+        AppLog.i("AUD", "Audio output thread started (the track opens with the first PCM block, "
+                + "not before: an empty playing track makes the head end start with underruns; "
                 + "media volume " + volumeText + ", output " + routeText + ")")
     }
 
@@ -728,11 +738,18 @@ internal class CarlifeAudio(ctx: Context?) {
                         pcm = queue.pollFirst()
                     }
                     needBuild = rebuild
-                    if (needBuild) {
+                    // **没有数据就先别把轨道建起来**。
+                    //
+                    // 以前这里是无条件建：Activity 一起来就 open()+play()，而 MEDIA 通道可能
+                    // 一百多毫秒之后才有第一块 PCM，换分辨率重连时更久。一条空轨一直 play()
+                    // 会让 HAL 立刻进入 standby，等真有音频写进去时先欠载一阵 ——
+                    // 听感就是「刚开始连接时音频一顿一顿」，把音乐暂停再播放（源端重新出流）
+                    // 反而正常。标志留着，等有数据了同一次循环里就建。
+                    if (needBuild && pcm != null) {
                         rebuild = false
                     }
                 }
-                if (needBuild) {
+                if (needBuild && pcm != null) {
                     releaseTrack()
                     if (!open()) {
                         // 建不起来（比如音频设备被独占）：过一会儿再试，别把线程跑死
@@ -782,6 +799,27 @@ internal class CarlifeAudio(ctx: Context?) {
                     }
                     off += n
                     bytesOut += n
+                    // 预热：先攒够「半个缓冲」再 play()。
+                    //
+                    // 一建好就 play()、然后等下一块 PCM 才写第一笔，声卡在这段时间是空的
+                    // （HAL 一次干跑就得等它重新起振），听感就是开头几秒的断续。
+                    // 现在改为「先写、后放」：写完半个缓冲立刻 play()，声卡一起来就有货。
+                    if (!started && primeLeft > 0) {
+                        primeLeft -= n
+                        if (primeLeft <= 0) {
+                            primeLeft = 0
+                            try {
+                                t.play()
+                                started = true
+                                status = "playing"
+                                AppLog.i("AUD", "Pre-filled " + human(primeBytes.toLong())
+                                        + " (~" + (primeBytes * 1000L / max(1, rate * channels * (bits / 8)))
+                                        + "ms) before starting, so the device does not begin empty")
+                            } catch (e: Throwable) {
+                                status = "play failed: " + e.javaClass.simpleName
+                            }
+                        }
+                    }
                 }
             }
         } catch (e: Throwable) {
@@ -853,8 +891,13 @@ internal class CarlifeAudio(ctx: Context?) {
             if (!focusHeld) {
                 focusText = "not requested (would interrupt the head unit)"
             }
-            tk.play()
-            status = "playing"
+            // **不在这里 play()**：先写半个缓冲再放，见 [primeLeft] 和 loop 里那段注释。
+            // 一建好就 play()，声卡在等到第一块 PCM 之前一直是空的，HAL 干跑一阵，
+            // 开头几秒就是断续的 —— 用户听到的是「刚连上时音频卡顿」。
+            started = false
+            primeBytes = max(bufBytes / 2, 2048)
+            primeLeft = primeBytes
+            status = "priming"
             stuckTicks = 0
             lastOutAtDiag = bytesOut
             lastHeadAtDiag = 0
@@ -888,6 +931,9 @@ internal class CarlifeAudio(ctx: Context?) {
     private fun releaseTrack() {
         val t = track
         track = null
+        // 预热状态属于「这一条轨」：换轨就要重新攒，不能带着上一轮的进度往下写
+        started = false
+        primeLeft = 0
         if (t == null) {
             return
         }

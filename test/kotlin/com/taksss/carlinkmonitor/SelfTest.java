@@ -128,7 +128,7 @@ public final class SelfTest {
         System.out.println("[26] 0x10026 模块表解析（只读不发，结构必须解对）");
         testModuleControl();
 
-        System.out.println("[27] 对端自有档位：记住它 → 报它 → 重新试探时回屏幕尺寸");
+        System.out.println("[27] 对端自有档位：记住它 → 报它 → 重新试探时回默认缩放档");
         testPeerProfile();
 
         System.out.println("[28] 帧率提示：检测到不足 60 帧才弹，60 帧/没报都不弹");
@@ -508,7 +508,8 @@ public final class SelfTest {
         CarlifePlusLink lk = new CarlifePlusLink();
         lk.setCarScreen(2772, 1272);
         int[] e = lk.encodeSize();
-        check("默认：报屏幕原生（偶数对齐 2772x1272）", e[0] == 2772 && e[1] == 1272);
+        // 0.2.6 起默认**一律缩放**（不分自动/手动）：2772 的长边压到 1920，短边等比 880
+        check("默认：缩放到最长边 1920（1920x880）", e[0] == 1920 && e[1] == 880);
 
         lk.setPeerProfile(1920, 1080);
         e = lk.encodeSize();
@@ -516,11 +517,11 @@ public final class SelfTest {
 
         lk.relearnSize();
         e = lk.encodeSize();
-        check("重新试探（对端点连接）：回到屏幕原生", e[0] == 2772 && e[1] == 1272);
+        check("重新试探（对端点连接）：回到默认的缩放档", e[0] == 1920 && e[1] == 880);
 
         lk.setPeerProfile(0, 0);
         e = lk.encodeSize();
-        check("w=0 当忘掉处理，不会把尺寸报成 0", e[0] == 2772 && e[1] == 1272);
+        check("w=0 当忘掉处理：回到默认缩放档，不会把尺寸报成 0", e[0] == 1920 && e[1] == 880);
 
         // 第一次 setPeerProfile 之前 screenSize 还没有：不许把 encodeSize 弄成 0
         CarlifePlusLink fresh = new CarlifePlusLink();
@@ -543,7 +544,7 @@ public final class SelfTest {
 
         rotated.relearnSize();                       // 换方向时走的就是这一步
         e = rotated.encodeSize();
-        check("换方向 → 重新试探，回到屏幕原生", e[0] == 2772 && e[1] == 1272);
+        check("换方向 → 重新试探，回到默认缩放档", e[0] == 1920 && e[1] == 880);
 
         // 首页「手机屏幕」那一行点开的下拉框靠 peerProfile() 判断「哪一项是当前值」。
         // 它必须给副本 —— 界面层拿去随便改，不能把 link 里记着的档位改掉。
@@ -562,11 +563,15 @@ public final class SelfTest {
         check("peerProfile 给的是副本（改它不影响记着的档位）",
                 again[0] == 1920 && again[1] == 1080);
 
-        ro.relearnSize();                            // = 下拉框里选「按屏幕尺寸协商」
+        ro.relearnSize();                            // = 不再跟随车联设置
         e = ro.peerProfile();
-        check("选「按屏幕尺寸协商」后 peerProfile 清空", e[0] == 0 && e[1] == 0);
+        check("停止跟随后 peerProfile 清空", e[0] == 0 && e[1] == 0);
+        ro.setSizeMode(EncodeSize.SIZE_SCREEN);      // 下拉框里选「本机屏幕」
         e = ro.encodeSize();
-        check("选「按屏幕尺寸协商」后报的是屏幕尺寸", e[0] == 2772 && e[1] == 1272);
+        check("选「本机屏幕」后报的是屏幕原生 2772x1272", e[0] == 2772 && e[1] == 1272);
+        ro.setSizeMode(EncodeSize.SIZE_SCALED);      // 再选回「缩放到 1920」
+        e = ro.encodeSize();
+        check("再选回「缩放到 1920」→ 1920x880", e[0] == 1920 && e[1] == 880);
 
         // 选回去。若 relearnSize 连持久化的 w/h 一起清，下拉框就会永远写着
         // 「跟随车联设定（还没学到）」；现在 w/h 留着，界面层重新 setPeerProfile 一次就回来。
