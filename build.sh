@@ -41,9 +41,12 @@ PY="${PYTHON:-python}"
 VMAJOR=0
 VMINOR=2
 # 0.2.0 定稿（第 91 章）：把基准点抬到当前 VCODE，显示版本回到 0.2.0。
-# VCODE 不倒退 —— 覆盖安装只认它。下次改动从 0.2.1 开始（VCODE 98）。
-VBASE=97
-VCODE=97
+# VCODE 不倒退 —— 覆盖安装只认它。
+# 0.2.0 定稿后的若干轮修补：**显示版本仍写 0.2.0，但每次出包都要 +1 VCODE**
+# （用户 2026-11-07 明确要求：说 0.3.0 之前名字不动，versionCode 可以变）。
+# 做法是把基准点一起抬 —— VNAME 只由 VCODE - VBASE 决定，两者同进同退。
+VBASE=98
+VCODE=98
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 

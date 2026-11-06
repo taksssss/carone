@@ -9227,3 +9227,82 @@ tint     0x91 → 0x7A（亮）/ 0x8A（暗）：从 57% 降到 48%，背后的�
 | `aapt2 dump badging` | `versionCode='97' versionName='0.2.0'`（用户要求：说 0.3.0 之前不抬版本） |
 | dex 抽查 | `Frosted: recording page` / `createChainEffect` / `createColorFilterEffect` / `setSaturation` 都在 |
 | 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,381,693 字节） |
+
+## 96. 0.2.0：磨砂「对不上」= 直接 draw 一个 View 时不施加它自己的滚动
+
+### 96.1 现场
+
+用户：磨砂现在**跟着翻页变了**（上一轮修好了「只有首页」），但**磨砂里的内容跟底下的内容对不上**，
+上一版（整页容器那版）是对得上的。同时明确：显示版本仍 0.2.0，**versionCode 可以变**。
+
+### 96.2 根因：`draw(Canvas)` 不管视图自己的滚动
+
+AOSP 里子视图的滚动量是在**父容器**那一步施加的：
+
+```java
+// View.draw(Canvas, ViewGroup parent, long time) —— 软件路径
+if (offsetForScroll) canvas.translate(mLeft - sx, mTop - sy);   // sx/sy = 子视图自身的 mScrollX/mScrollY
+// 硬件路径则把 -scrollX/-scrollY 录进它自己的显示列表（updateDisplayListIfDirty 开头）
+```
+
+而单参数的 `view.draw(Canvas)` 只做「背景 → onDraw → dispatchDraw → 前景」，**不含这一步**。
+于是两件事同时成立：
+
+```
+上一版 bd.draw(c)     只画 Pager → Pager 的 scrollX 丢了 → 三页都映成首页（但内层 ScrollView
+                     的滚动因为它自己有显示列表，是准的 → 所以那一版「能对上」）
+这一版 child.draw(c)  只画页面 → 页面的 scrollX/scrollY 丢了 → 页面竖着滑过之后，
+                     磨砂里映的还是没滑的那一版 → 「对不上」
+```
+
+三个页面都是 `ScrollView`（`HomeScreen : ScrollView`），所以这个漏洞必然踩到，不是偶发。
+
+### 96.3 改法：坐标自己算全，一页不落
+
+```kotlin
+// 整页坐标系先对齐到屏幕（减 Pager 自己的滚动）
+c.translate((pagerWinX - myWinX - bd.scrollX), (pagerWinY - myWinY - bd.scrollY))
+for (每一页 p in 与视野相交的页) {          // 拖动过半时是两页
+    c.save()
+    c.translate(p.left - p.scrollX, p.top - p.scrollY)   // 页面自己的滚动也要减
+    p.draw(c)
+    c.restoreToCount(save)
+}
+```
+
+- **减 `p.scrollX/Y`**：补上父容器本该做的那一步，页面滑到哪就映哪（上一版漏的就是它）
+- **不再只画「占多数那一页」**：拖动途中屏幕上本来就看得到两页，只画一页会在分界处映错内容
+- 逐页 `save/restore`，页与页之间不串变换
+
+### 96.4 判「要不要重录」改成逐帧比几何指纹
+
+前两版分别栽在「换页没触发重录」和「滚动没触发重录」上，都是把正确性押在回调送达上。
+这次改成 `buildKey()`：把「两处窗口位置 + Pager 的 scroll + 每一页的 left/top/scroll/size」
+拼成一组整数，每次 `onDraw` 重新算一遍，跟上次录进去的那一组逐项比 —— 任何一个数变了就重录。
+
+`OnScrollChangedListener` / `OnGlobalLayoutListener` 还留着，但只当**早点叫醒本 View 重画**用：
+漏收一次只是晚一帧，不会长期错位。
+
+日志同步换成 `Frosted: recording page(s) 0,1 of 3 (scrollX=604, page scroll=0:0,1:0)`，
+下次再有对不上的情况，这一行能直接看出「录了哪几页、各自的竖滚量是多少」。
+
+### 96.5 versionCode 与显示版本解耦
+
+用户要求：说 0.3.0 之前显示版本保持 0.2.0，但 versionCode 可以往上走。
+`VNAME` 只由 `VCODE - VBASE` 决定，所以**两个数一起抬**：
+
+```sh
+VBASE=98
+VCODE=98      # → versionCode 98 / versionName 0.2.0
+```
+
+### 96.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 47 kt → 122 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='98' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `recording page(s) ` / `page scroll=` 在（新逻辑进包） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,381,693 字节） |
