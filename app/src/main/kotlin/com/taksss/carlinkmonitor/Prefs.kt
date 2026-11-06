@@ -34,22 +34,23 @@ internal class Prefs(c: Context) {
     }
 
     /**
-     * 连接模式：**自动连接 / 仅监听**，默认自动连接。
+     * 连接模式：**自动连接 / 连接对端**，默认自动连接。
      *
      * 自动连接是 Car+ 在这一侧的标准路径 —— 把 CarlifeActivity 叫起来，它在
-     * `127.0.0.1` 上开好七条端口，我们再连上去，这一侧是手机侧（客户端）。
+     * `127.0.0.1` 上开好七条端口，我们再连上去（本机回环，不涉及网络）。
      *
-     * 仅监听反过来：本机自己把七条端口开起来当**车机侧**（服务端），等对端连进来。
-     * 没有 `com.oplus.ocar` 的设备（其他品牌的手机、平板）只能用这一档，
-     * 对端得是普通的 CarLife 手机端，并在车联界面里选「百度CarLife+ 无线连接」。
+     * 连接对端走的是另一条路：本机不碰 Car+，而是作为车机侧去连**另一台开着车联的
+     * 手机/平板**。CarLife 的端口是分角色的（手机侧 7240/8240/…，车机侧 7200/8200/…），
+     * 手机侧监听、车机侧连接 —— 所以这一档要做的是「找到对端地址并连过去」，
+     * 而不是自己守着端口等。对端地址靠网关与网段扫描自动确定，见 [LanPeers]。
      */
     fun connMode(): Int {
         val v = sp.getInt("connMode", MODE_AUTO)
-        return if (v == MODE_LISTEN) MODE_LISTEN else MODE_AUTO
+        return if (v == MODE_PEER) MODE_PEER else MODE_AUTO
     }
 
     fun setConnMode(v: Int) {
-        sp.edit().putInt("connMode", if (v == MODE_LISTEN) MODE_LISTEN else MODE_AUTO).commit()
+        sp.edit().putInt("connMode", if (v == MODE_PEER) MODE_PEER else MODE_AUTO).commit()
     }
 
     /**
@@ -276,8 +277,8 @@ internal class Prefs(c: Context) {
         /** 连接模式：自动连接（拉起 Car+ 并连本机端口，默认）。 */
         const val MODE_AUTO = 0
 
-        /** 连接模式：仅监听（本机开七条端口当车机侧，等对端连入）。 */
-        const val MODE_LISTEN = 1
+        /** 连接模式：连接对端（不碰 Car+，主动去连另一台开着车联的设备）。 */
+        const val MODE_PEER = 1
 
         /** 偏好文件名。全工程只此一份 —— [DbgApp] 也走这里，别再硬编码一遍。 */
         const val FILE = "cldbg-prefs"
@@ -322,6 +323,6 @@ internal class Prefs(c: Context) {
 
         /** 设置页那一行和下拉框共用这一个名字，改一处就得一起改。 */
         @JvmStatic
-        fun connModeName(v: Int): String = if (v == MODE_LISTEN) "仅监听" else "自动连接"
+        fun connModeName(v: Int): String = if (v == MODE_PEER) "连接对端" else "自动连接"
     }
 }

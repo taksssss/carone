@@ -204,6 +204,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 一轮「等首帧」的起点：media3 建播放器慢，不能按 1.5 秒就下判断。 */
     private var watchFrom = 0L
 
+    /** 等首帧这件事的代数：每次重新开始都 +1，旧的那条计时链据此自行作废。 */
+    private var watchToken = 0
+
     /**
      * 盖在画面上的黑幕。
      *
@@ -1098,9 +1101,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             AppLog.w(TAG, "Could not read environment info: $e")
         }
         if (!CarPlusLauncher.hasCarPlus(this)) {
-            if (listenMode()) {
-                // 仅监听模式本来就不需要 Car+：端口是我们自己开的
-                AppLog.i(TAG, "Listen mode: Car+ is not needed, the ports are ours")
+            if (peerMode()) {
+                // 对端模式不碰 Car+：车联服务在对端那台机器上
+                AppLog.i(TAG, "Peer mode: Car+ is not needed, the peer runs the CarLife side")
             } else {
                 AppLog.w(TAG, "Car+ is not installed, so there is no local CarLife service "
                         + "to connect to; offering the listen-only mode")
@@ -1111,12 +1114,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
         }
         // 模式必须在 start 之前设：sessionLoop 一进去就按它分叉
-        link?.setServerMode(listenMode())
+        val peer = peerMode()
+        link?.setPeerMode(peer)
+        if (peer) {
+            // 网关是对端模式的第一条线索：连着对端手机的热点时，网关就是对端自己
+            val gw = LanPeers.gateway(this)
+            link?.setPeerHint(gw)
+            AppLog.i(TAG, "Peer mode: gateway hint = " + (gw ?: "none")
+                    + ", local addresses " + LanPeers.localV4().joinToString("/") {
+                it.hostAddress
+            })
+        }
         link?.start()
     }
 
     /**
-     * 没有 Car+ 时给一条退路：切成仅监听，让对端来连本机。
+     * 没有 Car+ 时给一条退路：切到「连接对端」，去连另一台开着车联的设备。
      *
      * 只问一次（[listenOfferShown]）—— 每次重连都弹就成了骚扰；
      * 用户点过「不用」之后想改，设置页里随时能切。
@@ -1125,7 +1138,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun offerListenMode(): Boolean {
         val p = prefs ?: return false
-        if (listenOfferShown || quitting || p.connMode() == Prefs.MODE_LISTEN) {
+        if (listenOfferShown || quitting || p.connMode() == Prefs.MODE_PEER) {
             return false
         }
         listenOfferShown = true
@@ -1133,11 +1146,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             this,
             "没有找到车联组件",
             "本机没有 com.oplus.ocar，自动连接这条路走不通。\n\n"
-                    + "如果要连接其他品牌的手机或平板，可以切换成「仅监听」："
-                    + "本机自己把七条端口开起来，等对方连进来。",
-            arrayOf("切换成仅监听", "不用"),
+                    + "如果要连接其他品牌的手机或平板，可以切到「连接对端」："
+                    + "本机不去碰 Car+，而是在局域网里找到那台开着车联的设备并连过去。",
+            arrayOf("切换成连接对端", "不用"),
             arrayOf<Runnable?>(
-                Runnable { applyConnMode(Prefs.MODE_LISTEN) },
+                Runnable { applyConnMode(Prefs.MODE_PEER) },
                 null
             ),
             0
@@ -1149,12 +1162,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var listenOfferShown = false
 
     /**
-     * 当前是不是仅监听模式。
+     * 当前是不是「连接对端」模式。
      *
      * 判断散在十几处（建链、重连、拉 Car+、界面文案），统一走这里 ——
      * 以后再加模式也只改这一处。
      */
-    private fun listenMode(): Boolean = prefs?.connMode() == Prefs.MODE_LISTEN
+    private fun peerMode(): Boolean = prefs?.connMode() == Prefs.MODE_PEER
 
     /** 一帧（按时戳/切片头拼好的）到了：先读 SPS 定尺寸，再交给解码器。 */
     private fun onAccessUnit(au: ByteArray, ts: Long, chunks: Int) {
@@ -1437,13 +1450,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * @param deferred 因为「流还没开始」而推迟了几轮。判据见 [WatchGate]。
      */
     private fun watchFirstFrame(why: String, deferred: Int) {
+        // 每一轮「等首帧」都有自己的编号：新会话开始时旧的那条链必须立刻作废。
+        // 不然旧链会一路数到上限，在新会话刚开始几百毫秒时打出一句「30 秒没出画面」——
+        // 那句话在日志里看起来就像解码器出事了，实际只是上一轮的计时还没走完。
+        val token = if (deferred == 0) ++watchToken else watchToken
         val before = renderedTotal()
         if (deferred == 0) {
             watchFrom = System.currentTimeMillis()
         }
         val waitedFrom = System.currentTimeMillis()
         ui.postDelayed({
-            if (quitting) {
+            if (quitting || token != watchToken) {
                 return@postDelayed
             }
             val now = renderedTotal()
@@ -1650,7 +1667,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 分辨率同理不再进标题 —— 那也是一串会变、容易不一致的数字。
             val title = when {
                 !linkWanted -> "已断开"
-                connected == 0 -> if (listenMode()) "等待对方连入" else "等待 Car+ 连接"
+                connected == 0 -> if (peerMode()) "正在找对端" else "等待 Car+ 连接"
                 !all -> "正在连接…"
                 else -> "投屏中"
             }
@@ -1716,9 +1733,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (quitting || !linkWanted || !resumed) {
                 return@post
             }
-            // 仅监听模式不会有这条回调（没有客户端连接在重试），保险起见再挡一次：
-            // 把 Car+ 拉起来会顶掉用户正在用的车联界面。
-            if (listenMode()) {
+            // 对端模式不会有这条回调（[CarlifePlusLink] 在那一档根本不催），
+            // 保险起见再挡一次：把 Car+ 拉起来会顶掉用户正在用的车联界面。
+            if (peerMode()) {
                 return@post
             }
             val now = System.currentTimeMillis()
@@ -2804,21 +2821,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         h.refresh(p)
         h.setResolutions(castResText(), screenResText())
-        val listen = p.connMode() == Prefs.MODE_LISTEN
+        val listen = p.connMode() == Prefs.MODE_PEER
         val hasCar = CarPlusLauncher.hasCarPlus(this)
         h.setNotice(if (listen || hasCar) null
         else "本机没找到 Car+（com.oplus.ocar）—— 自动连接走不通。"
-                + "可在设置里切「仅监听」，或用其他品牌的手机 / 平板来连。")
+                + "可在设置里切「连接对端」，去连其他品牌的手机 / 平板。")
         val total = CHANNEL_COUNT
         val c = link?.connectedCount() ?: 0
         h.setChannels(c)
         if (!linkWanted) {
-            h.setState("未连接", if (listen) "点下面的按钮开始监听" else "点下面的按钮开始",
+            h.setState("未连接", if (listen) "点下面的按钮开始找对端" else "点下面的按钮开始",
                 0, "开始连接", true)
         } else if (c == 0) {
             h.setState(
-                if (listen) "等待对方连入" else "等待 Car+",
-                if (listen) "七条端口已开好，等对端发起连接"
+                if (listen) "正在找对端" else "等待 Car+",
+                if (listen) "在自己所在的局域网里找开着车联的设备"
                 else "已在本机等端口，会把 Car+ 叫到前台建链",
                 1, "停止等待", true
             )
@@ -3099,7 +3116,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             action = "开始连接"
             tone = 0
         } else if (connected == 0) {
-            title = if (listenMode()) "等待对方连入" else "等待 Car+"
+            title = if (peerMode()) "正在找对端" else "等待 Car+"
             action = "停止等待"
             tone = 1
         } else if (!all) {
@@ -3186,8 +3203,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (quitting || reconnecting || carPlusOpened || !linkWanted) {
             return
         }
-        // 仅监听模式下没有 Car+ 可拉 —— 端口是我们自己开的
-        if (listenMode()) {
+        // 对端模式下没有 Car+ 可拉 —— 车联服务在对端那台机器上
+        if (peerMode()) {
             return
         }
         // 用户已经去了设置页、或者把应用切到后台了：这时候把 Car+ 顶到前台就是抢屏。
@@ -3639,17 +3656,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun pickConnMode(anchor: View) {
-        val items = arrayOf("自动连接", "仅监听")
+        val items = arrayOf("自动连接", "连接对端")
         Ui.dropdown(this, anchor, items, prefs?.connMode() ?: Prefs.MODE_AUTO) { idx ->
-            applyConnMode(if (idx == 1) Prefs.MODE_LISTEN else Prefs.MODE_AUTO)
+            applyConnMode(if (idx == 1) Prefs.MODE_PEER else Prefs.MODE_AUTO)
         }
     }
 
     /**
-     * 切换连接模式。两种模式的建链方式相反，所以正在连的那条必须拆掉重来。
+     * 切换连接模式。两种模式的建链方向相反，所以正在连的那条必须拆掉重来。
      *
-     * 切到仅监听时会弹一次说明 —— 这一档要用户去对端车联界面里动手，
-     * 不明确说出来，界面会一直停在「等待对方连入」而人不知道该做什么。
+     * 切到连接对端时会弹一次说明 —— 这一档要在对端手机上动手（开热点、进车联界面），
+     * 不明确说出来，界面会一直停在「找对端」而人不知道该做什么。
      */
     private fun applyConnMode(v: Int) {
         val p = prefs ?: return
@@ -3657,20 +3674,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         p.setConnMode(v)
-        link?.setServerMode(v == Prefs.MODE_LISTEN)
+        val peer = v == Prefs.MODE_PEER
+        link?.setPeerMode(peer)
+        link?.setPeerHint(if (peer) LanPeers.gateway(this) else null)
         settings?.refresh(p)
         AppLog.i(TAG, "Connection mode -> " + Prefs.connModeName(v)
-                + (if (v == Prefs.MODE_LISTEN)
-            " (this side listens on the seven ports; Car+ is not launched)"
-        else " (launch Car+ and connect to its ports)"))
-        if (v == Prefs.MODE_LISTEN) {
+                + (if (peer) " (the peer runs the CarLife side, this side connects out)"
+        else " (launch Car+ and connect to its local ports)"))
+        if (peer) {
             Ui.alert(
                 this,
-                "已切换到仅监听",
-                "本机开始监听车联端口，不会再拉起 Car+。\n\n"
-                        + "请在对方的车联界面里选择「百度CarLife+ 无线连接」模式，"
-                        + "让它主动连过来。"
-                        + if (linkWanted) "" else "\n\n回首页点「开始连接」即开始监听。",
+                "已切换到连接对端",
+                "本机不再拉起 Car+，改为在局域网里找那台开着车联的设备并连过去。\n\n"
+                        + "对端要做两件事：打开个人热点；在车联界面里选择"
+                        + "「百度CarLife+ 无线连接」，把端口开起来。\n\n"
+                        + "本机连上这个热点后会自动找到它，不用填地址。"
+                        + if (linkWanted) "" else "\n\n回首页点「开始连接」开始找。",
                 arrayOf("知道了"),
                 null,
                 0
@@ -4305,12 +4324,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         showCurtain()               // 重连的第一秒屏幕上不该还留着上一轮的最后一帧
         val upSent = releaseGesture()
-        val listen = listenMode()
-        hint(if (listen) "正在断开旧会话，然后重新监听车联端口…"
+        val listen = peerMode()
+        hint(if (listen) "正在断开旧会话，然后重新找对端…"
         else "正在断开旧会话，然后拉起 Car+ 重新发起连接…")
         pushKeepAlive(
             "重连中…",
-            if (listen) "正在断开旧会话并重新监听端口" else "正在断开旧会话并拉起 Car+",
+            if (listen) "正在断开旧会话并重新找对端" else "正在断开旧会话并拉起 Car+",
             busy = true
         )
         // 断开必须放后台：半关之后要等对端收尾，堵在 UI 线程上就是「点了没反应」
@@ -4324,9 +4343,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             nap(RECONNECT_SETTLE_MS)
             ui.post {
                 if (listen) {
-                    // 仅监听：端口由我们自己开，没有 Car+ 可拉
-                    AppLog.i(TAG, "Listen mode: Car+ is not launched, the ports are ours; "
-                            + "binding them again in about 1.5s")
+                    // 对端模式：没有 Car+ 可拉，也就不用等它重新 bind
+                    AppLog.i(TAG, "Peer mode: Car+ is not launched, looking for the peer "
+                            + "again in about 1.5s")
                 } else {
                     // 先让 Car+ 重新建链：它的七条 listener 只有自己会 bind
                     goCarPlus()
@@ -5119,8 +5138,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (stillOpen && !userMoved) {
                 val m = logMaxScroll(sv)
                 if (sv.scrollY < m - dp(4)) {
-                    AppLog.i(TAG, "Log panel drifted to " + sv.scrollY + "/" + m
-                            + " - putting it back to the bottom")
+                    // 这一次修正是**预期行为**（文本刚变长、布局又晚了一步），不是异常，
+                    // 所以不写日志：面板开着的时候它每秒都会发生一次，写进去只是把真正的
+                    // 现场淹掉。
                     scrollLogTo(sv, m)
                 }
             }
