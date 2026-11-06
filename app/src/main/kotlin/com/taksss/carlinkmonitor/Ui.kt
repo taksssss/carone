@@ -156,6 +156,15 @@ internal object Ui {
      */
     const val FROST_BLUR_DP = 20f
 
+    /**
+     * 磨砂的**颜色浓度**（1 = 原样）。
+     *
+     * 页面底色本来就是很淡的一层灰，糊完再盖一层半透白，如果不提饱和，结果就是一片灰白
+     * —— 和一块实色板看不出区别（用户的原话：「设置和关于页不生效」）。提一档之后，
+     * 背后的卡片、文字、图标糊成带颜色的色块，玻璃感才出得来。
+     */
+    const val FROST_SATURATION = 1.6f
+
     // ------------------------------------------------------------ 颜色（M3 color roles）
 
     /** 当前是不是暗色（决定状态层用白还是黑）。 */
@@ -1156,11 +1165,13 @@ internal object Ui {
             val frost = Frosted(a)
             frost.radiusDp = NAV_RADIUS
             frost.blurDp = FROST_BLUR_DP
+            frost.saturation = FROST_SATURATION
             frost.padPx = pad
             frost.baseColor = base
-            // tint 不能太厚：0.2.0 第一版盖了 95% 的白，糊得再准也看不见 —— 磨砂的
-            // 观感一半来自「背后的颜色透上来」，留五成上下才像玻璃。
-            frost.tint = if (dark) 0x911A1A1A.toInt() else 0x91FFFFFF.toInt()
+            // tint 决定「玻璃有多厚」。0.2.0 第一版盖了 95% 的白，糊得再准也看不见；
+            // 第二版留到 57%，可底下是白色卡片时（设置页、关于页大半屏都是白卡）
+            // 还是糊成一片白 —— 再降到 48%，背后的形状才透得出来。
+            frost.tint = if (dark) 0x8A1A1A1A.toInt() else 0x7AFFFFFF.toInt()
             frost.borderColor = NAV_EDGE
             frost.backdrop = backdrop
             pill.addView(

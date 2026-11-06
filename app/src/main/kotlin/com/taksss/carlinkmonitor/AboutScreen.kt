@@ -44,8 +44,10 @@ internal class AboutScreen(c: Context, private val a: Actions) : ScrollView(c) {
         val body = LinearLayout(c)
         body.orientation = LinearLayout.VERTICAL
         val padH = Ui.dp(c, 16f)
-        // 底部留出底栏（80dp）+ 一点余量：底栏是盖在页面上的，不留会被压住
-        body.setPadding(padH, Ui.dp(c, 16f), padH, Ui.dp(c, 120f))
+        // 底部留出底栏 + 一点余量：底栏是盖在页面上的，不留会被压住。
+        // 120 是底栏还叫 80dp 时的数 —— 底栏现在 56 + 6，比照首页/设置页统一到 88，
+        // 否则胶囊上方会空出一条明显的色带，磨砂下面什么都照不到。
+        body.setPadding(padH, Ui.dp(c, 16f), padH, Ui.dp(c, 88f))
         addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
 
         body.addView(Ui.pageHeader(c, "关于", "本地车联监看器"))
