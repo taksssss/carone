@@ -162,21 +162,31 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var saidFpsWarn = false
 
     /**
-     * 出画面后「观察窗口」内实测到的**最高**帧率（0 = 一帧都还没测到）。
+     * 实测到的**最高**帧率（0 = 一帧都还没测到）。
      *
-     * 出画面后一小段时间内只要出现过超过 30 帧的画面，就认定对端配的是 60 帧档。
-     * 取**峰值**而不是瞬时值 —— 静止画面下编码端本来就不发帧，瞬时值会低到 0，
-     * 拿它当证据只会误报。
+     * 只要出现过超过 30 帧的画面，就认定手机端配的是 60 帧档。
+     * 取**峰值**而不是瞬时值 —— 手机端发的是变率（VFR），画面不动就不发帧，
+     * 瞬时值会低到 0，拿它当证据只会误报。
      */
     private var fpsPeak = 0
 
     /**
-     * 观察窗口的截止时刻（`uptimeMillis`；0 = 还没开始）。
+     * 累计「画面在动」的采样点数（见 [FpsHint.isActive]）。
      *
-     * 窗口从 `maybeWarnFps()` 第一次跑起来算 3 秒，期间每 500ms 采一次 [fps] 取峰值 ——
-     * 不能只看首帧后那一刻，那会儿解码器往往还没跑满。
+     * 这是「先证明画面真的动过，再说它慢」的那一步：刚连上时车联首页是定住的，
+     * 手机端 VFR 又只在画面变化时发帧，那几秒测到的 0~3 帧**不能**当「卡」的证据。
+     * 攒不够 [FpsHint.ACTIVE_SAMPLES] 个就一直是 [FpsHint.SKIP_STILL]，继续等。
      */
-    private var fpsWindowEnd = 0L
+    private var fpsActiveSamples = 0
+
+    /**
+     * 观察的兜底截止时刻（`uptimeMillis`；0 = 还没开始）。
+     *
+     * 正常情况下这个循环会因为「判完了」而退出（不再重投）；只有一种情况会耗到它 ——
+     * 用户连上之后一直不碰屏幕，画面全程静止、始终攒不够证据。那就安静地放弃，
+     * 别一直每 500ms 空转（也避免进后台之后还在轮询）。
+     */
+    private var fpsObserveEnd = 0L
 
     /**
      * 预热期的截止时刻（`uptimeMillis`；0 = 还没开始）。
@@ -184,6 +194,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 第一帧上屏之后先跳过这一段再取样，见 [FPS_WARMUP_MS]。
      */
     private var fpsWarmUntil = 0L
+
+    /**
+     * 是否已经排了下一次采样。
+     *
+     * [maybeWarnFps] 有五个入口（进投屏页、切解码引擎、回前台、切页、新一轮），
+     * 两个循环同时跑会把「画面在动」的采样点**数两遍** —— 4 秒的证据 2 秒就攒够，
+     * 等于又变回「急着下结论」。所以同一时刻只留一个 tick 在排队（见 [scheduleFps]）。
+     */
+    private var fpsTickPending = false
 
     /** 该弹帧率提示时不在投屏页 —— 等进了投屏页再弹。 */
     private var pendingFpsWarn = false
@@ -2991,23 +3010,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 「帧率不足」提示：**检测到帧率真的低才弹**。
-     *
-     * 判据不能是「有没有连上」，也不能只看协商帧率 —— 协商值会虚报，也会因为对端
-     * 没报而被 `parseVideoFormat` 的 `max(1, …)` 兜成 1：
-     * ```
-     *   只看 f = 1..59    → 会把兜底值 1 当成「只有 1 帧」
-     *   无条件弹一次      → 60 帧的用户每次连上都被劝一次，纯打扰
-     *   只认协商帧率      → 协商报 30、实际画面很顺也照弹
-     *   实测优先（现在）  → 出画面后看到过一次 31 帧以上就不再提示
-     * ```
-     *
-     * 实现就是个**观察窗口**：从第一次进来算 3 秒，每 500ms 采一次每秒刷新的 [fps]，
-     * 只留峰值。窗口结束时 [FpsHint.decision] 先看峰值（超过 30 → 认定 60 帧档，不弹），
-     * 峰值不高才回头看协商值。峰值只用来「证明够顺」，不用来「证明卡」——
-     * 静止画面测到 5 帧说明不了任何问题。
-     */
-    /**
      * 已经**上屏**多少帧（两个解码引擎各有一套计数，见 [stats]）。
      *
      * 只用来回答「画面到底开始了没有」：换分辨率重连之后对端要先吐一个新的 IDR
@@ -3015,6 +3017,45 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun renderedFrames(): Long =
         if (useM3) (m3?.rendered() ?: 0) else (decoder?.rendered() ?: 0)
+
+    /**
+     * 「帧率不足」提示：**先证明画面真的在动，再说它慢**。
+     *
+     * 帧率由**手机端**决定（本机只是解码播放），而且手机端发的是变率（VFR）——
+     * 画面不动就不发帧。所以「一秒只有 2 帧」既可能是 30 帧档真的在卡，
+     * 也可能是 60 帧档对着一个静止画面。历次口径都栽在这里：
+     * ```
+     *   只看 f = 1..59    → 会把兜底值 1 当成「只有 1 帧」
+     *   无条件弹一次      → 60 帧的用户每次连上都被劝一次，纯打扰
+     *   只认协商帧率      → 协商报 30、实际画面很顺也照弹
+     *   固定 3 秒窗口     → 刚连上时车联首页是定住的，这段峰值必然低 →
+     *                       明明不卡也提示（这就是现在偶尔还在误报的那一条）
+     *   动过才判（现在）  → 先攒够「画面在动」的采样点，再看峰值有没有超过 30
+     * ```
+     *
+     * 所以这里不是一个窗口，而是一个**一直转到有结论为止**的采样循环（每 500ms 一次）：
+     * ```
+     *   一帧没上屏        → 等（换分辨率重连要先等新的 IDR，现场 4 秒左右）
+     *   第一帧后          → 先跳 [FPS_WARMUP_MS]（解码器从起来到满帧那一段本来就低）
+     *   画面没动过        → [FpsHint.SKIP_STILL]：继续等，**不置** saidFpsWarn
+     *   峰值超过 30 帧    → 60 帧档，不提示
+     *   动过且峰值没超 30 → 手机端就压在这个档位上，提示
+     * ```
+     *
+     * 兜底上限 [FPS_OBSERVE_MAX_MS]：用户全程不碰屏幕就一直攒不够证据，那就安静放弃。
+     */
+
+    /** 排下一次采样；已经排过就什么都不做（见 [fpsTickPending]）。 */
+    private fun scheduleFps() {
+        if (fpsTickPending) {
+            return
+        }
+        fpsTickPending = true
+        ui.postDelayed({
+            fpsTickPending = false
+            maybeWarnFps()
+        }, FPS_SAMPLE_MS)
+    }
 
     private fun maybeWarnFps() {
         val p = prefs ?: return
@@ -3033,35 +3074,46 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 峰值 0，协商值 30 → 判定「投屏只有 30 帧」。用户看到的就是「明明不卡却提示帧率低」。
         // 现在窗口从「真的开始出帧」起算，并且先跳过预热期（解码器从刚起来跑到满帧那一段）。
         if (renderedFrames() <= 0) {
-            ui.postDelayed({ maybeWarnFps() }, FPS_SAMPLE_MS)
+            scheduleFps()
             return
         }
         if (fpsWarmUntil == 0L) {
             fpsWarmUntil = now + FPS_WARMUP_MS
+            fpsObserveEnd = fpsWarmUntil + FPS_OBSERVE_MAX_MS
         }
         if (now < fpsWarmUntil) {
-            ui.postDelayed({ maybeWarnFps() }, FPS_SAMPLE_MS)
+            scheduleFps()
             return
         }
-        // 窗口还没走完就继续等：这几秒正是解码器从「刚起来」跑到满帧的那一段，
-        // 太早下结论就会把 60 帧档判成 30（V78 用户的抱怨就是这个）。
-        if (fpsWindowEnd == 0L) {
-            fpsWindowEnd = now + FPS_WINDOW_MS
-        }
-        if (now < fpsWindowEnd && !isFinishing) {
-            ui.postDelayed({ maybeWarnFps() }, FPS_SAMPLE_MS)
-            return
-        }
-        if (fps > fpsPeak) {
-            fpsPeak = fps.toInt()
+        // ★ 「画面在动」才算证据。
+        //
+        // 刚连上车联那几秒首页是定住的，手机端又是变率（VFR，画面不变就不发帧）——
+        // 这段时间测到的 0~3 帧既可能是 30 帧档在卡、也可能是 60 帧档对着静止画面，
+        // 两种情况的数字一模一样。攒够 [FpsHint.ACTIVE_SAMPLES] 个「在动」的采样点，
+        // 才承认「这条流确实按这个帧率在跑」。
+        if (FpsHint.isActive(fps.toInt())) {
+            fpsActiveSamples++
         }
         // 协商帧率（0x10008 的 field 3）。格式没到就是 0 = 「不知道」，交给判据兜底。
         val f = link?.videoFormat()?.getOrNull(2) ?: 0
-        val verdict = FpsHint.decision(f, fpsPeak)
+        val verdict = FpsHint.decision(f, fpsPeak, fpsActiveSamples)
+        // 证据不足 = 画面还没怎么动过：**这不是结论**，继续攒，不能置 saidFpsWarn。
+        if (verdict == FpsHint.SKIP_STILL) {
+            if (now >= fpsObserveEnd) {
+                saidFpsWarn = true
+                AppLog.i(TAG, "Frame-rate hint skipped: the picture never moved for "
+                        + (FPS_OBSERVE_MAX_MS / 1000) + "s, so there is nothing to judge"
+                        + " (peak " + fpsPeak + " fps, " + fpsActiveSamples + " active samples)")
+                return
+            }
+            scheduleFps()
+            return
+        }
         if (verdict != FpsHint.WARN) {
             saidFpsWarn = true
             AppLog.i(TAG, "Frame-rate hint skipped: negotiated " + f + " fps, measured peak "
-                    + fpsPeak + " fps - " + FpsHint.describe(verdict))
+                    + fpsPeak + " fps over " + fpsActiveSamples + " active samples - "
+                    + FpsHint.describe(verdict))
             return
         }
         if (p.hideFpsHint()) {
@@ -3075,24 +3127,25 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         saidFpsWarn = true
         // 提示里那个数字用**档位**而不是协商值：Car+ 的帧率设置是 20 / 30 / 60 三档，
-        // 协商值只说明「对端说它配了多少」，而实测峰值能证明画面真跑了多少 ——
+        // 协商值只说明「手机端说它配了多少」，而实测峰值能证明画面真跑了多少 ——
         // 「协商 30、实际 60」就是这么暴露出来的；反过来也可能报 30 实为 20。
         val tier = FpsHint.tier(f, fpsPeak)
         val shown = if (tier == FpsHint.TIER_UNKNOWN) f else tier
         p.setLastFps(shown)
         AppLog.i(TAG, "Frame-rate hint: negotiated $f fps (measured peak " + fpsPeak
-                + " fps, tier " + tier + ") - low, telling the user where to raise it")
+                + " fps over " + fpsActiveSamples + " active samples, tier " + tier
+                + ") - low, telling the user where to raise it")
         Ui.alert(
             this,
             "投屏只有 $shown 帧",
             // 「帧率越高，滑动越顺」这一句不再单独成行：它解释的是上一句
-            // （帧率由车机端决定），跟在后面读起来是一句话；单独占一段反而把正文撑成
+            // （帧率由手机端决定），跟在后面读起来是一句话；单独占一段反而把正文撑成
             // 五行，在竖屏的小框里全是换行。
-            "画面是在本机解码播放的，帧率取决于车机端发出的编码帧率。"
+            "画面是在本机解码播放的，帧率取决于手机端发出的编码帧率。"
                     + "现在是 $shown 帧，滑动会发涩。\n\n"
                     // 路径写全：只说到「设置」等于没指路，里面还有一级「显示设置」，
                     // 帧率在最底下的「帧率设置」里。
-                    + "到车机端的「设置 → 显示设置 → 帧率设置」里改成 60 帧，画面会顺很多。",
+                    + "到手机端的「设置 → 显示设置 → 帧率设置」里改成 60 帧，画面会顺很多。",
             arrayOf("不再提醒", "知道了"),
             arrayOf<Runnable?>(
                 Runnable {
@@ -4502,10 +4555,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 于是同一轮里点过「知道了」之后，重连就再也不提了，看起来像「只弹一次」。
         saidResWarn = false
         saidFpsWarn = false
-        // 观察窗口也跟着新一轮重来：上一轮的实测峰值属于上一轮的画面，不能拿来
+        // 观察状态也跟着新一轮重来：上一轮的实测峰值属于上一轮的画面，不能拿来
         // 证明这一轮够顺（换了档位正好要重新判）。
         fpsPeak = 0
-        fpsWindowEnd = 0L
+        fpsActiveSamples = 0
+        fpsObserveEnd = 0L
         fpsWarmUntil = 0L
         // 音频提示是「一旦收到成规模 PCM 就永久闭嘴」的语义，不按轮重置：
         // 它不是建议，是既成事实的通知（见 maybeWarnTunnelAudio）。
@@ -6094,12 +6148,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         private const val LOG_TICK_MS = 1000L
 
         /**
-         * 帧率提示的观察窗口（ms）：出画面后先看这么久，取实测峰值再下结论。
+         * 帧率观察的兜底上限（ms）：预热结束后最多等这么久，还攒不够「画面在动」的证据就放弃。
          *
-         * 3 秒足够让解码器从「刚起来」跑到满帧；再长就变成让用户等一个可能根本不来的
-         * 提示（30 帧档的用户多等 3 秒也能接受）。
+         * 判据已经不是固定窗口了（见 [maybeWarnFps]），正常情况下会一直等到有结论；
+         * 这个上限只为「用户连上之后一直不碰屏幕、画面全程静止」这一种情况准备 ——
+         * 那时什么都不该提示，但也不能每 500ms 一直空转下去。
          */
-        private const val FPS_WINDOW_MS = 3000L
+        private const val FPS_OBSERVE_MAX_MS = 120000L
 
         /**
          * 帧率提示的**预热期**（ms）：第一帧上屏后再等这么久才开始取样。

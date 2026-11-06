@@ -588,54 +588,78 @@ public final class SelfTest {
     /**
      * [28] 帧率提示的判据（{@link FpsHint}）。
      *
-     * 难点全在「什么才算检测到」，下面四种口径都留下过反例：
+     * 难点全在「什么才算检测到」，下面几种口径都留下过反例：
      * ```
      *   f in 1..59     → parseVideoFormat() 的 max(1, out[3]) 把「对端没报」兜成 1，
      *                    于是弹「投屏只有 1 帧」
      *   无条件弹一次    → 60 帧的对端每次连上都挨一次劝
      *   只认协商帧率    → 协商报 30、画面明明很顺也照弹（太苛刻）
-     *   实测峰值优先    → 现在的做法，本例就在盯这一条
+     *   只看固定窗口    → 刚连上画面是定住的（手机端发的是变率流，不动就不发帧），
+     *                    这段峰值必然低 → 明明不卡也提示
+     *   先证明画面在动  → 现在的做法：静止的那些采样点不算证据，攒够了才下结论
      * ```
-     * 现在的规矩：「出画面一小段时间内，只要有超过 30 帧的画面，就认为已经设置为 60 帧」——
-     * 峰值一旦高过 30，协商值说什么都不再提示；峰值不高才回头看协商值。
+     * 现在的规矩分两层：(1) 峰值高过 30 就认定 60 帧档，不提示；
+     * (2) 峰值不高时，必须先在「画面在动」的区间里攒够 ACTIVE_SAMPLES 个采样点，
+     * 才承认「这条流确实跑在这个帧率上」—— 证据不足返回 SKIP_STILL，让调用方继续等。
      */
     private static void testFpsHint() {
         final int NONE = 0;      // 一帧都没测到
         final int P_25 = 25;
         final int P_45 = 45;
+        // 「画面在动的证据」够不够：MOVED = 攒够了，STILL = 连上之后画面一直定住
+        final int MOVED = FpsHint.ACTIVE_SAMPLES;
+        final int STILL = 0;
 
         check("协商 60 帧 → 不提示",
-                FpsHint.decision(60, NONE) == FpsHint.SKIP_ENOUGH);
+                FpsHint.decision(60, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
         check("协商 120 帧 → 不提示",
-                FpsHint.decision(120, NONE) == FpsHint.SKIP_ENOUGH);
+                FpsHint.decision(120, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
         check("对端没报帧率（max(1,…) 兜成 1）→ 不提示",
-                FpsHint.decision(1, NONE) == FpsHint.SKIP_UNKNOWN);
-        check("还没协商（0）→ 不提示", FpsHint.decision(0, NONE) == FpsHint.SKIP_UNKNOWN);
-        check("负数不当数值看 → 不提示", FpsHint.decision(-1, NONE) == FpsHint.SKIP_UNKNOWN);
-        check("协商 30 帧 → 提示", FpsHint.decision(30, NONE) == FpsHint.WARN);
-        check("协商 20 帧 → 提示", FpsHint.decision(20, NONE) == FpsHint.WARN);
-        check("协商 59 帧也算不足 → 提示", FpsHint.decision(59, NONE) == FpsHint.WARN);
+                FpsHint.decision(1, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
+        check("还没协商（0）→ 不提示", FpsHint.decision(0, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
+        check("负数不当数值看 → 不提示", FpsHint.decision(-1, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
+        check("协商 30 帧 → 提示", FpsHint.decision(30, NONE, MOVED) == FpsHint.WARN);
+        check("协商 20 帧 → 提示", FpsHint.decision(20, NONE, MOVED) == FpsHint.WARN);
+        check("协商 59 帧也算不足 → 提示", FpsHint.decision(59, NONE, MOVED) == FpsHint.WARN);
 
         // ---- V79：实测峰值高过 30 帧就认定对端配的是 60 帧档
         check("协商 30 帧但实测峰 45 帧 → 不提示（放宽判据的核心）",
-                FpsHint.decision(30, P_45) == FpsHint.SKIP_MEASURED);
+                FpsHint.decision(30, P_45, MOVED) == FpsHint.SKIP_MEASURED);
         check("协商 20 帧但实测峰 45 帧 → 不提示",
-                FpsHint.decision(20, P_45) == FpsHint.SKIP_MEASURED);
+                FpsHint.decision(20, P_45, MOVED) == FpsHint.SKIP_MEASURED);
         check("协商没报（1）但实测峰 45 帧 → 不提示",
-                FpsHint.decision(1, P_45) == FpsHint.SKIP_MEASURED);
+                FpsHint.decision(1, P_45, MOVED) == FpsHint.SKIP_MEASURED);
         check("协商 30 帧、实测峰刚好 30 → 仍然提示（要「超过」30）",
-                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH) == FpsHint.WARN);
+                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH, MOVED) == FpsHint.WARN);
         check("协商 30 帧、实测峰 31 → 不提示（边界再上一格）",
-                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH + 1) == FpsHint.SKIP_MEASURED);
+                FpsHint.decision(30, FpsHint.MEASURED_ENOUGH + 1, MOVED) == FpsHint.SKIP_MEASURED);
         check("实测峰低于协商值不反向判（25 < 30 只是没测满，不等于卡）",
-                FpsHint.decision(30, P_25) == FpsHint.WARN);
+                FpsHint.decision(30, P_25, MOVED) == FpsHint.WARN);
         check("实测峰 0（静止画面一帧没测到）按不知道处理，看协商值",
-                FpsHint.decision(60, NONE) == FpsHint.SKIP_ENOUGH);
+                FpsHint.decision(60, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
 
-        check("四种结论都有说明文案",
+        // ---- V98：刚连上画面定住那几秒不能当「卡」的证据（手机端发的是变率流）
+        check("刚连上画面定住、协商 30 → 证据不足，先不提示",
+                FpsHint.decision(30, NONE, STILL) == FpsHint.SKIP_STILL);
+        check("静止时偶尔漏出 3 帧、协商 30 → 仍算证据不足",
+                FpsHint.decision(30, 3, STILL) == FpsHint.SKIP_STILL);
+        check("差一个采样点没攒够 → 还是等（25 帧的峰值不算数）",
+                FpsHint.decision(30, P_25, FpsHint.ACTIVE_SAMPLES - 1) == FpsHint.SKIP_STILL);
+        check("攒够了证据、峰值 25、协商 30 → 提示",
+                FpsHint.decision(30, P_25, MOVED) == FpsHint.WARN);
+        check("证据不足但峰值已经 45 → 立刻判 60 帧档，不用等",
+                FpsHint.decision(30, P_45, STILL) == FpsHint.SKIP_MEASURED);
+        check("协商 60 帧时不必等证据（本来就不提示）",
+                FpsHint.decision(60, NONE, STILL) == FpsHint.SKIP_ENOUGH);
+        check("只有「画面在动」那一段算证据：[8,30] 之内才算",
+                !FpsHint.isActive(7) && FpsHint.isActive(8)
+                        && FpsHint.isActive(30) && !FpsHint.isActive(31));
+
+        check("五种结论都有说明文案",
                 FpsHint.describe(FpsHint.SKIP_UNKNOWN).length() > 0
                         && FpsHint.describe(FpsHint.SKIP_ENOUGH).length() > 0
                         && FpsHint.describe(FpsHint.SKIP_MEASURED).length() > 0
+                        && FpsHint.describe(FpsHint.SKIP_STILL).length() > 0
                         && FpsHint.describe(FpsHint.WARN).length() > 0);
 
         // ---- V80：提示里那个数字要说清是 20 还是 30 帧（Car+ 有三档）
