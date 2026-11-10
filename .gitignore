@@ -21,3 +21,14 @@ keystore/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Android / 构建环境
+local.properties
+captures/
+.gradle/
+*.hprof
+
+# 合并残留与 Office 临时文件
+*.orig
+*.rej
+~$*

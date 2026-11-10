@@ -1,0 +1,91 @@
+name: 仓库守卫
+
+# 只跑不依赖 Android SDK / 70MB 工具链的检查。
+#
+# 编译与自测需要 `fetch-deps.sh` 拉下来的 libs/ 与 tools/kotlinc/（约 70MB，来自
+# Maven Central 与 JetBrains 的下载地址），把它们放进 CI 会让这个仓库的绿灯取决于
+# 三个外部地址是否还活着 —— 那种红灯没人会去修。编译验证留在本地跑：
+#   ./check.sh && ./build-test.sh
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 默认给只读，需要写权限的 job 自己解锁（见 GitHub 供应链加固建议）
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: 仓库卫生
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 禁止提交签名与密钥
+        run: |
+          set -e
+          bad=$(git ls-files | grep -iE '\.(jks|keystore|pem|key|p12)$|^\.env|credentials.*\.json|secrets.*\.json' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::这些文件绝对不能入库："
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK：没有签名文件或密钥被跟踪"
+
+      - name: 扫描硬编码凭据
+        run: |
+          set -e
+          # 排除 .github/：workflow 文件里就写着这些正则，否则它会扫到自己
+          hits=$(git grep -inE 'sk[-_]live|sk[-_]test|ghp_|gho_|github_pat_|xoxb-|xoxp-|AKIA[A-Z0-9]{16}|-----BEGIN (RSA |EC )?PRIVATE KEY|mongodb\+srv://|postgres(ql)?://[^@]+@' -- . ':!.github/' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::提交里出现疑似凭据，先移除再轮换："
+            echo "$hits"
+            exit 1
+          fi
+          echo "OK：没有硬编码凭据"
+
+      - name: 版本号与构建脚本一致
+        run: |
+          set -e
+          major=$(grep -E '^VMAJOR=' build.sh | cut -d= -f2)
+          minor=$(grep -E '^VMINOR=' build.sh | cut -d= -f2)
+          code=$(grep -E '^VCODE=' build.sh | cut -d= -f2)
+          base=$(grep -E '^VBASE=' build.sh | cut -d= -f2)
+          name="$major.$minor.$((code - base))"
+          # Ver.kt 里写的是给人看的版本名，必须和 build.sh 算出来的一致
+          grep -Fq "\"$name\"" app/src/main/kotlin/com/taksss/carlinkmonitor/Ver.kt \
+            || { echo "::error::Ver.kt 的版本名不是 $name（build.sh: VCODE=$code VBASE=$base）"; exit 1; }
+          echo "OK：VCODE=$code VBASE=$base → $name"
+
+      - name: 脚本行尾必须是 LF
+        run: |
+          set -e
+          # 看的是 git index 里的字节，不是工作区 —— CRLF 的 bash 脚本在 Linux
+          # 上直接报 bad interpreter，而这种问题在 Windows 本地看不出来
+          bad=$(git ls-files --eol '*.sh' | grep 'i/crlf' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::这些脚本以 CRLF 入库，转成 LF 再提交："
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK：脚本按 LF 入库"
+
+      - name: 文档相对链接可达
+        run: |
+          set -e
+          fail=0
+          for f in README.md CHANGELOG.md; do
+            [ -f "$f" ] || continue
+            # 只检查指向仓库内文件的相对链接；外链不在这里探活
+            while IFS= read -r p; do
+              case "$p" in http*|mailto:*|'') continue ;; esac
+              if [ ! -e "$p" ]; then
+                echo "::error file=$f::$p 不存在"
+                fail=1
+              fi
+            done <<< "$(grep -oE '\]\(([^)#]+)\)' "$f" | sed -E 's/^\]\(//; s/\)$//')"
+          done
+          exit $fail
