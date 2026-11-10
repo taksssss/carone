@@ -478,7 +478,7 @@ internal class CarlifeAudio(ctx: Context?) {
                 " -> it played, so no sound means volume/routing/car audio channel"
             else " -> the device consumed nothing, the problem is on the output side (exclusive "
                     + "access or routed to a dead device)"))
-        }, "cldbg-tone-check")
+        }, "carlinkmonitor-tone-check")
         t.isDaemon = true
         t.start()
     }
@@ -537,7 +537,7 @@ internal class CarlifeAudio(ctx: Context?) {
                     }
                 }
             }
-        }, "cldbg-tone")
+        }, "carlinkmonitor-tone")
         t.isDaemon = true
         t.start()
     }
@@ -772,7 +772,7 @@ internal class CarlifeAudio(ctx: Context?) {
                     return@Thread
                 }
             }
-        }, "cldbg-callwatch")
+        }, "carlinkmonitor-callwatch")
         t.isDaemon = true
         t.start()
         callWatch = t

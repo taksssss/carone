@@ -25,7 +25,15 @@ ANDROID_JAR="$SDK_WIN/platforms/android-36/android.jar"
 [ -f "$ANDROID_JAR" ] || ANDROID_JAR="$SDK_WIN/platforms/android-35/android.jar"
 # 签名密钥放在 keystore/ 而不是 build/：build/ 会被清掉，密钥跟着丢就等于换了签名，
 # 升级安装会失败（要先卸载旧版本）。这个目录不进版本库。
-KS="$ROOT_WIN/keystore/cldbg.jks"
+#
+# 文件名 / 别名 / 口令都跟着应用名走（carlinkmonitor）。这三样只是「怎么找到那把钥匙」，
+# **不影响证书本身** —— 证书 DN 才是签名的一部分，所以 DN 仍写 CN=CarLifeDbg：
+# 改它等于换一把新证书，已装的包就再也覆盖不上去（只能先卸载）。
+KS="$ROOT_WIN/keystore/carlinkmonitor.jks"
+# 改名前的文件名。别的机器上还留着旧名字时自动搬过来，免得重新生成一把新钥匙。
+KS_LEGACY="$ROOT_WIN/keystore/cldbg.jks"
+KS_ALIAS="carlinkmonitor"
+KS_PASS="carlinkmonitor"
 OUT="$ROOT_WIN/build/CarLinkMonitor.apk"
 PY="${PYTHON:-python}"
 
@@ -45,8 +53,8 @@ VMINOR=2
 # 0.2.0 定稿后的若干轮修补：**显示版本仍写 0.2.0，但每次出包都要 +1 VCODE**
 # （用户 2026-11-07 明确要求：说 0.3.0 之前名字不动，versionCode 可以变）。
 # 做法是把基准点一起抬 —— VNAME 只由 VCODE - VBASE 决定，两者同进同退。
-VBASE=142
-VCODE=142
+VBASE=143
+VCODE=143
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -205,17 +213,23 @@ PY
 
 echo "==> [6/6] 对齐/签名"
 mkdir -p "$ROOT/keystore"
+# 旧文件名还在（备份恢复、别的机器上没改名）就搬过来：重新生成一把等于换签名，
+# 已装的包就只能卸载重装了。
+if [ ! -f "$KS" ] && [ -f "$KS_LEGACY" ]; then
+  echo "    keystore/cldbg.jks 还在，改名为 carlinkmonitor.jks 后继续"
+  mv "$KS_LEGACY" "$KS"
+fi
 if [ ! -f "$KS" ]; then
   echo "    keystore/ 下没有密钥，生成一把（这之后的包都用它签名）"
   "$JDK_WIN/bin/keytool.exe" -genkeypair -v \
-    -keystore "$KS" -alias cldbg -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass carlifedbg -keypass carlifedbg \
+    -keystore "$KS" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" \
     -dname "CN=CarLifeDbg, OU=dev, O=ocar, L=NA, ST=NA, C=CN" >/dev/null 2>&1
 fi
 
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" sign \
-  --ks "$KS" --ks-key-alias cldbg --ks-pass pass:carlifedbg --key-pass pass:carlifedbg \
+  --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --min-sdk-version 33 --out "$OUT" "$ROOT_WIN/build/aligned.apk"
 
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" verify --print-certs "$OUT" | head -3

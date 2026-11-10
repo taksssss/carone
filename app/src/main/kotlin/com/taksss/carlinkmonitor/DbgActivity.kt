@@ -803,7 +803,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * 现在的办法是「先把日志落盘，再判断上次是不是活着出去的」：
      * ```
-     *   启动时留下 cldbg-running.marker，正常 onDestroy 时删掉
+     *   启动时留下 carlinkmonitor-running.marker，正常 onDestroy 时删掉
      *   下次启动发现 marker 还在 → 上次没走完 → 把落盘日志的最后几 KB 贴到面板最上面
      * ```
      * 落盘不再是「一次启动一个文件」，而是 `filesDir/logs/` 下
@@ -813,9 +813,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun attachLogSink() {
         try {
             val dir = logDir()
-            val marker = java.io.File(filesDir, "cldbg-running.marker")
+            val marker = java.io.File(filesDir, MARKER)
             runMarker = marker
-            val unclean = marker.exists()
+            // 改名前留下的 marker 也要认：不认的话，升级后第一次启动就漏报「上次是
+            // 被杀掉的」—— 而那恰好是升级后最想看的现场。认完顺手删掉旧的那份。
+            val legacyMarker = java.io.File(filesDir, LEGACY_MARKER)
+            val unclean = marker.exists() || legacyMarker.exists()
             migrateLegacyLog(dir)
             // 必须先读尾巴，再开新文件（开新文件之后「上一份」就定格了）
             val prev = AppLog.newestFile(dir)
@@ -830,6 +833,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             try {
                 java.io.FileOutputStream(marker, false).close()
+                legacyMarker.delete()
             } catch (ignored: Throwable) {
             }
         } catch (e: Throwable) {
@@ -841,13 +845,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun logDir(): java.io.File = java.io.File(filesDir, "logs")
 
     /**
-     * 早期只落一个 `cldbg-last.log`。升级后第一次启动把它搬进 `logs/` 当一条历史。
+     * 早期只落一个 `cldbg-last.log`（那时应用还叫 cldbg）。升级后第一次启动把它搬进
+     * `logs/` 当一条历史。
+     *
+     * **这个文件名故意不跟着改名**：[LEGACY_LOG] 存在的意义就是「找出改名前留下的
+     * 那个文件」，跟着改成 `carlinkmonitor-last.log` 就永远找不到它了。
      *
      * 不搬的话：那个文件永远不再更新（1MB 占着地方），而它恰恰是「上一次怎么死的」
      * 唯一现场 —— 正好是升级后第一次排查要看的东西。搬不动就删，别留半个别扭状态。
      */
     private fun migrateLegacyLog(dir: java.io.File) {
-        val old = java.io.File(filesDir, "cldbg-last.log")
+        val old = java.io.File(filesDir, LEGACY_LOG)
         if (!old.exists()) {
             return
         }
@@ -3657,7 +3665,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     refreshHome()
                 }
             }
-        }, "cldbg-stop")
+        }, "carlinkmonitor-stop")
         t.isDaemon = true
         t.start()
     }
@@ -4799,7 +4807,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
                 ui.postDelayed({ restartSession() }, 1500)
             }
-        }, "cldbg-reconnect")
+        }, "carlinkmonitor-reconnect")
         t.isDaemon = true
         t.start()
     }
@@ -4940,7 +4948,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             lk.disconnect("quit")
             ui.post { finishAndRemoveTask() }
-        }, "cldbg-quit")
+        }, "carlinkmonitor-quit")
         t.isDaemon = true
         t.start()
         // 兜底：断开那一段要等对端收尾，个别情况下能拖到一秒以上。
@@ -5737,7 +5745,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     hint("已导出：" + where)
                 }
             }
-        }, "cldbg-export")
+        }, "carlinkmonitor-export")
         t.isDaemon = true
         t.start()
     }
@@ -6501,6 +6509,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         private const val TAG = "DBG"
 
         /**
+         * 「上次没走完」的标记文件。
+         *
+         * 名字跟着应用名走（`carlinkmonitor`）。[LEGACY_MARKER] 是改名前的同名标记 ——
+         * 升级上来时它还躺在 filesDir 里，认它一次，认完删掉，之后只剩新的那份。
+         */
+        private const val MARKER = "carlinkmonitor-running.marker"
+        private const val LEGACY_MARKER = "cldbg-running.marker"
+
+        /** 改名前的单文件日志。只用来迁移，见 [migrateLegacyLog]。 */
+        private const val LEGACY_LOG = "cldbg-last.log"
+
+        /**
          * 「手动连接」到底要用户做什么 —— **全应用只此一份**（切换模式、找不到车联、
          * 首页状态、保活通知都用它，改一处就全改）。
          *
@@ -6542,7 +6562,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 } catch (e: Throwable) {
                     AppLog.w(TAG, "disconnect on exit failed: $e")
                 }
-            }, "cldbg-notify-exit").apply { isDaemon = true }.start()
+            }, "carlinkmonitor-notify-exit").apply { isDaemon = true }.start()
         }
 
         /**

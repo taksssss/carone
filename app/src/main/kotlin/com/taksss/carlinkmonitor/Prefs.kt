@@ -14,17 +14,16 @@ import android.content.SharedPreferences
  * 返回键会弹菜单、退出要多按一次），调试模式关闭（正式用不该看见 HUD 和那排按钮），
  * 方向**横屏**（车机屏基本都是横的），解码用本地（延迟最低、链路最短），
  * 分辨率提示开启（第一次该说清楚）。
-     *
-     * **所有写入一律 `commit()` 同步落盘，不用 `apply()`**：`apply()` 只同步改内存、
-     * 落盘扔给后台线程，用户改完设置**立刻**退出应用（返回桌面 / 划掉 Recent）时，
-     * 后台那次写可能还没发生进程就没了 —— 下次启动读到的还是旧值（表现就是
-     * 「退出去之前明明关掉了，再打开又变回默认」）。这些写入都发生在一次点击上，
-     * 量微不足道；同步等这一下换来「改完就一定在」，比异步那点吞吐值得多。
-     */
+ *
+ * **所有写入一律 `commit()` 同步落盘，不用 `apply()`**：`apply()` 只同步改内存、
+ * 落盘扔给后台线程，用户改完设置**立刻**退出应用（返回桌面 / 划掉 Recent）时，
+ * 后台那次写可能还没发生进程就没了 —— 下次启动读到的还是旧值（表现就是
+ * 「退出去之前明明关掉了，再打开又变回默认」）。这些写入都发生在一次点击上，
+ * 量微不足道；同步等这一下换来「改完就一定在」，比异步那点吞吐值得多。
+ */
 internal class Prefs(c: Context) {
 
-    private val sp: SharedPreferences =
-        c.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val sp: SharedPreferences = open(c)
 
     /** 打开应用就自动开始连：省掉「打开 → 再点一下」。默认关。 */
     fun autoConnect(): Boolean = sp.getBoolean("autoConnect", false)
@@ -336,23 +335,87 @@ internal class Prefs(c: Context) {
         const val SCALE_LONG_EDGE = EncodeSize.SCALE_LONG_EDGE
 
         /** 偏好文件名。全工程只此一份 —— [DbgApp] 也走这里，别再硬编码一遍。 */
-        const val FILE = "cldbg-prefs"
+        const val FILE = "carlinkmonitor-prefs"
+
+        /**
+         * 改名前（应用还叫 cldbg 的那几版）用的偏好文件名。
+         *
+         * 只在 [open] 的迁移里读一次，之后不再写。保留这个常量是为了让老用户的设置
+         * 跟着搬过来 —— 只改 [FILE] 不做迁移的话，升级后所有选项会回到默认值。
+         */
+        private const val LEGACY_FILE = "cldbg-prefs"
+
+        /** 迁移只做一次（每次构造 [Prefs] 都跑一遍就是白读两次 XML）。 */
+        @Volatile
+        private var migrated = false
+
+        /**
+         * 打开偏好文件；第一次打开时把老文件名里的设置搬过来。
+         *
+         * 判据是「新文件里一条都没有」而不是「新文件不存在」：SharedPreferences 的
+         * 文件是异步落盘的，拿文件是否存在判断会漏。搬完清空旧文件，避免下次再搬。
+         */
+        private fun open(c: Context): SharedPreferences {
+            migrateLegacy(c.applicationContext)
+            return c.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        }
+
+        private fun migrateLegacy(app: Context) {
+            if (migrated) {
+                return
+            }
+            migrated = true
+            try {
+                val fresh = app.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+                if (fresh.all.isNotEmpty()) {
+                    return                      // 新文件已经有数据：不覆盖用户后来的改动
+                }
+                val legacy = app.getSharedPreferences(LEGACY_FILE, Context.MODE_PRIVATE)
+                val all = legacy.all
+                if (all.isEmpty()) {
+                    return
+                }
+                val ed = fresh.edit()
+                for ((k, v) in all) {
+                    when (v) {
+                        is String -> ed.putString(k, v)
+                        is Int -> ed.putInt(k, v)
+                        is Long -> ed.putLong(k, v)
+                        is Float -> ed.putFloat(k, v)
+                        is Boolean -> ed.putBoolean(k, v)
+                        is Set<*> -> ed.putStringSet(k, v.map { it.toString() }.toSet())
+                        else -> Unit         // 未知类型丢掉：留着也只会在新文件里变成怪东西
+                    }
+                }
+                ed.commit()
+                legacy.edit().clear().commit()
+                AppLog.i("DBG", "Preferences migrated from the old file name (" + LEGACY_FILE
+                        + " -> " + FILE + ", " + all.size + " keys)")
+            } catch (ignored: Throwable) {
+                // 迁移失败不影响使用（只是回到默认设置），不能把启动流程带崩
+            }
+        }
 
         /**
          * 不建 [Prefs] 实例读一次调试开关（[DbgApp] 用）。
          *
          * 为什么要有这个静态入口：Application.onCreate 是进程内最早能读偏好的时机，
          * 那时还没有 Context 语义上的 Activity。以前 [DbgApp] 自己
-         * `getSharedPreferences("cldbg-prefs", ...)` 硬编码文件名 —— 一旦哪边改了名，
+         * `getSharedPreferences(<文件名>, ...)` 硬编码文件名 —— 一旦哪边改了名，
          * 两边读的就是不同文件，进程重启后调试模式看起来「自己关了」，而
          * [DbgActivity.boot] 里那次校准读的还是对的，现象会变成「时好时坏」。
          * 抽出来只有一个真相来源。
+         *
+         * 这里也要触发一次 [migrateLegacy]：这条入口比任何 [Prefs] 实例都早，
+         * 不迁移的话 Application 读到的是空的新文件，调试开关会「升级后自己关掉」。
          */
         @JvmStatic
-        fun debugOf(c: Context): Boolean =
-            c.applicationContext
+        fun debugOf(c: Context): Boolean {
+            migrateLegacy(c.applicationContext)
+            return c.applicationContext
                 .getSharedPreferences(FILE, Context.MODE_PRIVATE)
                 .getBoolean("debug", false)
+        }
 
         @JvmStatic
         fun orientationName(v: Int): String =
