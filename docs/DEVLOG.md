@@ -13090,3 +13090,69 @@ I/DBG: Frame-rate hint: negotiated 30 fps (measured peak 28 fps over 6 active sa
 真机验收：连上后滑动五六秒，帧率低的话**七八秒内**就该弹出来（原来是二十多秒），
 标题固定是「投屏帧率偏低」；首页「屏 幕」组只剩「投屏画面 / 屏幕方向」两行，
 「投屏画面」的值只写 `1920×880` 这样的尺寸、不带比例和后缀，改档当场变。
+
+---
+
+## 第 137 章 把 `cldbg` 这个旧名字收干净
+
+### 137.1 残留清单
+
+应用早就叫 carlinkmonitor 了（包名 `com.taksss.carlinkmonitor`），但 `cldbg` / `carlifedbg`
+还散在四个层次里，用户每次看崩溃报告、翻进程列表都会撞见：
+
+```
+   源码   8 个线程名（cldbg-stop / cldbg-callwatch / cldbg-export …）
+   磁盘   cldbg-prefs（偏好文件）、cldbg-running.marker（崩溃标记）、cldbg-last.log（旧日志）
+   签名   keystore/cldbg.jks、alias=cldbg、口令 carlifedbg、DN 里的 CN=CarLifeDbg
+   文档   README 的签名说明、CLAUDE.md 的线程命名约定
+```
+
+### 137.2 分三类处理，因为代价完全不同
+
+**① 纯命名 —— 全改。**
+八个线程名换前缀 `carlinkmonitor-`。日志本身不写线程名（只出现在崩溃报告与调试器里），
+所以对日志体积没有影响。
+
+**② 磁盘文件名 —— 改名，但必须迁移。**
+这三个名字都是**已经写在用户机器上**的：
+
+| 旧名 | 直接改名会怎样 | 处理 |
+|---|---|---|
+| `cldbg-prefs` | 老用户的连接模式、尺寸档、音量**全部回到默认** | 新文件为空时把旧文件整份搬过来，再清空旧的 |
+| `cldbg-running.marker` | 升级后第一次启动**漏报「上次是被杀掉的」** | 两个名字都认，认完删掉旧的那份 |
+| `cldbg-last.log` | —— | **故意不改**：它存在的意义就是找出改名前的那个文件 |
+
+`Prefs.migrateLegacy()` 的判据是「新文件里一条都没有」，不是「新文件不存在」——
+SharedPreferences 的 XML 是异步落盘的，拿文件存在性判断会漏。`Prefs.debugOf()` 那条
+静态入口也要触发一次迁移：它比任何 `Prefs` 实例都早，不迁移的话 `Application` 读到空文件，
+表现是「升级后调试开关自己关了」。
+
+**③ 签名 —— 改文件名 / 别名 / 口令，绝不碰 DN。**
+
+```
+   keystore/cldbg.jks        → keystore/carlinkmonitor.jks    （纯改名）
+   -alias cldbg              → -alias carlinkmonitor           （keytool -changealias）
+   -storepass carlifedbg     → -storepass carlinkmonitor       （keytool -storepasswd）
+   -dname "CN=CarLifeDbg…"   → 原样保留
+```
+
+前三样只是「怎么找到那把钥匙」，**证书本身没变**，所以已经装着的包照样能覆盖安装 ——
+出包后 `apksigner --print-certs` 依旧是 `bc748e46…`，验证过。DN 是证书的内容，
+改它等于换一把新证书，所有已装用户都必须先卸载，这一条不能为了「名字好看」去动。
+
+`build.sh` 里另加了兜底：`keystore/cldbg.jks` 还在（备份恢复、别的机器没改名）就自动
+`mv` 成新名字 —— 否则脚本发现新名字不存在，会**重新生成一把密钥**，等于悄悄换了签名。
+
+### 137.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**，OK |
+| `build-test.sh` | **438 通过 / 0 失败** |
+| dex 抽查 | `carlinkmonitor-prefs` / `carlinkmonitor-running.marker` / `carlinkmonitor-callwatch` 就位 |
+| 迁移常量 | `cldbg-prefs` / `cldbg-running.marker` / `cldbg-last.log` 仍在（就是用来找旧文件的） |
+| 签名 | `bc748e46…` **未变**，可直接覆盖安装 |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,393,987 字节） |
+
+升级后第一次启动，日志里应出现一行 `Preferences migrated from the old file name`，
+设置项（连接模式、尺寸档、音量、调试开关）都还在原位。

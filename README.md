@@ -128,7 +128,7 @@ export ANDROID_SDK_ROOT="D:/Android/Sdk"
 export PYTHON=python
 ```
 
-**签名**：`build.sh` 首次运行会在 `keystore/cldbg.jks` 生成密钥（该目录不进版本库）。
+**签名**：`build.sh` 首次运行会在 `keystore/carlinkmonitor.jks` 生成密钥（该目录不进版本库）。
 要沿用已有签名，把原来的 jks 放到这个位置即可 —— Android 不认换过签名的包，
 覆盖安装会失败，只能先卸载旧版（版本号相同也会失败）。**这个文件请自行备份**，
 它不在版本库里，删了就只能换签名。
