@@ -13,7 +13,6 @@ import android.graphics.RenderNode
 import android.graphics.Shader
 import android.os.SystemClock
 import android.view.View
-import android.view.ViewGroup
 import kotlin.math.max
 import kotlin.math.min
 
@@ -24,53 +23,33 @@ import kotlin.math.min
  * 显示列表，挂一个 [RenderEffect] 的模糊上去，画的时候裁成胶囊。整条链路都在 GPU：
  *
  * ```
- *   beginRecording() → 把视野里的页面画进来 → endRecording() → setRenderEffect(模糊 + 饱和)
- *   画的时候：clipPath(胶囊) → drawRenderNode(node) → 盖一层 tint → 描边
+ *   beginRecording() → 把背景那份显示列表整块平移进来 → endRecording()
+ *   → setRenderEffect(模糊 + 饱和) → 画的时候 clipPath(胶囊) + drawRenderNode + tint + 描边
  * ```
  *
- * 三个关键点在「录进去的是什么」：
+ * ## 三个关键点
  *
- * 1. **录的是引用，不是像素**。`page.draw(canvas)` 走的是 View 树的硬件路径，录进
- *    显示列表的是各个子 View 的 RenderNode **引用**（不是一个位图）。所以背板内容
- *    一变（列表滚动、文字刷新、切页），这张显示列表不用重录，画的时候自然是新的。
+ * 1. **录的是别人录好的引用，不是自己算出来的坐标**。背景由 [BackdropBox] 录 —— 那一层
+ *    让**框架自己**把子视图画进显示列表，滚动/翻页/背景补偿全按框架的规矩来。这里只做
+ *    一次「整块平移」，平移量 = 背景容器与本 View 的窗口位置差，是个**常量**：滚动、
+ *    翻页都不会让它变。
+ *
+ *    0.2.0 前两版是自己 `page.draw(canvas)` 再手工 `translate(-scrollX, -scrollY)` ——
+ *    那是把框架的绘制流程重写了一遍，只要有一个量算偏（或者算的时刻和框架画的时刻差一帧），
+ *    磨砂里的内容就跟底下对不上；**滚得越快，偏得越多**，表现出来就是底栏上/下缘冒出
+ *    一条白条 / 黑条。
  * 2. **模糊每帧现算**。`RenderEffect` 挂在节点上，每次绘制都重新作用于当前内容 ——
  *    滚动时磨砂是跟手的，没有「抓一次用 400ms」那种滞后感。
  * 3. **本 View 比胶囊大一圈**（[padPx]）。模糊在取样够不到真实像素时会往边缘拉色
  *    （CLAMP），落在胶囊边上就是一圈发暗的光晕；所以录的范围往外扩 [padPx]，画的时候
  *    再裁回胶囊 —— 边上用的是真实内容，不会有光圈。
- *
- * ## 坐标必须自己算，一处都不能省
- *
- * 两版都在这里翻过车，结论记死：
- *
- * ```
- * ① 翻页容器的 scrollX 要自己减
- *    bd.draw(c) 走的是单参数 draw(Canvas) —— 它不施加视图自己的滚动
- *    （AOSP 里子视图的滚动是父容器在 translate(mLeft - sx, mTop - sy) 那一步施加的，
- *     `sx/sy` 就是子视图自身的 mScrollX/mScrollY）。所以直接画一个 View，看到的永远是
- *    它「滚到 0」的样子：第一版因此三页都只映出首页。
- * ② 页面自己的 scrollX/scrollY 也要自己减
- *    三个页面都是 ScrollView。由①同理，直接 draw 它们会丢掉各自的滚动量 ——
- *    页面往下滑过之后，磨砂里映的还是没滑的那一版，看着就是「跟底下对不上」。
- * ③ 只画「与视野相交」的页，而且可以不止一页
- *    拖动到一半时屏幕上同时看得到两页。只画占多数的那一页，磨砂在分界处会映错内容。
- * ```
- *
- * 所以录制时的变换是「整页坐标系对齐到屏幕」再逐页摆位：
- *
- * ```
- *   translate(pager 在窗口的位置 - 本 View 在窗口的位置 - pager.scrollX/Y)
- *   每页再 translate(child.left - child.scrollX, child.top - child.scrollY)
- * ```
- *
- * 剩下唯一需要重录的情况就是**几何变了**（滚动、翻页、换尺寸、页面内部滚动）：子 View
- * 的位置是录进显示列表那一刻定下来的。判据见 [buildKey] —— 直接把「位置 + 各页滚动量」
- * 拼成一组整数逐帧比，不依赖任何回调是否送达（前两版都栽在回调上）。
  */
 internal class Frosted(c: Context) : View(c) {
 
-    /** 要模糊的那块背景（三页的翻页容器）。 */
-    var backdrop: View? = null
+    /**
+     * 要模糊的那块背景（[BackdropBox]）。设进来之后，任何滚动/布局变化都只需重画本 View。
+     */
+    var source: BackdropBox? = null
         set(v) {
             if (field === v) {
                 return
@@ -82,9 +61,10 @@ internal class Frosted(c: Context) : View(c) {
             }
             v?.addOnLayoutChangeListener(layoutWatch)
             v?.viewTreeObserver?.let { vt ->
-                // 滚动（翻页、页面内竖滚）与重布局都要重录。这两个监听只是「早点叫醒」
-                // 本 View 重画：真正判「要不要重录」的是 [buildKey] 的逐项比对，
-                // 少收到一次回调也只是晚一帧，不会长期错位。
+                // 滚动（翻页、页面内竖滚）与重布局都要重画：内容本身由框架重建（显示列表
+                // 里存的是引用），这里只要保证本 View 出现在这一帧的绘制里。
+                // 重录一遍显示列表也就几个 op，顺手做掉 —— 万一某些 ROM 的引用不是实时
+                // 生效，也不会停在旧画面上。
                 vt.addOnScrollChangedListener { markDirty() }
                 vt.addOnGlobalLayoutListener { markDirty() }
             }
@@ -130,21 +110,12 @@ internal class Frosted(c: Context) : View(c) {
     private var tintH = -1f
     private var tintColor = 0
 
-    /** 需要重录：几何变了 / 尺寸变了 / 刚设进来。 */
+    /** 需要重录：背景换了 / 本 View 挪了 / 尺寸变了。 */
     private var dirty = true
 
     /** 录过至少一次，才敢直接画节点。 */
     private var recorded = false
     private var effectRadius = -1f
-
-    /** 当前这一帧的「几何指纹」，以及上一次录进去的那一份。 */
-    private var keyBuf = IntArray(24)
-    private var keyLen = 0
-    private var recKey = IntArray(24)
-    private var recKeyLen = -1
-
-    /** 上次报过哪几页（只在可见页集合变化时打一行日志）。 */
-    private var loggedPages = ""
 
     /**
      * 录坏了几次、什么时候可以再试。
@@ -155,6 +126,9 @@ internal class Frosted(c: Context) : View(c) {
      */
     private var fails = 0
     private var retryAt = 0L
+
+    /** 只在第一次录成功时打一行日志。 */
+    private var logged = false
 
     private val layoutWatch = OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> markDirty() }
 
@@ -171,7 +145,7 @@ internal class Frosted(c: Context) : View(c) {
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        backdrop?.removeOnLayoutChangeListener(layoutWatch)
+        source?.removeOnLayoutChangeListener(layoutWatch)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -179,13 +153,12 @@ internal class Frosted(c: Context) : View(c) {
         if (rr.width() <= 1f || rr.height() <= 1f) {
             return
         }
-        val bd = backdrop
+        val src = source
         val now = SystemClock.uptimeMillis()
-        if (bd != null && canvas.isHardwareAccelerated && now >= retryAt) {
+        if (src != null && canvas.isHardwareAccelerated && now >= retryAt) {
             syncEffect()
-            buildKey(bd)
-            if (dirty || !sameKey()) {
-                record(bd)
+            if (dirty || !recorded) {
+                record(src)
             }
             if (recorded && drawBlur(canvas, rr)) {
                 drawBorder(canvas, rr)
@@ -304,153 +277,47 @@ internal class Frosted(c: Context) : View(c) {
         }
     }
 
-    // ------------------------------------------------------------ 几何指纹
-
-    private fun addKey(v: Int) {
-        if (keyLen >= keyBuf.size) {
-            keyBuf = keyBuf.copyOf(keyBuf.size * 2)
-        }
-        keyBuf[keyLen++] = v
-    }
-
-    /**
-     * 把「录进去时用到的每一个几何量」拼成一组整数。
-     *
-     * 逐帧比，不依赖回调：前两版分别栽在「换页没触发重录」和「滚动没触发重录」上，
-     * 而这两个信号都不保证送达（换页是平移、页面内竖滚是子视图自己滚）。
-     * 只要这里多算一项、[record] 里就照着用同一项，两边不会走偏。
-     */
-    private fun buildKey(bd: View) {
-        keyLen = 0
-        getLocationInWindow(me)
-        bd.getLocationInWindow(there)
-        addKey(there[0] - me[0])
-        addKey(there[1] - me[1])
-        addKey(bd.scrollX)
-        addKey(bd.scrollY)
-        addKey(width)
-        addKey(height)
-        val pg = bd as? ViewGroup ?: return
-        for (i in 0 until pg.childCount) {
-            val ch = pg.getChildAt(i)
-            if (ch.visibility != View.VISIBLE) {
-                continue
-            }
-            addKey(i)
-            addKey(ch.left)
-            addKey(ch.top)
-            addKey(ch.scrollX)
-            addKey(ch.scrollY)
-            addKey(ch.width)
-            addKey(ch.height)
-        }
-    }
-
-    private fun sameKey(): Boolean {
-        if (recKeyLen != keyLen) {
-            return false
-        }
-        for (i in 0 until keyLen) {
-            if (recKey[i] != keyBuf[i]) {
-                return false
-            }
-        }
-        return true
-    }
-
-    private fun saveKey() {
-        if (recKey.size < keyLen) {
-            recKey = IntArray(keyBuf.size)
-        }
-        System.arraycopy(keyBuf, 0, recKey, 0, keyLen)
-        recKeyLen = keyLen
-    }
-
     // ------------------------------------------------------------ 录制
 
     /**
-     * 重录显示列表。
+     * 重录本 View 的显示列表：**只做一次整块平移，把背景那份显示列表搬进来**。
      *
-     * 三步都不能省，见类注释「坐标必须自己算」：
-     * ① 减翻页容器的 scroll → 把当前视野搬到原点；
-     * ② 只画与视野相交的页（拖动中断时是两页），每页按 `left - scrollX` 摆；
-     * ③ 页自己的滚动量也减掉 —— `draw(Canvas)` 不管这个，上一版就是漏了这一步，
-     *    页面滑过之后磨砂映的还是没滑的那一版。
+     * 平移量是「背景容器的窗口位置 − 本 View 的窗口位置」，滚动/翻页都不会让它变 ——
+     * 这正是这一版和上一版的根本区别：上一版要把每页自身的滚动量也减掉，减的时刻只要
+     * 跟框架画那一帧差一点点，磨砂就跟底下错位。
      */
-    private fun record(bd: View) {
+    private fun record(src: BackdropBox) {
         getLocationInWindow(me)
-        bd.getLocationInWindow(there)
-        val dx = there[0] - me[0] - bd.scrollX
-        val dy = there[1] - me[1] - bd.scrollY
+        src.getLocationInWindow(there)
+        val dx = there[0] - me[0]
+        val dy = there[1] - me[1]
         try {
             node.setPosition(0, 0, width, height)
             val c = node.beginRecording()
             try {
-                // 录制范围收到背板这一块：背板只有胶囊那么大，整页画进显示列表不但白录，
-                // 模糊（作用于整个节点位图）也会跟着变贵。
+                // 录制范围收到背板这一块：模糊（作用于整个节点位图）不跟着整页变贵
                 c.clipRect(0f, 0f, width.toFloat(), height.toFloat())
                 c.translate(dx.toFloat(), dy.toFloat())
-                val pg = bd as? ViewGroup
-                if (pg == null) {
-                    bd.draw(c)
-                } else {
-                    val shown = StringBuilder()
-                    val left = bd.scrollX
-                    val right = left + bd.width
-                    for (i in 0 until pg.childCount) {
-                        val ch = pg.getChildAt(i)
-                        if (ch.visibility != View.VISIBLE || ch.right <= left || ch.left >= right) {
-                            continue
-                        }
-                        val save = c.save()
-                        c.translate(
-                            (ch.left - ch.scrollX).toFloat(),
-                            (ch.top - ch.scrollY).toFloat()
-                        )
-                        ch.draw(c)
-                        c.restoreToCount(save)
-                        if (shown.isNotEmpty()) {
-                            shown.append(',')
-                        }
-                        shown.append(i)
-                    }
-                    if (shown.toString() != loggedPages) {
-                        loggedPages = shown.toString()
-                        AppLog.i(
-                            "NAV", "Frosted: recording page(s) " + loggedPages + " of "
-                                    + pg.childCount + " (scrollX=" + bd.scrollX
-                                    + ", page scroll=" + pageScroll(pg, left, right) + ")"
-                        )
-                    }
-                }
+                c.drawRenderNode(src.contentNode)
             } finally {
                 // 无论成功失败都要收尾：节点停在「录制中」会让后面所有绘制崩掉
                 node.endRecording()
             }
-            saveKey()
             recorded = true
             dirty = false
             fails = 0
             retryAt = 0L
+            if (!logged) {
+                logged = true
+                // 一行就够：以后再有「磨砂跟底下的内容对不上」，先看这两个数是不是常量。
+                AppLog.i(
+                    "NAV", "Frosted: live blur from BackdropBox (dx=" + dx + ", dy=" + dy
+                            + ", pad=" + padPx + "px, blur=" + blurDp + "dp)"
+                )
+            }
         } catch (t: Throwable) {
             onFail("record", t)
         }
-    }
-
-    /** 日志用：把视野里那几页各自的竖滚量拼成 `i:scrollY`。 */
-    private fun pageScroll(pg: ViewGroup, left: Int, right: Int): String {
-        val sb = StringBuilder()
-        for (i in 0 until pg.childCount) {
-            val ch = pg.getChildAt(i)
-            if (ch.visibility != View.VISIBLE || ch.right <= left || ch.left >= right) {
-                continue
-            }
-            if (sb.isNotEmpty()) {
-                sb.append(',')
-            }
-            sb.append(i).append(':').append(ch.scrollY)
-        }
-        return sb.toString()
     }
 
     /** 失败：退避重试，不永久放弃（偶发一次异常不该让磨砂整场消失）。 */

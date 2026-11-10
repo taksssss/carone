@@ -69,6 +69,19 @@ internal class M3Icon(
         const val COOLAPK = 6
 
         /**
+         * 上下双箭头（Material Symbols 的 `unfold_more`）—— 列表行尾的**选择符**。
+         *
+         * 和 `›` 是两个意思，别混：
+         * ```
+         *   ›            点进去是另一页（运行日志、链接……）
+         *   上下双箭头    点开就地弹出候选（连接模式、主题、解码方式、分辨率……）
+         * ```
+         * 参照 ColorOS 的无线设置：「安全性   WPA2-Personal  ⌃⌄」—— 值右边那对箭头
+         * 直接把「这一行能上下选」写在脸上，比一个右尖括号准确得多。
+         */
+        const val UNFOLD = 7
+
+        /**
          * 三枚社交图标的 pathData —— 取自 Arcticons（CC BY-SA 4.0），
          * 48 网格离线转成 24 网格、圆弧拆成三次贝塞尔（转换脚本 build/arcflat.py，
          * 径向偏差 < 0.003）。原路径里的 A/a 圆弧解析器不支持，
@@ -146,6 +159,7 @@ internal class M3Icon(
             TUNE -> drawTune(canvas)
             INFO -> drawInfo(canvas)
             LOG -> drawLog(canvas)
+            UNFOLD -> drawUnfold(canvas)
             DOUYIN -> drawSocial(canvas, douyinPath)
             XIAOHONGSHU -> drawSocial(canvas, xhsPath)
             COOLAPK -> drawSocial(canvas, coolapkPath)
@@ -241,8 +255,28 @@ internal class M3Icon(
         }
     }
 
-    // ------------------------------------------------------------ 社交图标（Arcticons 统一集）
+    /**
+     * 上下双箭头 —— 列表行尾的「点开可上下选」。
+     *
+     * 造型照 Material Symbols 的 `unfold_more`：两个朝外的 V 形，中间留一道空隙。
+     * 只描边不填充 —— 行里的值本来就是细一档的灰字，配一个实心三角会抢戏；
+     * ColorOS 那套无线设置里也是细线箭头。
+     *
+     * 笔宽固定 1.6（不跟 [selected] 走）：选择符不是底栏图标，没有选中态。
+     */
+    private fun drawUnfold(canvas: Canvas) {
+        stroke.strokeWidth = 1.6f
+        p.reset()
+        p.moveTo(7.4f, 9.8f)
+        p.lineTo(12f, 5.4f)
+        p.lineTo(16.6f, 9.8f)
+        p.moveTo(7.4f, 14.2f)
+        p.lineTo(12f, 18.6f)
+        p.lineTo(16.6f, 14.2f)
+        canvas.drawPath(p, stroke)
+    }
 
+    // ------------------------------------------------------------ 社交图标（Arcticons 统一集）
     /**
      * 三家社交平台共用的一套线描图标（Arcticons 开源图标集）。
      *

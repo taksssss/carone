@@ -34,7 +34,7 @@ import android.widget.TextView
  * 页头（标题 + 副标题）与设置 / 关于两页同一套规格，见 [Ui.pageHeader]；
  * 底部留 120dp 给底栏（[Ui.navigationBar]）—— 它是盖在页面上的，不留会被压住。
  *
- * 构造函数收下 [Prefs]，**行按真实值构建**（自动连接 / 屏幕方向 / 画面适配）。
+ * 构造函数收下 [Prefs]，**行按真实值构建**（自动连接 / 屏幕方向）。
  * 若先写死默认值再靠 `refresh()` 改，开屏会先闪一帧默认状态。
  */
 internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : ScrollView(c) {
@@ -45,8 +45,6 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         /** @param anchor 触发的那一行：下拉框贴着它显示 */
         fun onPickOrientation(anchor: View)
-
-        fun onPickFit(anchor: View)
 
         /** 点「投屏画面」那一行：选编码尺寸 —— 屏幕分辨率 / 缩放分辨率 / 随车联设置。 */
         fun onPickResolution(anchor: View)
@@ -60,9 +58,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val stateDetail: TextView
     private val primary: TextView
     private val orientRow: Ui.Row
-    private val fitRow: Ui.Row
     private val castResRow: Ui.Row
-    private val screenResRow: Ui.Row
     private val autoRow: Ui.Row
     private val notice: TextView
 
@@ -81,7 +77,6 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private var lastAction: String? = null
     private var lastNotice: String? = null
     private var lastCastRes: String? = null
-    private var lastScreenRes: String? = null
     private var lastTone = -1
     private var lastEnabled = false
     private var lastSegs = -1
@@ -89,6 +84,11 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     init {
         background = Ui.pageBg(c)
         isFillViewport = true
+        // 越界效果就用系统自带的 Stretch Overscroll（Android 12+）：拖到顶/底时整页被
+        // 拉伸一点点，松手自己弹回，不做任何自定义动画、也不震动。
+        // 页面自己铺了页面底色、根容器也是同一个颜色，所以拉出来那点缝隙看到的还是
+        // 页面底色，不会像早期版本那样露一条白条/黑条（见第 121 章）。
+        overScrollMode = OVER_SCROLL_ALWAYS
         isVerticalScrollBarEnabled = false
         clipToPadding = false
         // Android 15+ 强制 edge-to-edge：状态栏/导航栏那几条 inset 只能由内容自己让开
@@ -203,7 +203,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         Ui.section(body, c, "连 接")
         val conn = Ui.card(c)
         // 默认关：一打开就自动连，返回键会弹菜单、退出要多按一次，很多人当成「卡住了」
-        // 名字里不带「自动连接」四个字：设置页有一项叫「连接模式 / 自动连接」，
+        // 名字里不带「自动连接」四个字：设置页有一项叫「连接模式 / OPPO、一加、真我」，
         // 那是「怎么连」，这一开关只管「打开应用要不要马上连」，两个词撞在一起容易看混。
         autoRow = Ui.switchRow(c, "打开应用即连接", null, p.autoConnect()) { _, checked ->
             if (!binding) {
@@ -218,35 +218,28 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         // ---------------------------------------------- 屏幕信息（分辨率）
         Ui.section(body, c, "屏 幕")
         val res = Ui.card(c)
-        // 两行都是「本机视角」：上面是 CarLife 送过来的那块画面，下面是这台手机自己的屏。
-        // 不再写「车机屏」—— 我们扮演的是车机侧，屏幕却是手机的，那个名字只会让人算错比例。
         // 「投屏画面」这一行**可点**：点开选「屏幕分辨率 / 缩放分辨率 / 随车联设置」。
         //
-        // 这个选择决定的是「向 Car+ 声明哪个编码尺寸」，落点就是这块画面本身，
-        // 所以挂在「投屏画面」下面而不是「手机屏幕」下面。它同时解决
-        // 「改了 Car+ 分辨率之后切不回来」：
-        // 记忆一旦学成，能清掉它的入口只剩长按重连 / 换方向两个看不见的动作，
-        // 而这一行是常态可见的。
-        castResRow = Ui.row(c, "投屏画面", null, "—", true) { v -> a.onPickResolution(v) }
+        // 这个选择决定的是「向 Car+ 声明哪个编码尺寸」，落点就是这块画面本身。
+        // 它同时解决「改了 Car+ 分辨率之后切不回来」：记忆一旦学成，能清掉它的入口
+        // 只剩长按重连 / 换方向两个看不见的动作，而这一行是常态可见的。
+        //
+        // 曾经下面还有一行「手机屏幕」（本机屏多大）。删掉的原因：本机屏尺寸是**常量**，
+        // 永远不变，而「投屏画面」里选「屏幕分辨率（1264×2780）」时已经把这个数字写在
+        // 选项里了 —— 同一页重复一次，只是多一行要读的字，还容易被当成「投屏现在这么大」。
+        castResRow = Ui.row(c, "投屏画面", null, "—", true, picker = true) { v -> a.onPickResolution(v) }
         // 这一行是「可点进去改」的，值用强调色（参考应用里那种蓝色取值）
         castResRow.value?.setTextColor(Ui.PRIMARY)
-        screenResRow = Ui.row(c, "手机屏幕", null, "—", false, click = null)
         res.addView(castResRow.view)
+        // 屏幕方向跟着屏幕信息放在一组：它决定的是「报给对端的宽高按哪个方向算」，
+        // 和上面那行讲的是同一件事（这块画面多大、朝哪儿）。原来单独占一组「投 屏」，
+        // 而那一组只剩它和画面适配两行，画面适配又搬去设置页了，空着一组没有意义。
+        orientRow = Ui.row(c, "屏幕方向", null, Prefs.orientationName(p.orientation()), true, picker = true) { v -> a.onPickOrientation(v) }
         Ui.divider(res, c)
-        res.addView(screenResRow.view)
+        res.addView(orientRow.view)
         val rlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         rlp.topMargin = Ui.dp(c, 2f)
         body.addView(res, rlp)
-
-        // ---------------------------------------------- 投屏
-        Ui.section(body, c, "投 屏")
-        val cast = Ui.card(c)
-        orientRow = Ui.row(c, "屏幕方向", null, Prefs.orientationName(p.orientation()), true) { v -> a.onPickOrientation(v) }
-        fitRow = Ui.row(c, "画面适配", null, Prefs.fitName(p.fit()), true) { v -> a.onPickFit(v) }
-        cast.addView(orientRow.view)
-        Ui.divider(cast, c)
-        cast.addView(fitRow.view)
-        body.addView(cast, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
 
         // 首页底部不放「打开运行日志」按钮：首页是「连不连得上」这一件事的地方，
         // 日志属于排障，排障入口在设置页的「调试」分组里（那里还有一个开关要开）。
@@ -311,26 +304,22 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     }
 
     /**
-     * 屏幕信息两行：投屏画面 / 手机屏幕。
+     * 「投屏画面」那一行的值。
      *
-     * 没连着的时候「投屏画面」显示上一次连接时的大小（由 Activity 拼成
-     * `1920×1080 · 16:9 · 上次`），不是「—」—— 一个空横杠什么都说明不了。
+     * 没连着时显示按当前设置会用的尺寸（由 Activity 拼成 `1920×880`），不是「—」——
+     * 一个空横杠什么都说明不了，而且改档之后必须立刻能看见。
      *
-     * **两行的值一律用行默认的 DIM 灰**，不单独提亮：把「非上次」的值
-     * setTextColor 成 TEXT 会比别的行亮一档，而字重本来就是全站一致的，
-     * 差的只是颜色。「上次」的信息文字里已经带了 `· 上次` 后缀，不靠颜色也分得清。
+     * **只写分辨率、不写比例**（`1920×880`，不写 `1920×880 · 2.18:1`）：这一行的宽度就
+     * 那么点，比例是个可以自己心算的派生值；真要看比例，点开选项，三项里都写着完整尺寸。
      *
-     * @param cast   "1920×1080 · 16:9" 或 "1920×1080 · 16:9 · 上次"
-     * @param screen "1264×2780 · 9:20"
+     * 值用行默认的 DIM 灰以外的强调色（见构造处）：它可点，要看得出是「能改的」。
+     *
+     * @param cast   "1920×880"
      */
-    fun setResolutions(cast: String, screen: String) {
+    fun setResolutions(cast: String) {
         if (cast != lastCastRes) {
             lastCastRes = cast
             castResRow.value?.text = cast
-        }
-        if (screen != lastScreenRes) {
-            lastScreenRes = screen
-            screenResRow.value?.text = screen
         }
     }
 
@@ -349,7 +338,6 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
     fun refresh(p: Prefs) {
         setValue(orientRow, Prefs.orientationName(p.orientation()))
-        setValue(fitRow, Prefs.fitName(p.fit()))
         val toggle = autoRow.toggle
         if (toggle != null && toggle.isChecked() != p.autoConnect()) {
             binding = true

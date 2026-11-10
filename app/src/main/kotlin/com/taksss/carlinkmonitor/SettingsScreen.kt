@@ -31,8 +31,11 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     interface Actions {
         fun onDecoder(anchor: View)
 
-        /** 连接模式（自动连接 / 手动连接）。 */
+        /** 连接方式（OPPO、一加、真我 / 手动连接）。 */
         fun onConnMode(anchor: View)
+
+        /** 画面适配（适应 / 拉伸）—— 从首页搬过来，和「投屏怎么显示」同一组。 */
+        fun onPickFit(anchor: View)
 
         fun onTheme(anchor: View)
 
@@ -47,20 +50,17 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         fun onResHint(allow: Boolean)
 
         /** @param allow true = 允许提示（即清掉「以后不再提示」） */
-        fun onAudioHint(allow: Boolean)
-
-        /** @param allow true = 允许提示（即清掉「以后不再提示」） */
         fun onFpsHint(allow: Boolean)
     }
 
     private val decoderRow: Ui.Row
+    private val fitRow: Ui.Row
     private val connRow: Ui.Row
     private val pipRow: Ui.Row
     private val themeRow: Ui.Row
     private val logRow: Ui.Row
     private val debugRow: Ui.Row
     private val hintRow: Ui.Row
-    private val audioRow: Ui.Row
     private val fpsRow: Ui.Row
 
     /** 填值时不触发回调，否则 refresh 会把用户设置又写一遍（甚至打架）。 */
@@ -69,6 +69,8 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     init {
         background = Ui.pageBg(c)
         isFillViewport = true
+        // 越界效果同首页：系统 Stretch Overscroll，不自绘、不震动。
+        overScrollMode = OVER_SCROLL_ALWAYS
         isVerticalScrollBarEnabled = false
         clipToPadding = false
         Ui.padForSystemBars(this)
@@ -88,22 +90,23 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         // ---------------------------------------------- 外观
         Ui.section(body, c, "外 观")
         val look = Ui.card(c)
-        themeRow = Ui.row(c, "主题", null, Prefs.themeName(p.themeMode()), true) { v -> a.onTheme(v) }
+        themeRow = Ui.row(c, "主题", null, Prefs.themeName(p.themeMode()), true, picker = true) { v -> a.onTheme(v) }
         look.addView(themeRow.view)
         val lkp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         lkp.topMargin = Ui.dp(c, 2f)
         body.addView(look, lkp)
 
         // ---------------------------------------------- 投屏
-        // 屏幕方向 / 画面适配两行不在这里（首页有，同一个设置不留两个入口），
-        // 这一组只剩解码方式 —— 它是纯本机实现细节，首页不该出现。
+        // 屏幕方向在首页「屏 幕」那一组（和分辨率讲的是同一件事）；
+        // 画面适配在这里 —— 它是「画面怎么摆进这块屏」，属于本机呈现细节。
         Ui.section(body, c, "投 屏")
         val cast = Ui.card(c)
         // 连接模式放在这一组第一行：它决定「谁来开那七条端口」，其余几项都排在它后面。
         connRow = Ui.row(
-            c, "连接模式", null, Prefs.connModeName(p.connMode()), true
+            c, "连接模式", null, Prefs.connModeName(p.connMode()), true, picker = true
         ) { v -> a.onConnMode(v) }
-        decoderRow = Ui.row(c, "解码方式", null, Prefs.decoderName(p.decoder()), true) { v -> a.onDecoder(v) }
+        decoderRow = Ui.row(c, "解码方式", null, Prefs.decoderName(p.decoder()), true, picker = true) { v -> a.onDecoder(v) }
+        fitRow = Ui.row(c, "画面适配", null, Prefs.fitName(p.fit()), true, picker = true) { v -> a.onPickFit(v) }
         // 画中画（默认开）：控制「离开应用时缩成浮窗」这件事。
         // 放在投屏组，和解码方式同一类 —— 都是「投屏怎么present」的选择。
         pipRow = Ui.switchRow(c, "画中画", null, p.pip()) { _, checked ->
@@ -114,6 +117,8 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         cast.addView(connRow.view)
         Ui.divider(cast, c)
         cast.addView(decoderRow.view)
+        Ui.divider(cast, c)
+        cast.addView(fitRow.view)
         Ui.divider(cast, c)
         cast.addView(pipRow.view)
         val ctlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
@@ -144,19 +149,12 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
                 a.onResHint(checked)
             }
         }
-        audioRow = Ui.switchRow(c, "互联通道音频提示", null, !p.hideAudioHint()) { _, checked ->
-            if (!binding) {
-                a.onAudioHint(checked)
-            }
-        }
         fpsRow = Ui.switchRow(c, "帧率不足提示", null, !p.hideFpsHint()) { _, checked ->
             if (!binding) {
                 a.onFpsHint(checked)
             }
         }
         tip.addView(hintRow.view)
-        Ui.divider(tip, c)
-        tip.addView(audioRow.view)
         Ui.divider(tip, c)
         tip.addView(fpsRow.view)
         val tlp2 = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
@@ -172,12 +170,12 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         binding = true
         try {
             decoderRow.value?.text = Prefs.decoderName(p.decoder())
+            fitRow.value?.text = Prefs.fitName(p.fit())
             connRow.value?.text = Prefs.connModeName(p.connMode())
             themeRow.value?.text = Prefs.themeName(p.themeMode())
             setToggle(debugRow.toggle, p.debug())
             setToggle(pipRow.toggle, p.pip())
             setToggle(hintRow.toggle, !p.hideResHint())
-            setToggle(audioRow.toggle, !p.hideAudioHint())
             setToggle(fpsRow.toggle, !p.hideFpsHint())
         } finally {
             binding = false

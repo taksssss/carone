@@ -709,6 +709,7 @@ internal object Ui {
     @JvmStatic
     fun row(
         c: Context, title: String, sub: String?, value: String?, chevron: Boolean,
+        picker: Boolean = false,
         icon: View? = null, click: View.OnClickListener? = null
     ): Row {
         val r = Row()
@@ -760,10 +761,24 @@ internal object Ui {
             r.value = label(c, "", 14f, DIM, false)
         }
         if (chevron) {
-            val a = label(c, "›", SP_TITLE_MEDIUM, OUTLINE, false)
-            val lp = LinearLayout.LayoutParams(WRAP, WRAP)
-            lp.leftMargin = dp(c, 8f)
-            row.addView(a, lp)
+            if (picker) {
+                // 选择型（连接模式、主题、解码方式、分辨率……）：**上下双箭头**。
+                //
+                // 照 ColorOS 那套（「安全性   WPA2-Personal  ⌃⌄」）：这类行的动作是
+                // 「原地弹出候选、上下挑一个」，不是「跳到下一页」。画 `›` 会让人以为
+                // 点进去还有一层，而实际上选项就在弹层里 —— 一个符号两种含义，
+                // 用户只能靠点一下才知道。
+                val a = M3Icon(c, M3Icon.UNFOLD, false, DIM)
+                val lp = LinearLayout.LayoutParams(dp(c, 20f), dp(c, 20f))
+                lp.leftMargin = dp(c, 8f)
+                row.addView(a, lp)
+            } else {
+                // 进入型（运行日志、外链）：还是右尖括号，表示「后面还有一页」
+                val a = label(c, "›", SP_TITLE_MEDIUM, OUTLINE, false)
+                val lp = LinearLayout.LayoutParams(WRAP, WRAP)
+                lp.leftMargin = dp(c, 8f)
+                row.addView(a, lp)
+            }
         }
 
         val lp = LinearLayout.LayoutParams(MATCH, WRAP)
@@ -1079,12 +1094,13 @@ internal object Ui {
      * 胶囊才是看得见的那一块。外层上内边距不能是 0 —— 投影先画到视图外、再由父容器裁，
      * 胶囊顶到外层上边界时上边缘那圈投影会被整条裁掉（0.1.1 就是这样丢掉上半圈阴影的）。
      *
-     * @param backdrop 磨砂要模糊的那块背景（三页的翻页容器）。传 null 就退化成纯半透色。
+     * @param backdrop 磨砂要模糊的那块背景（包住三页翻页容器的 [BackdropBox]）。
+     *   传 null 就退化成纯半透色。
      */
     @JvmStatic
     fun navigationBar(
         a: Activity, labels: Array<String>, kinds: IntArray, onPick: (Int) -> Unit,
-        backdrop: View? = null
+        backdrop: BackdropBox? = null
     ): NavBar {
         val bar = NavBar()
 
@@ -1173,7 +1189,9 @@ internal object Ui {
             // 还是糊成一片白 —— 再降到 48%，背后的形状才透得出来。
             frost.tint = if (dark) 0x8A1A1A1A.toInt() else 0x7AFFFFFF.toInt()
             frost.borderColor = NAV_EDGE
-            frost.backdrop = backdrop
+            // 背景不是「一堆 View」，而是一张现成的显示列表（[BackdropBox] 让框架自己
+            // 把三页画进去）。这一层只做整块平移，所以滚动多快都不会错位。
+            frost.source = backdrop
             pill.addView(
                 frost, FrameLayout.LayoutParams(
                     pillW + 2 * pad, dp(a, NAV_HEIGHT.toFloat()) + 2 * pad, Gravity.CENTER

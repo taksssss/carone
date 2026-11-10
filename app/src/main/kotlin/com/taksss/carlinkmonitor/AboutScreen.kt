@@ -37,6 +37,8 @@ internal class AboutScreen(c: Context, private val a: Actions) : ScrollView(c) {
     init {
         background = Ui.pageBg(c)
         isFillViewport = true
+        // 越界效果同首页 / 设置页：系统 Stretch Overscroll，不自绘、不震动。
+        overScrollMode = OVER_SCROLL_ALWAYS
         isVerticalScrollBarEnabled = false
         clipToPadding = false
         Ui.padForSystemBars(this)

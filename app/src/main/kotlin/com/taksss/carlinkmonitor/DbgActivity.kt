@@ -103,9 +103,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 解码引擎：**默认本地 MediaCodec**，由设置页的「解码方式」决定。
      *
-     * 理由不是「media3 不行」，而是定位问题：本地解码是这条链路的基准线 ——
-     * 它没有时间轴、没有渲染器排队，解完立刻上屏。用户拿它对照出「延迟高」时，
-     * 默认值就该是快的那个，media3 留给设置里做 A/B 对照。
+     * 本地解码是这条链路的基准线：没有时间轴、没有渲染器排队，解完立刻上屏，最跟手。
+     * 曾经为了「少花屏」把默认换成 media3，后来按真机日志对清楚 —— 花屏的产地是
+     * 「我们自己丢了一帧 P 帧」，换引擎不在这条因果链上（第 126 章）。而 media3 那层
+     * 排队与追赶是能感觉到的（日志里长期 `Playback speed 1.2x`），所以默认换回本地，
+     * media3 留在设置里备选。
      */
     private var useM3 = false
     private var audio: CarlifeAudio? = null
@@ -152,13 +154,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 该弹比例提示时应用恰好在后台（例如还在 Car+ 里）—— 等回到前台再弹。 */
     private var pendingResWarn = false
 
-    /** 「音频走互联通道」这条提示本次运行已经说过（或用户早就关掉了）。 */
+    /**
+     * MEDIA 通道收到的音频字节数（**只在本机自连时累计**）。
+     *
+     * 本机自连那条路上我们不处理音频，所以 [CarlifeAudio.bytesIn] 永远是 0 ——
+     * 判「音频真的被搬进互联通道了」只能在这里数。
+     */
+    @Volatile
+    private var mediaAudioBytes = 0L
+
+    /** TTS 通道收到的字节数，同上。 */
+    @Volatile
+    private var ttsAudioBytes = 0L
+
+    /** 「音频走互联通道」这条提示这一轮连接已经弹过（强制提醒，没有「不再提醒」）。 */
     private var saidAudioWarn = false
 
     /** 该弹音频提示时应用不在投屏页/在后台 —— 等回到前台与投屏页再弹。 */
     private var pendingAudioWarn = false
 
-    /** 「不是 60 帧」这一轮已经提示过（或检测过、判定不必提示）。 */
+    /** 「帧率」这条提示这一轮已经给过结论（提示过 / 判定不必提示）。 */
     private var saidFpsWarn = false
 
     /**
@@ -176,15 +191,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 这是「先证明画面真的动过，再说它慢」的那一步：刚连上时车联首页是定住的，
      * 手机端 VFR 又只在画面变化时发帧，那几秒测到的 0~3 帧**不能**当「卡」的证据。
      * 攒不够 [FpsHint.ACTIVE_SAMPLES] 个就一直是 [FpsHint.SKIP_STILL]，继续等。
+     * 采样间隔 1 秒（[FPS_SAMPLE_MS]），所以这个数字就是「动了几秒」。
      */
     private var fpsActiveSamples = 0
+
+    /**
+     * 连续「跑不到 60 帧档」的采样数，以及这段连续窗口里「画面在动」的采样数。
+     *
+     * 一旦某个采样冲过 30 帧，两个都清零 —— 那说明这条流本来就能跑 60 帧档，
+     * 起步那几拍的低帧不算证据。攒满 [FpsHint.QUICK_SAMPLES] 个就直接下结论，
+     * 不再等那 20 秒（见 [FpsHint.quickVerdict]）。
+     */
+    private var fpsLowStreak = 0
+    private var fpsLowActive = 0
 
     /**
      * 观察的兜底截止时刻（`uptimeMillis`；0 = 还没开始）。
      *
      * 正常情况下这个循环会因为「判完了」而退出（不再重投）；只有一种情况会耗到它 ——
      * 用户连上之后一直不碰屏幕，画面全程静止、始终攒不够证据。那就安静地放弃，
-     * 别一直每 500ms 空转（也避免进后台之后还在轮询）。
+     * 别一直每秒空转（也避免进后台之后还在轮询）。
      */
     private var fpsObserveEnd = 0L
 
@@ -199,7 +225,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 是否已经排了下一次采样。
      *
      * [maybeWarnFps] 有五个入口（进投屏页、切解码引擎、回前台、切页、新一轮），
-     * 两个循环同时跑会把「画面在动」的采样点**数两遍** —— 4 秒的证据 2 秒就攒够，
+     * 两个循环同时跑会把「画面在动」的采样点**数两遍** —— 10 秒的证据 5 秒就攒够，
      * 等于又变回「急着下结论」。所以同一时刻只留一个 tick 在排队（见 [scheduleFps]）。
      */
     private var fpsTickPending = false
@@ -249,6 +275,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var topRetry = false
     private var hint: TextView? = null
     private var logPanel: LinearLayout? = null
+
+    /** 日志面板上那颗「停止记录 / 开始记录」按钮（切完要改字）。 */
+    private var logRecBtn: Button? = null
     private var logText: TextView? = null
 
     /** 日志面板那行标题 —— 它同时是「本次连接 / 全部」的切换按钮。 */
@@ -306,6 +335,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     @Volatile
     private var surfaceReady = false
 
+    /**
+     * Surface 被销毁的时刻（0 = 没销毁过）。
+     *
+     * [rebuildSurface] 是「摘下来立刻挂回去」，几十毫秒就回来；而**切到后台/被通话界面盖住**
+     * 是秒级的。用这个时间差区分两种 `surfaceCreated`：后者要顺手把音频输出也重开一次
+     * （通话期间系统把媒体流重路由过，回来时那条轨不一定还出声）。
+     */
+    private var surfaceGoneAt = 0L
+
     /** 「用户想连」：UI 上的运行/停止以它为准，不看建链线程此刻跑到哪一步。 */
     @Volatile
     private var linkWanted = false
@@ -325,6 +363,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var carPlusOpened = false
 
     private var gesture = false
+
+    /**
+     * 这一笔手势走的是复合动作通道（`0x68001`）。
+     *
+     * 从 `ACTION_DOWN` 到 `ACTION_UP` 整笔都在复合通道上 —— 两条通道各维护一套指针状态，
+     * 中途切换会让对端的状态机错位（第 110 章的现场）。
+     */
+    private var multiActive = false
 
     // 调试栏不提供「对照实验」按钮：它们只在某一次排查里有用，留在界面上只会被误点。
     //
@@ -410,6 +456,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 「解不开但不像密文」的块只提示一次，免得刷屏。 */
     private var saidTtsLoudBlock = false
 
+    /** 判成「密文噪声」丢掉的块数（前几条打日志，之后只计数）。 */
+    private var ttsNoiseDrops = 0
+
     /** 收到过几个 IDR / 上一个 IDR 的时刻 —— 用来解释「切回来要黑多久」。 */
     @Volatile
     private var idrSeen = 0L
@@ -462,9 +511,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 设置要先于任何界面/方向决定：首页竖屏、投屏方向、调试开关全都读它
         val p = Prefs(this)
         prefs = p
-        // 日志记录闸门和调试开关绑定。DbgApp 里已按同一偏好设过一次，
-        // 这里拿到 Prefs 再校准（比如偏好文件在极端时序下还没就绪的兜底）。
-        AppLog.setRecord(p.debug())
+        // 日志记录与调试开关**无关**：默认一直记（DbgApp 里已经打开，这里只是把它
+        // 写死一遍，防止将来有人在别处关掉）。调试开关只决定界面显示多少东西。
+        AppLog.setRecord(true)
         fitMode = if (p.fit() == Prefs.FIT_STRETCH) TouchMap.MODE_STRETCH else TouchMap.MODE_FIT
         // 主题必须早于第一次 buildUi：颜色是构造 View 时读走的。
         // 亮/暗两套色板的语义位不同（40/100/90/10 与 80/20/30/90），不能只换一部分。
@@ -474,11 +523,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         Crash.stage(this, "DbgActivity.onCreate: orientation")
         applyOrientation()
         try {
-            // 只留「屏幕常亮」。**不再加 FLAG_FULLSCREEN**：
-            // 那是「把状态栏藏起来」的老开关，跟 insets controller 混用时会互相打架 ——
-            // 首页明明要显示状态栏，却因为这条 flag 一直出不来（edge-to-edge 下更明显）。
-            // 投屏页要全屏，交给 hideSystemBars() 里那条正规的 insets 控制。
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // 屏幕常亮**不在这里加**，跟着页面走（见 [keepScreenOn] 与 [showPage]）：
+            // 只有投屏页需要它，停在首页/设置页时那盏屏该息就息。
+            // **仍然不加 FLAG_FULLSCREEN**：那是「把状态栏藏起来」的老开关，跟 insets
+            // controller 混用时会互相打架 —— 首页明明要显示状态栏，却因为这条 flag 一直
+            // 出不来（edge-to-edge 下更明显）。投屏页要全屏，交给 hideSystemBars() 里
+            // 那条正规的 insets 控制。
             // Android 15+ 强制 edge-to-edge：setStatusBarColor 已经无效，页面得自己处理 inset。
             // 关掉 decorFitsSystemWindows 之后，状态栏底下就是我们的页面底 —— 首页那两层
             // 用 applyInsets 让开，投屏页因为藏着系统栏，inset 是 0，照样铺满。
@@ -564,7 +614,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
         })
 
-        // media3 引擎：装不装得上看设置里的「解码方式」（默认本地）。
+        // media3 引擎：装不装得上看设置里的「解码方式」（默认本地，最跟手）。
         //
         // 装配仍然要在这里做完：切引擎只是改一个标志位，不重建对象 —— 重建会把
         // 「上一次记住的 Format」丢掉，那正是切引擎黑屏的来源。
@@ -685,6 +735,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 导航播报不再自建第二条轨 —— 混进主轨那一条 PCM 里。
         // 多一条流就多一次系统路由/音量策略的重算，那份策略改不动（反复试过的结论）。
         val mix = NavMix()
+        // 起播前攒约 64ms（两块）再开口：对端按 32ms 一块送、我们按需一块块取，
+        // 队列贴着 0 的时候一次网络抖动就是一段静音 —— 那就是「播报一顿一顿」。
+        mix.setPrefillMs(64)
         navMix = mix
         au.setNavMix(mix)
         au.start()
@@ -693,11 +746,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         nv.start()
 
         Crash.stage(this, "DbgActivity.onCreate: session")
-        // 自动连接：开就直接走一遍完整的连接流程（监听端口 + 把 Car+ 叫到前台）。
-        // 默认**关**：打开应用就自己连、还把 Car+ 顶到前台，正是最不想要的。
+        // 「打开应用即连接」：开就直接走一遍完整的连接流程（启动会话 + 把车机端叫到前台）。
+        // 默认**关**：打开应用就自己连、还把车机端顶到前台，正是最不想要的。
+        // 注意它和「连接模式」不是一回事：这个开关只决定「现在连不连」，
+        // 连接模式决定「走哪一家的通路去连」。
         if (p.autoConnect()) {
-            AppLog.i(TAG, "Auto-connect is on: starting the session right away ("
-                    + Prefs.connModeName(p.connMode()) + ")")
+            AppLog.i(TAG, "Auto-connect is on: starting the session right away (mode "
+                    + Prefs.connModeTag(p.connMode()) + ")")
             linkWanted = true
             startSession()
             ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
@@ -1175,7 +1230,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         Ui.alert(
             this,
             "没有找到车联组件",
-            "本机没有 com.oplus.ocar，自动连接这条路走不通。\n\n"
+            "本机没有 com.oplus.ocar，「" + Prefs.connModeName(Prefs.MODE_OPLUS) + "」这一档用不了。\n\n"
                     + "如果要连接其他品牌的手机，或者让本机充当车机端，可以切到「手动连接」。",
             arrayOf("切换成手动连接", "不用"),
             arrayOf<Runnable?>(
@@ -1229,7 +1284,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 有自己的分辨率档位（手动档位），记下来下轮跟随，别再跟它对着来。
                 link?.notePeerSize(wh[0], wh[1])
                 decoder?.setVideoSize(wh[0], wh[1])
-                m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps())
+                m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps(), negFps())
                 ui.post {
                     applyLayerSize(force = true)
                     applyOrientation()       // 「自动」方向靠它决定横/竖
@@ -1275,7 +1330,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (useM3) {
             surfaceView?.let { m3?.start(it) }
             if (videoKnown) {
-                m3?.setVideoFormat(videoW, videoH, a?.sps(), a?.pps())
+                m3?.setVideoFormat(videoW, videoH, a?.sps(), a?.pps(), negFps())
             }
         } else {
             decoder?.setCodecConfig(a?.sps(), a?.pps())
@@ -1750,9 +1805,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 端口一直没建起来 —— 把 Car+ 叫醒。
      *
-     * **只给自动连接用**：手动连接不碰 `com.oplus.ocar`。那一档是给其他系统、或者局域网里
-     * 另一台手机用的，本机有没有 Car+ 完全无所谓；就算要在本机自己身上连，也是用户自己
-     * 去打开车联、选「百度CarLife+ 无线连接」，不由我们替他把 Car+ 顶到前台。
+     * **只给「OPPO、一加、真我」那一档用**：手动连接不碰 `com.oplus.ocar`。那一档是给其他
+     * 系统、或者局域网里另一台手机用的，本机有没有 Car+ 完全无所谓；就算要在本机自己身上连，
+     * 也是用户自己去打开车联、选「百度CarLife+ 无线连接」，不由我们替他把 Car+ 顶到前台。
      *
      * **Car+ 不会自己把七条端口开出来**：它要把界面亮出来、用户在里面点一次「连接」，
      * 那之后 7240 才开始监听。这一下点击谁也替不了 —— 所以这里拉它，并在首页状态 /
@@ -1778,6 +1833,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             AppLog.i(TAG, "Round " + round + ": nothing answers on the CarLife ports (attempt "
                     + attempt + ") — opening Car+ so its seven ports can come up")
+            if (attempt >= 25) {
+                // 二十几次都没人监听：多半是上一轮会话没被收干净，组件还挂在「已连接」。
+                // 杀掉它再拉起，比继续干等有效（见 CarPlusLauncher.killBackground）。
+                CarPlusLauncher.killBackground("nothing listens on the CarLife ports any more")
+            }
             pushKeepAlive("等待连接", "去车机端界面点一下连接", busy = true)
             goCarPlus()
         }
@@ -1853,6 +1913,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun onMedia(f: CarlifeFrame) {
         val a = audio ?: return
+        // 本机自连（127.0.0.1）**一个字节都不处理**：音频本来就在这台机器里，
+        // 再解一遍既多余、又必然和车机自己的输出打架。那种情况只数一下字节数，
+        // 由 [maybeWarnTunnelAudio] 提醒用户去关掉「互联通道传输音频」。
+        // 只有连的是另一台设备（局域网）时才需要我们来解码播放。
+        if (!audioPlayback()) {
+            mediaAudioBytes += f.body.size
+            return
+        }
         try {
             if (f.messageId != CarlifeAudio.MSG_FORMAT && f.messageId != CarlifeAudio.MSG_PCM
                 && mediaIds.add(f.messageId)
@@ -1929,6 +1997,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun onTts(f: CarlifeFrame) {
         val body = f.body
+        if (!audioPlayback()) {
+            ttsAudioBytes += body.size
+            return
+        }
         if (body.isEmpty()) {
             return
         }
@@ -2024,20 +2096,35 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
             }
             if (s.rms >= 12000) {
-                // AES 密文的样本分布是均匀的，rms 稳定在 18918 上下 —— 人声再响也到不了那种「白」。
-                // 所以 16000 以上按密文处理（丢掉，解不开就没法播）；16000 以下则可能是
-                // 「很响但确实是明文 PCM」的一块，照播 —— 每丢一块就是 32ms 的静音洞，
-                // 播报会一顿一顿的（日志里每 3 秒丢 2~3 块，就是这么来的）。
-                if (s.rms >= 16000) {
-                    AppLog.w(TAG, "TTS block looks encrypted and cannot be decrypted ("
-                            + body.size + "B, rms " + s.rms.toLong() + ", id=0x"
-                            + Integer.toHexString(f.messageId) + "), dropped")
+                // ★ 判据从「rms >= 16000 就当密文丢」改成「看相邻样本还有没有相关性」。
+                //
+                // 只看响度分不开这两件事：AES 密文的 rms 稳定在 18918 附近，而**一句重音播报**
+                // 的 rms 也能到 16000~18500 —— 现场日志里正是这样（rms 18471/18263/…/16256，
+                // 一路跟着语音包络往下走）。按旧判据一次丢掉 8 块，也就是 32ms × 8 = 256ms，
+                // 播报听着就是「一顿一顿」。
+                //
+                // 人声的相邻样本几乎连续（E|s[n]-s[n-1]|/rms ≈ 0.1~0.4），密文/噪声互不相关
+                // （≈1.1），这个差别比响度可靠得多。判成噪声才丢 —— 那才是真解不开的密文，
+                // 硬播只会是一段刺耳的沙沙声。
+                // ★ 判的是**准备播出去的那份**（data），不是信封（body）：
+                //   解密成功时 body 还是密文，拿它判噪声必然为真 —— 那些响度较高的
+                //   正常播报块就会被成批误杀。
+                if (PcmProbe.noiseLike(data, data.size)) {
+                    ttsNoiseDrops++
+                    if (ttsNoiseDrops <= 6) {
+                        AppLog.w(TAG, "TTS block is uncorrelated noise ("
+                                + body.size + "B, rms " + s.rms.toLong() + ", id=0x"
+                                + Integer.toHexString(f.messageId) + "): that is what undecryptable "
+                                + "ciphertext looks like, dropping it (a loud but real prompt is "
+                                + "correlated and is kept)")
+                    }
                     return
                 }
                 if (!saidTtsLoudBlock) {
                     saidTtsLoudBlock = true
-                    AppLog.i(TAG, "TTS block could not be decrypted but its level does not look "
-                            + "like ciphertext (rms " + s.rms.toLong() + ", id=0x"
+                    AppLog.i(TAG, "TTS block could not be decrypted but it is not noise "
+                            + "(adjacent samples are still correlated; rms " + s.rms.toLong()
+                            + ", id=0x"
                             + Integer.toHexString(f.messageId)
                             + "): playing it as plaintext PCM instead of leaving a gap")
                 }
@@ -2157,6 +2244,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 avc?.requestResync()
                 AppLog.i(TAG, "Surface ready, starting decoder (" + engineName()
                         + ", size " + videoW + "x" + videoH + ")")
+                // 从后台回来：**先看证据再动手**（见 CarlifeAudio.onSurfaceBack）。
+                // 以前这里无条件重开一条轨，等于把还在正常播放的那条当面掐断 —— 丢半个
+                // 缓冲 + 跳过队列里那截，用户听到的就是「切回来音乐卡一下、还跳了一小段」。
+                val gone = surfaceGoneAt
+                surfaceGoneAt = 0
+                if (gone > 0 && System.currentTimeMillis() - gone > 1500) {
+                    audio?.onSurfaceBack("came back after " + (System.currentTimeMillis() - gone)
+                            + "ms without a surface")
+                }
+                // 手机端会在我们切到后台时把音频模块关掉（`0x10026` 里 `3=0`），回来时
+                // 它不会自己重开 —— 现场就是「画面回来了、音乐一直没声，去车机上点一下才响」。
+                // 回到前台补一次 `0x18028`，让对端把模块重新打开。
+                link?.askMdModulesOn("surface is back")
                 startDecoder(h, true)
                 watchFirstFrame("surface-created")
                 // 画面能接住了，这才给编码器点火
@@ -2169,6 +2269,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 surfaceReady = false
+                surfaceGoneAt = System.currentTimeMillis()
                 if (useM3) {
                     // media3 没有「换输出面」这种接口，只能停掉，回来重建
                     AppLog.i(TAG, "Surface destroyed: media3 has to restart")
@@ -2326,8 +2427,28 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
         }, smallLp())
 
+        // 本机音频（调试用）：正常情况下本机自连不处理音频 —— 声音由车机自己出。
+        // 打开这颗按钮就让本机自连也走解码播放（验证音频链路用），关掉即恢复默认。
+        val localAudioBtn = smallButton(
+            if (prefs?.localAudio() == true) "本机音频:开" else "本机音频:关"
+        ) { v ->
+            val p = prefs ?: return@smallButton
+            val on = !p.localAudio()
+            p.setLocalAudio(on)
+            (v as Button).text = if (on) "本机音频:开" else "本机音频:关"
+            AppLog.w(TAG, if (on)
+                "Local audio playback forced ON (debug): this device's own CarLife audio will be "
+                        + "decoded and played here, and the tunnel-audio reminder is suppressed"
+            else "Local audio playback back to default: a self-connection leaves audio to the car "
+                    + "head unit and only counts the bytes")
+            hint(if (on) "本机音频已打开：连接本机时也由这里出声（下一次连接生效）" else "本机音频已关闭：本机自连仍由车机出声")
+        }
+        bar.addView(localAudioBtn, smallLp())
+
         // 测音：一秒内就能把「没声音」劈成两半（输出链路坏了 / 数据是静音）
-        bar.addView(smallButton("测音") {
+        // 长按 = 重开音频输出（release + 新建一条轨）。这是「挂断后没声音、把音乐暂停再播放
+        // 就恢复」的手动版兜底：不用去手机那边点播放器，点一下这里就行。
+        val toneBtn = smallButton("测音") {
             val a = audio
             if (a == null) {
                 hint("音频还没初始化")
@@ -2338,7 +2459,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                             + "没听到 → 先查音量/蓝牙/车机音频通道"
                 )
             }
-        }, smallLp())
+        }
+        toneBtn.setOnLongClickListener {
+            val a = audio
+            if (a == null) {
+                hint("音频还没初始化")
+            } else {
+                a.reopen("manual button (long-press 测音)")
+                hint("已重开音频输出：新轨建好后（约 0.3 秒）再听一次")
+            }
+            true
+        }
+        bar.addView(toneBtn, smallLp())
         // 要焦点：默认不申请焦点（一申请就把车机自动播放的音乐按停）。只在
         // 「数据是好的、声卡也在走、就是听不见」时点它试一次 —— 个别 ROM 会
         // 把没焦点的媒体流压成静音。
@@ -2414,10 +2546,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 pickOrientation(anchor)
             }
 
-            override fun onPickFit(anchor: View) {
-                pickFit(anchor)
-            }
-
             override fun onPickResolution(anchor: View) {
                 pickResolution(anchor)
             }
@@ -2434,6 +2562,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 这里对应的回调也就没了 —— 改设置只剩一条路，不会出现两处不一致。
             override fun onDecoder(anchor: View) {
                 pickDecoder(anchor)
+            }
+
+            override fun onPickFit(anchor: View) {
+                pickFit(anchor)
             }
 
             override fun onConnMode(anchor: View) {
@@ -2463,10 +2595,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 AppLog.i(TAG, "Resolution hint: " + (if (allow) "enabled" else "disabled by the user"))
             }
 
-            override fun onAudioHint(allow: Boolean) {
-                prefs?.setHideAudioHint(!allow)
-                AppLog.i(TAG, "Tunnel-audio hint: " + (if (allow) "enabled" else "disabled by the user"))
-            }
 
             override fun onFpsHint(allow: Boolean) {
                 prefs?.setHideFpsHint(!allow)
@@ -2555,8 +2683,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        // 三页外面再套一层 [BackdropBox]：它把「框架画出来的样子」录成一张显示列表，
+        // 底栏的磨砂直接拿这份录好的内容去糊。自己重算 translate 的版本已经在真机上
+        // 翻过车（滚快了底栏上/下缘冒白条），详见 Frosted / BackdropBox 的注释。
+        // 注意：投屏画面（cast）必须留在这一层**外面** —— SurfaceView 不进显示列表。
+        val box = BackdropBox(this)
+        box.addView(pg, ViewGroup.LayoutParams(Ui.MATCH, Ui.MATCH))
         rt.addView(
-            pg, FrameLayout.LayoutParams(
+            box, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
@@ -2581,7 +2715,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             arrayOf("首页", "设置", "关于"),
             intArrayOf(M3Icon.HOME, M3Icon.TUNE, M3Icon.INFO),
             { i -> onNavPick(i) },
-            pg
+            box
         )
         navBar = nav
         rt.addView(
@@ -2664,6 +2798,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             )
         )
+        // 停止记录：日志默认一直在记（见 AppLog 的注释），但排障时有时候只想留
+        // 「从现在开始」的那一段 —— 或者就是要它别再写盘。这颗按钮就是那道闸。
+        val rec = panelButton(if (AppLog.recording()) "停止记录" else "开始记录") { v ->
+            val on = !AppLog.recording()
+            AppLog.setRecord(on)
+            (v as Button).text = if (on) "停止记录" else "开始记录"
+            if (on) {
+                AppLog.i(TAG, "Log recording resumed from the log panel")
+                hint("已开始记录")
+            } else {
+                AppLog.w(TAG, "Log recording stopped from the log panel (the panel will not grow "
+                        + "until it is resumed)")
+                hint("已停止记录：面板不再增长")
+            }
+        }
+        logRecBtn = rec
+        head.addView(rec, smallLp())
         head.addView(panelButton("复制") { copyLog() }, smallLp())
         head.addView(panelButton("导出") { exportLogs() }, smallLp())
         head.addView(panelButton("清空") { clearLogs() }, smallLp())
@@ -2729,10 +2880,35 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 由 Pager 的落页回调驱动（拖动 / 甩动 / 点击 / 返回，四条路都走这里），
      * 所以这里的逻辑必须对「重复切到同一页」免疫。
      */
+    /** 协商帧率（`0x10008` 的 field 3）；还没协商到时是 0 = 不知道。 */
+    private fun negFps(): Int = link?.videoFormat()?.getOrNull(2) ?: 0
+
+    /**
+     * 屏幕常亮跟着页面走。
+     *
+     * 以前是在 [boot] 里无条件 `addFlags(FLAG_KEEP_SCREEN_ON)` —— 于是停在首页或设置页
+     * 时这块屏也永不熄灭：车机上就是「没人看也一直亮着」，而亮屏本身就是整机最大的一口电。
+     * 现在只有投屏页点亮（那时它确实就是中控屏），回首页/设置页立刻放开。
+     *
+     * 画中画不受影响：PiP 时页面还是投屏页，浮窗里照样常亮，那正是想要的行为。
+     */
+    private fun keepScreenOn(on: Boolean) {
+        try {
+            if (on) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
     private fun showPage(p: Int) {
         val prev = page
         page = p
         if (p == PAGE_CAST) {
+            // 投屏页：这块屏不能黑 —— 它现在就是车机的中控屏
+            keepScreenOn(true)
             // 投屏页：三页与底栏整块收起来，画面吃满整屏
             pager?.visibility = View.GONE
             navBar?.view?.visibility = View.GONE
@@ -2742,6 +2918,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 重排都会先闪一块黑。
             root?.setBackgroundColor(Color.BLACK)
         } else {
+            // 首页 / 设置 / 关于：放开常亮，让系统照常息屏
+            keepScreenOn(false)
             castLayer?.visibility = View.GONE
             pager?.visibility = View.VISIBLE
             navBar?.view?.visibility = View.VISIBLE
@@ -2855,12 +3033,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         h.refresh(p)
-        h.setResolutions(castResText(), screenResText())
+        h.setResolutions(castResText())
         val listen = p.connMode() == Prefs.MODE_PEER
         val hasCar = CarPlusLauncher.hasCarPlus(this)
         h.setNotice(if (listen || hasCar) null
-        else "本机没找到车机端（com.oplus.ocar）—— 自动连接走不通。"
-                + "可切到「手动连接」，连其他品牌的手机或充当车机端。")
+        else "本机没找到车机端（com.oplus.ocar）——「" + Prefs.connModeName(Prefs.MODE_OPLUS)
+                + "」这一档走不通。可切到「手动连接」，连其他品牌的手机或充当车机端。")
         val total = CHANNEL_COUNT
         val c = link?.connectedCount() ?: 0
         h.setChannels(c)
@@ -2976,18 +3154,43 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * 阈值取 64KB：16kHz 单声道 16bit 约 32KB/s，也就是「连续放了两秒」才算数 ——
      * 太灵敏会被一声提示音误触。
+     *
+     * 文案顺序按用户要求排：**第一句就是动作**（去关掉「互联通道传输音频」），
+     * 最后一句才补上「声音要走车机蓝牙的话，这一项一定要关」。
+     */
+    /**
+     * 这一次连接的音频该不该由我们解码播放。
+     *
+     * ```
+     *   连的是另一台设备（局域网） → 放：声音从对端过来，这台机器不发声，不放就没声音
+     *   本机自连（127.0.0.1）     → 不放：音频本来就在同一台机器里，再解一遍纯属多余，
+     *                               还会和车机自己的输出打架 —— 那种情况要提醒用户去关掉
+     *                               「互联通道传输音频」
+     * ```
+     *
+     * 判据取**实际连上的那条 socket 的地址**，不看设置里的模式 —— 手动连接也可能连到
+     * 本机自己（对端没开时先扫回环），那时同样不该放。
+     */
+    private fun audioPlayback(): Boolean =
+        prefs?.localAudio() == true || link?.peerIsLocal() == false
+
+    /**
+     * 车机音频被搬进互联通道时的**强制提醒** —— 没有「不再提醒」，每轮连接都会重新判。
+     *
+     * 只在本机自连时弹：那时候音频走的是同一台机器，我们不处理它，于是就没声音；
+     * 局域网对端的音频由正常播放，不需要提醒。
+     *
+     * 判据只看字节数，不解码音频。阈值 64KB：16kHz 单声道 16bit 约 32KB/s，
+     * 也就是「连续来了两秒」才算数，一声提示音不会误触。
      */
     private fun maybeWarnTunnelAudio() {
-        val p = prefs
-        if (quitting || p == null || saidAudioWarn) {
+        if (quitting || saidAudioWarn) {
             return
         }
-        val a = audio
-        if (a == null || a.bytesIn() < 64 * 1024) {
-            return
+        if (audioPlayback()) {
+            return                            // 局域网对端的音频由我们自己放，没什么要提醒的
         }
-        if (p.hideAudioHint()) {
-            saidAudioWarn = true             // 用户早就关掉了，别再每 500ms 判一次
+        if (mediaAudioBytes < 64 * 1024) {
             return
         }
         if (!resumed || isFinishing || page != PAGE_CAST) {
@@ -2995,19 +3198,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         saidAudioWarn = true
-        AppLog.i(TAG, "Tunnel audio detected: the MEDIA channel carried " + a.bytesIn()
-                + "B of PCM, so audio is transported over CarLife and decoded here")
+        AppLog.w(TAG, "Tunnel audio detected on a self-connection: the MEDIA channel carried "
+                + mediaAudioBytes + "B, and this app does not play audio on a self-connection - "
+                + "telling the user to turn \"audio over the link\" off on the head unit")
         Ui.alert(
-            this, "音频正在走互联通道",
-            "CarLife 正在把音频传到应用再解码播放。\n"
-                    + "多一次编码、传输和再解码，音质会比手机直接播放差。\n\n"
-                    + "在车机端设置里关掉「互联通道音频」，让手机自己出声即可。",
-            arrayOf("不再提醒", "知道了"),
-            arrayOf<Runnable?>(
-                Runnable { p.setHideAudioHint(true) },
-                null
-            ),
-            1
+            this, "请关闭互联通道传输音频",
+            "车机的音频正在通过 CarLife 传过来，而本应用只投屏画面、不处理任何音频，"
+                    + "所以现在是没有声音的。\n\n"
+                    + "请到设置里找到「声音与小布助手」，关闭「互联通道传输音频」，然后重新连接。",
+            arrayOf("知道了"),
+            arrayOf<Runnable?>(null),
+            0
         )
     }
 
@@ -3031,17 +3232,28 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *   无条件弹一次      → 60 帧的用户每次连上都被劝一次，纯打扰
      *   只认协商帧率      → 协商报 30、实际画面很顺也照弹
      *   固定 3 秒窗口     → 刚连上时车联首页是定住的，这段峰值必然低 →
-     *                       明明不卡也提示（这就是现在偶尔还在误报的那一条）
-     *   动过才判（现在）  → 先攒够「画面在动」的采样点，再看峰值有没有超过 30
+     *                       明明不卡也提示
+     *   动过就判（V98）   → 攒够「画面在动」的采样点再看峰值 —— 但还是太急：
+     *                       4 秒里随手划两下就够数，60 帧档起步那几拍照样本判低
+     *   先看够 20 秒（V106）→ 时间闸门（[FpsHint.OBSERVE_MIN_MS]）+ 10 秒动画面，
+     *                       两个都满足了才允许下结论 —— 但真卡时要等 21 秒，
+     *                       用户早就滑完了，弹窗和刚才那次卡顿对不上号
+     *   连续 5 秒都低（现在 V138）→ 一冲高就清零，只有「一直低」才留下证据；
+     *                       实测约 7 秒出声。20 秒那条退回成兜底：只在「动一秒停一秒」、
+     *                       攒不出连续窗口时才会用到
      * ```
      *
-     * 所以这里不是一个窗口，而是一个**一直转到有结论为止**的采样循环（每 500ms 一次）：
+     * 所以这里不是一个窗口，而是一个**一直转到有结论为止**的采样循环（每 1 秒一次，
+     * 对齐 [fps] 的刷新周期）：
      * ```
      *   一帧没上屏        → 等（换分辨率重连要先等新的 IDR，现场 4 秒左右）
      *   第一帧后          → 先跳 [FPS_WARMUP_MS]（解码器从起来到满帧那一段本来就低）
-     *   画面没动过        → [FpsHint.SKIP_STILL]：继续等，**不置** saidFpsWarn
-     *   峰值超过 30 帧    → 60 帧档，不提示
-     *   动过且峰值没超 30 → 手机端就压在这个档位上，提示
+     *   连续低 ×5 且动过  → [FpsHint.quickVerdict] 直接出结论（约 7 秒）
+     *   否则兜底          → 观测不满 20 秒 / 没动够 10 秒：[FpsHint.SKIP_EARLY] /
+     *                       [FpsHint.SKIP_STILL]：继续等，**不置** saidFpsWarn
+     *   峰值超过 30 帧    → 60 帧档跑得动，不提示
+     *   动过、峰值 ≤ 30、协商 60  → [FpsHint.ADVISE_30]：这台设备撑不住 60，建议调回 30
+     *   动过、峰值 ≤ 30、协商 30  → [FpsHint.WARN]：档位本来就低，建议往上调
      * ```
      *
      * 兜底上限 [FPS_OBSERVE_MAX_MS]：用户全程不碰屏幕就一直攒不够证据，那就安静放弃。
@@ -3091,27 +3303,53 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         //
         // 刚连上车联那几秒首页是定住的，手机端又是变率（VFR，画面不变就不发帧）——
         // 这段时间测到的 0~3 帧既可能是 30 帧档在卡、也可能是 60 帧档对着静止画面，
-        // 两种情况的数字一模一样。攒够 [FpsHint.ACTIVE_SAMPLES] 个「在动」的采样点，
+        // 两种情况的数字一模一样。攒够 [FpsHint.ACTIVE_SAMPLES] 秒「在动」的画面，
         // 才承认「这条流确实按这个帧率在跑」。
-        if (FpsHint.isActive(fps.toInt())) {
+        val cur = fps.toInt()
+        val moving = FpsHint.isActive(cur)
+        if (moving) {
             fpsActiveSamples++
+        }
+        // ★ 连续低帧率的计数（V138）。这一对数字才是「快判」的依据：
+        //
+        //   一冲高（> 30）就双双清零 —— 这条流能跑 60 帧档，起步那几拍的低帧不算数，
+        //   也就永远不会因为「刚连上时低」去劝用户改设置。
+        //   一直低就累加，攒满 [FpsHint.QUICK_SAMPLES] 个就下结论（约 7 秒），
+        //   不再等 [FpsHint.OBSERVE_MIN_MS] 那 20 秒 —— 20 秒的提示来得太晚，
+        //   用户早就滑完了，弹窗和刚才那次卡顿对不上号。
+        if (cur > FpsHint.MEASURED_ENOUGH) {
+            fpsLowStreak = 0
+            fpsLowActive = 0
+        } else {
+            fpsLowStreak++
+            if (moving) {
+                fpsLowActive++
+            }
         }
         // 协商帧率（0x10008 的 field 3）。格式没到就是 0 = 「不知道」，交给判据兜底。
         val f = link?.videoFormat()?.getOrNull(2) ?: 0
-        val verdict = FpsHint.decision(f, fpsPeak, fpsActiveSamples)
-        // 证据不足 = 画面还没怎么动过：**这不是结论**，继续攒，不能置 saidFpsWarn。
-        if (verdict == FpsHint.SKIP_STILL) {
+        // 观测时长从**预热结束**起算（fpsWarmUntil 在下面第一帧时置好，此时必然已过）。
+        val observedMs = now - fpsWarmUntil
+        // 先问快判：连续低 + 动过就直接出结论；它说「还早 / 动得不够」再退回老路径
+        // （老路径用 20 秒 + 10 个动画面兜住「动一秒停一秒」那种攒不出连续窗口的情形）。
+        val quick = FpsHint.quickVerdict(f, fpsLowStreak, fpsLowActive)
+        val fastPath = quick == FpsHint.WARN || quick == FpsHint.ADVISE_30
+        val verdict = if (fastPath) quick
+        else FpsHint.decision(f, fpsPeak, fpsActiveSamples, observedMs)
+        // 时间没看够 / 画面还没怎么动过：**都不是结论**，继续攒，不能置 saidFpsWarn。
+        if (FpsHint.isPending(verdict)) {
             if (now >= fpsObserveEnd) {
                 saidFpsWarn = true
-                AppLog.i(TAG, "Frame-rate hint skipped: the picture never moved for "
-                        + (FPS_OBSERVE_MAX_MS / 1000) + "s, so there is nothing to judge"
-                        + " (peak " + fpsPeak + " fps, " + fpsActiveSamples + " active samples)")
+                AppLog.i(TAG, "Frame-rate hint skipped: " + FpsHint.describe(verdict)
+                        + " even after " + (FPS_OBSERVE_MAX_MS / 1000) + "s"
+                        + " (peak " + fpsPeak + " fps, " + fpsActiveSamples + " active samples,"
+                        + " observed " + (observedMs / 1000) + "s)")
                 return
             }
             scheduleFps()
             return
         }
-        if (verdict != FpsHint.WARN) {
+        if (verdict != FpsHint.WARN && verdict != FpsHint.ADVISE_30) {
             saidFpsWarn = true
             AppLog.i(TAG, "Frame-rate hint skipped: negotiated " + f + " fps, measured peak "
                     + fpsPeak + " fps over " + fpsActiveSamples + " active samples - "
@@ -3134,20 +3372,49 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val tier = FpsHint.tier(f, fpsPeak)
         val shown = if (tier == FpsHint.TIER_UNKNOWN) f else tier
         p.setLastFps(shown)
-        AppLog.i(TAG, "Frame-rate hint: negotiated $f fps (measured peak " + fpsPeak
-                + " fps over " + fpsActiveSamples + " active samples, tier " + tier
-                + ") - low, telling the user where to raise it")
+        // 两种结论的建议**方向相反**，所以文案也分成两套（见 [FpsHint.ADVISE_30]）：
+        //   WARN       档位本来就低 → 往上调
+        //   ADVISE_30  已经调到 60 但跑不动 → 调回 30，这台设备撑不住 60
+        val downgrade = verdict == FpsHint.ADVISE_30
+        // 日志里标明这一条是快判出来的还是等满 20 秒兜底出来的 —— 下次有人问「为什么弹得
+        // 这么早」，这一行就是答案。
+        val pathNote = if (fastPath) {
+            "quick scan: " + fpsLowStreak + " samples in a row below 60 fps, " + fpsLowActive +
+                    " of them moving"
+        } else {
+            "full window: observed " + (observedMs / 1000) + "s"
+        }
+        if (downgrade) {
+            AppLog.i(TAG, "Frame-rate hint: negotiated " + f + " fps but the measured peak is only "
+                    + fpsPeak + " fps over " + fpsActiveSamples + " active samples (" + pathNote
+                    + ") - this device cannot hold that tier, suggesting 30 fps instead")
+        } else {
+            AppLog.i(TAG, "Frame-rate hint: negotiated $f fps (measured peak " + fpsPeak
+                    + " fps over " + fpsActiveSamples + " active samples, tier " + tier
+                    + ", " + pathNote + ") - low, telling the user where to raise it")
+        }
+        // 标题**不随档位变**：20 帧档和 30 帧档说的其实是同一件事（「这条流没到 60」），
+        // 分别写成「投屏只有 20 帧」「投屏只有 30 帧」只是把同一条提醒换了个数字，
+        // 用户记住的是两个不同的弹窗。具体多少帧放在正文里，一处说清就够了。
+        val title = if (downgrade) "建议改成 30 帧" else "投屏帧率偏低"
+        // 「帧率越高，滑动越顺」这一句不单独成行：它解释的是上一句（帧率由手机端决定），
+        // 跟在后面读起来是一句话；单独占一段反而把正文撑成五行，在竖屏的小框里全是换行。
+        // 路径写全：只说到「设置」等于没指路，里面还有一级「显示设置」，
+        // 帧率在最底下的「帧率设置」里。
+        val body = if (downgrade) {
+            "手机端已经把帧率设成 " + f + " 帧，但这台手机实测峰值只有 " + fpsPeak + " 帧 —— " +
+                    "这一档它跑不满，掉了帧反而更卡，也更费电。\n\n" +
+                    "到手机端的「设置 → 显示设置 → 帧率设置」里改成 30 帧：" +
+                    "稳在 30 帧比「标称 " + f + "、实际 " + fpsPeak + "」顺得多。"
+        } else {
+            "画面是在本机解码播放的，帧率取决于手机端发出的编码帧率。" +
+                    "现在是 $shown 帧，滑动会发涩。\n\n" +
+                    "到手机端的「设置 → 显示设置 → 帧率设置」里改成 60 帧，画面会顺很多。"
+        }
         Ui.alert(
             this,
-            "投屏只有 $shown 帧",
-            // 「帧率越高，滑动越顺」这一句不再单独成行：它解释的是上一句
-            // （帧率由手机端决定），跟在后面读起来是一句话；单独占一段反而把正文撑成
-            // 五行，在竖屏的小框里全是换行。
-            "画面是在本机解码播放的，帧率取决于手机端发出的编码帧率。"
-                    + "现在是 $shown 帧，滑动会发涩。\n\n"
-                    // 路径写全：只说到「设置」等于没指路，里面还有一级「显示设置」，
-                    // 帧率在最底下的「帧率设置」里。
-                    + "到手机端的「设置 → 显示设置 → 帧率设置」里改成 60 帧，画面会顺很多。",
+            title,
+            body,
             arrayOf("不再提醒", "知道了"),
             arrayOf<Runnable?>(
                 Runnable {
@@ -3160,41 +3427,71 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         )
     }
 
-    /** 首页「投屏画面」那一行：连着报当前值，没连报上一次的（带「上次」后缀）。 */
+    /**
+     * 首页「投屏画面」那一行：连着报当前值，没连报按设置会用的尺寸。
+     *
+     * **只写分辨率，不写比例**：这一行的宽度就那么点，`1920×880 · 2.18:1` 会被挤成
+     * 两段，而比例是个心算得出来的派生值；要看比例，点开那一行，三个候选里都写着完整尺寸。
+     */
     private fun castResText(): String {
         if (videoKnown && videoW > 0 && videoH > 0) {
-            return videoW.toString() + "×" + videoH + " · " + ratioText(videoW, videoH)
+            return videoW.toString() + "×" + videoH
         }
         val fmt = link?.videoFormat()
         if (fmt != null && fmt[0] > 0 && fmt[1] > 0) {
-            return "约 " + fmt[0] + "×" + fmt[1] + " · " + ratioText(fmt[0], fmt[1])
+            return "约 " + fmt[0] + "×" + fmt[1]
         }
-        // 没连、也没协商过：显示上一次连接时的真实大小，比一个横杠有用得多
+        // ★ 没连上时显示「按现在的设置会投多大」，不是「上一次投了多大」。
+        //
+        // 这一行和「投屏画面」那个选择项就在同一页上：用户改完档往下看，如果这一行还是
+        // 上一轮的老数字（还挂着「上次」），看着就像没生效 —— 实际上它已经变了。
+        // 所以这里问 [plannedCastSize]（当前档位 + 当前屏幕 + 方向算出来的结果），
+        // 改档时只要刷一下这一行就能立刻对上。
+        //
+        // 也不加「下次」这类后缀：这一行要回答的就是「多大」，多两个字反而要多读一遍，
+        // 而这个状态（没连着）对每个用户都一样，没有信息量。
+        val p = plannedCastSize()
+        if (p[0] > 0 && p[1] > 0) {
+            return p[0].toString() + "×" + p[1]
+        }
+        // 连屏幕都拿不到（极早期）：只能退回上一次的实测值。同样不带后缀 ——
+        // 这一行在全站只出现两种形态：`1920×880` 和 `约 1920×880`。
         val lw = prefs?.lastCastW() ?: 0
         val lh = prefs?.lastCastH() ?: 0
         if (lw > 0 && lh > 0) {
-            return lw.toString() + "×" + lh + " · " + ratioText(lw, lh) + " · 上次"
+            return lw.toString() + "×" + lh
         }
         return "—"
     }
 
     /**
-     * 首页「手机屏幕」那一行：这台手机自己的屏幕（我们扮演的就是车机侧）。
+     * **下一次连接会用多大的编码尺寸**（宽, 高）。
      *
-     * 直接问 [encodeScreenSize]：它已经按「屏幕方向」设置把宽高摆好了，不需要再靠
-     * 「上一次投屏的横竖关系」去猜 —— 方向是设置里选定的，两行天然同向。
+     * 优先问链路 —— [CarlifePlusLink.encodeSize] 已经把「跟随车联设置」那一档的对端档位
+     * 也算进去了，和真正写到 `0x18007` 的值必定一致（不可能出现「首页写一个、实际报另一个」）。
+     * 链路还没建起来时（刚启动、还没点过「开始连接」）按设置自己算一遍，算法与
+     * [CarlifePlusLink.requestedSize] 保持一字不差。
      */
-    private fun screenResText(): String {
+    private fun plannedCastSize(): IntArray {
+        val e = link?.encodeSize()
+        if (e != null && e[0] > 0 && e[1] > 0) {
+            return e
+        }
         val s = encodeScreenSize()
         if (s[0] <= 0 || s[1] <= 0) {
-            return "—"
+            return intArrayOf(0, 0)
         }
-        return s[0].toString() + "×" + s[1] + " · " + ratioText(s[0], s[1])
+        val mode = prefs?.sizeMode() ?: Prefs.SIZE_UNSET
+        return if (mode == Prefs.SIZE_SCREEN) {
+            EncodeSize.snap(s[0], s[1])
+        } else {
+            EncodeSize.scaleToLongEdge(s[0], s[1], Prefs.SCALE_LONG_EDGE)
+        }
     }
 
-    /** 画面尺寸变了就把首页那两行刷一下（首页没显示时 setText 也是对 GONE 的 View 操作，很便宜）。 */
+    /** 画面尺寸变了就把首页那一行刷一下（首页没显示时 setText 也是对 GONE 的 View 操作，很便宜）。 */
     private fun updateHomeRes() {
-        home?.setResolutions(castResText(), screenResText())
+        home?.setResolutions(castResText())
     }
 
     /** 建链线程报状态时同步首页（标题按通道数推，细节用对端原话）。 */
@@ -3227,7 +3524,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         h.setState(title, text + (if (total > 0) "　$connected/$total" else ""), tone, action, true)
         h.setChannels(connected)
-        h.setResolutions(castResText(), screenResText())
+        h.setResolutions(castResText())
     }
 
     /** 主按钮：没连 → 开始；在等 → 停；已连 → 进投屏。 */
@@ -3496,6 +3793,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 算进「车机屏幕」，下次握手就用它。转屏本身会再触发一次，这里不能省：
             // 用户可能选完就重连，而 requestedOrientation 生效有延迟。
             syncEncodeSize()
+            // 尺寸换成新方向的之后再刷一次首页：上面那次 refresh 发生在 syncEncodeSize
+            // 之前，两行里的尺寸还是旧方向的。
+            updateHomeRes()
         }
     }
 
@@ -3577,6 +3877,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 AppLog.i(TAG, "Resolution source -> peer profile " + kw + "x" + kh
                         + (if (live[0] > 0) ", it was already the active one"
                            else ", back from the screen size"))
+                // 首页那一行立刻对上：否则用户看到的是上一轮的尺寸，像没生效
+                updateHomeRes()
                 if (castingLive() || lk.connectedCount() > 0) {
                     hint("已改成随车联设置（" + kw + "×" + kh + "），正在按它重新握手…")
                     // 不清记忆的那条重连：这次正是要带着这个尺寸再谈一次
@@ -3604,6 +3906,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     + (if (now) "renegotiating now" else "next connect")
                     + (if (known) ", stopped following the peer profile " + kw + "x" + kh
                        else ""))
+            // 首页那一行立刻换成新尺寸（见 [castResText] 的「下次」分支）
+            updateHomeRes()
             if (now) {
                 hint("已改成" + what + "，正在重新协商…（若车联用的是它自己的档位，"
                         + "它会退回那一档，属正常）")
@@ -3748,18 +4052,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 解码方式。两种都能出画面，差别只在「延迟」和「顺滑」之间取哪个：
+     * 解码方式。两种都能出画面，差别只在「跟手」与「顺滑」：
      * ```
-     *   本地  MediaCodec 解完直接 releaseOutputBuffer 上屏，没有队列 → 最快
-     *   Media3 ExoPlayer 有自己的时间轴、渲染器排队与丢帧追赶 → 更顺，但多一层延迟
+     *   本地  MediaCodec 解完直接 releaseOutputBuffer 上屏，没有队列、没有追赶 → 最跟手
+     *   Media3 ExoPlayer 有自己的时间轴、渲染器排队与丢帧追赶 → 更顺，但永远慢半拍
      * ```
-     * 选项名只留名字本身：「本地解码（低延迟，偶尔不顺）」这种解释性括号、以及
-     * 「尺寸: 原生 / 1920」这类额外项都不放进下拉框 —— 取舍写在下面的类注释里。
+     * **默认本地**（见 [Prefs.decoder] 的注释）：曾经以为 media3 抗花屏，按日志对下来
+     * 花屏与我们自己丢 P 帧有关，与引擎无关 —— 那就选跟手的那个。
+     * 选项名只留名字本身：解释性括号、「尺寸: 原生 / 1920」这类额外项都不放进下拉框。
      * 改了立刻生效：换引擎不用重连，只是把解码器重建一次（会等对端下一个关键帧）。
      */
     private fun pickDecoder(anchor: View) {
         val items = arrayOf("本地解码", "Media3解码")
-        Ui.dropdown(this, anchor, items, prefs?.decoder() ?: 0) { idx -> setDecoder(idx) }
+        Ui.dropdown(this, anchor, items, prefs?.decoder() ?: Prefs.DECODER_LOCAL) { idx -> setDecoder(idx) }
     }
 
     private fun setDecoder(v: Int) {
@@ -3784,14 +4089,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun pickConnMode(anchor: View) {
-        val items = arrayOf("自动连接", "手动连接")
-        Ui.dropdown(this, anchor, items, prefs?.connMode() ?: Prefs.MODE_AUTO) { idx ->
-            applyConnMode(if (idx == 1) Prefs.MODE_PEER else Prefs.MODE_AUTO)
+        // 档位与名字都从 Prefs 来：以后加品牌只动 Prefs，这里不用再对「下标 → 常量」
+        val modes = Prefs.connModes()
+        val items = Array(modes.size) { Prefs.connModeName(modes[it]) }
+        val cur = modes.indexOf(prefs?.connMode() ?: Prefs.MODE_OPLUS).coerceAtLeast(0)
+        Ui.dropdown(this, anchor, items, cur) { idx ->
+            applyConnMode(modes.getOrElse(idx) { Prefs.MODE_OPLUS })
         }
     }
 
     /**
-     * 切换连接模式。两种模式的建链方向相反，所以正在连的那条必须拆掉重来。
+     * 切换连接方式。两种方式的建链方向相反，所以正在连的那条必须拆掉重来。
      *
      * 切到手动连接时会弹一次说明。两种用法（连本机自己 / 连另一台设备）**要做的事是
      * 同一件**：打开车联，选「百度CarLife+」通道下的「无线连接」。所以文案只讲这一句，
@@ -3808,9 +4116,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         link?.setPeerMode(peer)
         link?.setPeerHint(if (peer) LanPeers.gateway(this) else null)
         settings?.refresh(p)
-        AppLog.i(TAG, "Connection mode -> " + Prefs.connModeName(v)
+        // 日志只写英文档位名（`oplus` / `manual`）：界面文案会随品牌调整，锚点不能跟着变
+        AppLog.i(TAG, "Connection mode -> " + Prefs.connModeTag(v)
                 + (if (peer) " (look for a CarLife phone side: this device or another one)"
-        else " (launch Car+ and connect to its local ports)"))
+        else " (launch the built-in Car+ and connect to its local ports)"))
         if (peer) {
             Ui.alert(
                 this,
@@ -3821,7 +4130,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 0
             )
         } else {
-            alert("已切回自动连接：会拉起车机端再连本机端口")
+            alert("已切到「" + Prefs.connModeName(v) + "」：会拉起车机端再连本机端口")
         }
         if (linkWanted) {
             reconnectImpl(false)
@@ -3833,9 +4142,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         p.setDebug(v)
         // 唯一的写入点：用户自己在设置里切。**没有任何别处会把调试模式置回 false** ——
         // 默认是关的，一旦用户打开就保持打开（重启、断开、切页、进画中画都不关）。
-        // 开关切换时同步日志记录闸门 —— 关掉的瞬间就不再收新行进缓冲/落盘，
-        // 打开则从这一刻开始记（崩溃记录归 Crash 管，不受影响）。
-        AppLog.setRecord(v)
+        // 调试开关**不再动日志闸门**：记录是一直开着的（关掉调试只是不再显示 HUD/调试栏），
+        // 这样「平时不记录、出问题才想开」这条最容易丢现场的路就没了。
         AppLog.i(TAG, "Debug mode -> " + (if (v) "on" else "off"))
         applyDebugVisibility()
         home?.refresh(p)
@@ -4395,6 +4703,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         gesture = false
         val lk = link ?: return false
+        if (multiActive) {
+            // 复合通道也要补一个 ACTION_UP，否则对端停在「按住」状态
+            closeMultiTouch()
+            return true
+        }
         val ok = lk.sendTouch(CarlifeTouch.MSG_UP, CarlifeTouch.body(lastPx, lastPy))
         if (ok) {
             AppLog.i(TAG, "Sending TOUCH UP -> (" + lastPx + "," + lastPy
@@ -4561,10 +4874,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 证明这一轮够顺（换了档位正好要重新判）。
         fpsPeak = 0
         fpsActiveSamples = 0
+        fpsLowStreak = 0
+        fpsLowActive = 0
         fpsObserveEnd = 0L
         fpsWarmUntil = 0L
-        // 音频提示是「一旦收到成规模 PCM 就永久闭嘴」的语义，不按轮重置：
-        // 它不是建议，是既成事实的通知（见 maybeWarnTunnelAudio）。
+        // 音频提醒按轮重置：这是**强制提醒**（没有「不再提醒」），每次连上只要
+        // 互联通道真的在搬音频，就再提醒一次 —— 不提醒等于让用户一直没声音。
+        saidAudioWarn = false
+        mediaAudioBytes = 0
+        ttsAudioBytes = 0
         videoW = 0
         videoH = 0
         videoKnown = false
@@ -5110,6 +5428,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** @param prefix 插在日志最前面的内容（用来贴上次的崩溃报告）。 */
     private fun showLog(prefix0: String?) {
         val panel = logPanel ?: return
+        logRecBtn?.text = if (AppLog.recording()) "停止记录" else "开始记录"
         if (logText == null) {
             return
         }
@@ -5547,6 +5866,43 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *  1. 落在黑边上不发 DOWN —— 对端会把那一下当成真点击；
      *  2. DOWN/MOVE/UP 必须配对，重复 DOWN 对端会抛 `duplicate down`；
      *  3. 不知道真实视频尺寸时一个字节都不发，否则坐标全错。
+     *
+     * ### 多指：一条消息带两个触点（第 113 章，反编译官方车机端确认）
+     *
+     * 官方 `0x68001` 的负载是 `CarlifeTouchAction`，proto 定义里有 **5 个字段**：
+     *
+     * ```proto
+     * message CarlifeTouchAction {
+     *     required int32 action   = 1;   // 原始 MotionEvent 动作码（含指针索引）
+     *     required int32 x        = 2;   // 指针 0 的 x
+     *     required int32 y        = 3;   // 指针 0 的 y
+     *     optional int32 pointerx = 4;   // ★ 指针 1 的 x
+     *     optional int32 pointery = 5;   // ★ 指针 1 的 y
+     * }
+     * ```
+     *
+     * 官方车机端的实现（`Lh8/b.b()`，反编译得到）是：
+     *
+     * ```java
+     * b.setAction(event.getAction());                 // 261 / 262 这种带索引的原值
+     * b.setX(getX() * videoW / viewW);                // 指针 0
+     * b.setY(getY() * videoH / viewH);
+     * if (event.getPointerCount() > 1) {              // ★ 第二根手指塞进同一条消息
+     *     b.setPointerx(getX(1) * videoW / viewW);
+     *     b.setPointery(getY(1) * videoH / viewH);
+     * }
+     * ```
+     *
+     * 也就是说多指**不是**「每根手指各发一条 MOVE」—— 一条消息就能同时表达两个触点。
+     * 我们前几版一直没填 `pointerx/pointery`，对端自然永远只看到一个触点：
+     * 先是两条 MOVE 互相抢「当前指针」（表现为旋转），后来只发一根（表现为缩放不了）。
+     *
+     * ### 两条通道
+     *
+     * ```
+     * 触摸方式 = 多指（默认）  整笔走 0x68001，单指也走这里（官方就是这么统一的）
+     * 触摸方式 = 单指（兼容）  整笔走 0x68002/3/4，行为和加多指之前完全一样
+     * ```
      */
     private fun onRootTouch(v: View, e: MotionEvent): Boolean {
         val sv = surfaceView ?: return false
@@ -5582,16 +5938,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
                 // 上一笔的 UP 没送到就要先补一个：对端（Car+ / CarLife 引擎）的
                 // `onActionDownEvent` 里有一道 latch —— 缺抬起会让 eventIng 永远是 true，
-                // 之后每一次 DOWN 都被丢掉，MOVE 又被判成 error 事件，整块屏就此死掉
-                // （参考实现 CarPToCarL 的现场结论；我们的症状「点了全都没反应」一致）。
+                // 之后每一次 DOWN 都被丢掉，整块屏就此死掉。
                 if (gesture) {
                     AppLog.w(TAG, "Previous touch had no UP: compensating UP ("
                             + lastPx + "," + lastPy + ") before the new DOWN")
-                    sendRaw(CarlifeTouch.MSG_UP, lastPx, lastPy, "UP (compensated)")
+                    sendRaw(CarlifeTouch.MSG_ACTION, lastPx, lastPy, "UP (compensated)")
                 }
                 gesture = true
+                multiActive = true
                 lastMoveAt = 0
-                send(CarlifeTouch.MSG_DOWN, x, y, left, top, w, h, "DOWN")
+                sendTouchAction(e, left, top, w, h, "DOWN")
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (gesture) {
+                    sendTouchAction(e, left, top, w, h, "POINTER_DOWN")
+                }
                 return true
             }
 
@@ -5604,16 +5967,25 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     return true
                 }
                 lastMoveAt = now
-                send(CarlifeTouch.MSG_MOVE, x, y, left, top, w, h, "MOVE")
+                sendTouchAction(e, left, top, w, h, "MOVE")
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (gesture) {
+                    sendTouchAction(e, left, top, w, h, "POINTER_UP")
+                }
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (gesture) {
                     gesture = false
-                    // 抬起坐标按「按下点」收尾：手指离开时 Android 常带一点抖动，
-                    // 用它当落点会把点击算到相邻控件上。
-                    send(CarlifeTouch.MSG_UP, x, y, left, top, w, h, "UP")
+                    multiActive = false
+                    sendTouchAction(
+                        e, left, top, w, h,
+                        if (e.actionMasked == MotionEvent.ACTION_CANCEL) "UP (cancel)" else "UP"
+                    )
                 }
                 return true
             }
@@ -5622,34 +5994,39 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
-    /** 直接按视频像素发一条（补发 UP 用，不再经过屏幕坐标换算）。 */
-    private fun sendRaw(msgId: Int, px: Int, py: Int, what: String) {
-        val lk = link ?: return
-        val pic = pictureSize()
-        val cx = px.coerceIn(0, (pic[0] - 1).coerceAtLeast(0))
-        val cy = py.coerceIn(0, (pic[1] - 1).coerceAtLeast(0))
-        val ok = lk.sendTouch(msgId, CarlifeTouch.body(cx, cy))
-        if (ok) {
-            AppLog.i(TAG, "TOUCH " + what + " -> (" + cx + "," + cy + ")")
-        }
-    }
+    // ------------------------------------------------------------ 多指
 
-    private fun send(
-        msgId: Int, x: Float, y: Float,
-        left: Int, top: Int, w: Int, h: Int, what: String
+    /**
+     * 发一条复合动作报文：**一条消息带两个触点**（官方车机端就是这么发的）。
+     *
+     * - `action` 用 `event.action` 原值 —— `POINTER_DOWN/UP` 天然带指针索引
+     *   （261 / 262），MOVE 是 2，DOWN/UP 是 0/1；
+     * - `x, y` = 指针 0；`pointerx, pointery` = 指针 1（只有一根手指时不填）。
+     */
+    private fun sendTouchAction(
+        e: MotionEvent, left: Int, top: Int, w: Int, h: Int, what: String
     ) {
         val lk = link ?: return
-        // 必须和画面层用同一份尺寸（pictureSize），否则「层按 A 摆、坐标按 B 算」
         val pic = pictureSize()
-        if (pic[0] <= 0 || pic[1] <= 0) {
+        if (pic[0] <= 0) {
             return
         }
-        val p = TouchMap.toVideo(x, y, left, top, w, h, pic[0], pic[1])
-        // 越界钳位：`f6` 那两个字段是 int32，但对端按自己的画布比，超出去会被丢
-        // （或被钳到边上，表现为「点哪儿都像点在角上」）。
-        lastPx = p[0].coerceIn(0, pic[0] - 1)
-        lastPy = p[1].coerceIn(0, pic[1] - 1)
-        val ok = lk.sendTouch(msgId, CarlifeTouch.body(lastPx, lastPy))
+        val p0 = pointOf(e, 0, left, top, w, h, pic)
+        // 补发 UP 用它
+        lastPx = p0[0]
+        lastPy = p0[1]
+        var p1x = -1
+        var p1y = -1
+        if (e.pointerCount > 1) {
+            // 官方只处理 index 1：协议里也只有一组 pointerx/pointery，三指以上没法表达
+            val p1 = pointOf(e, 1, left, top, w, h, pic)
+            p1x = p1[0]
+            p1y = p1[1]
+        }
+        val ok = lk.sendTouch(
+            CarlifeTouch.MSG_ACTION,
+            CarlifeTouch.actionBody(e.action, p0[0], p0[1], p1x, p1y)
+        )
         touchSent++
         if (!ok) {
             touchFail++
@@ -5657,12 +6034,57 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 AppLog.w(TAG, "TOUCH channel is not connected, $what dropped ("
                         + lk.connectedCount() + "/" + CHANNEL_COUNT + ")")
             }
-        } else if (what != "MOVE" || touchSent % 10 == 0L) {
-            // DOWN/UP 一条不漏（手势边界出问题全靠这两行定位），MOVE 每 10 条抽一条。
-            AppLog.i(TAG, "TOUCH " + what + " -> (" + lastPx + "," + lastPy + ") raw=("
-                    + p[0] + "," + p[1] + ") box=" + w + "x" + h + "@" + left + "," + top
-                    + " pic=" + pic[0] + "x" + pic[1] + " event #" + touchSent
+            return
+        }
+        if (what != "MOVE" || touchSent % 10 == 0L) {
+            AppLog.i(TAG, "TOUCH " + what + " action=" + e.action
+                    + " p0=(" + p0[0] + "," + p0[1] + ")"
+                    + (if (p1x >= 0) " p1=(" + p1x + "," + p1y + ")" else "")
+                    + " pointers=" + e.pointerCount
+                    + " event #" + touchSent
                     + " " + (if (lk.touchEncrypted()) "encrypted" else "plain"))
+        }
+    }
+
+    /**
+     * 结束复合通道的一笔手势 —— **只给「没有 MotionEvent 可读」的场景用**（断开连接前补 UP）。
+     *
+     * 正常抬手走 [onRootTouch] 的 `ACTION_UP` 分支，那里有真实坐标。
+     */
+    private fun closeMultiTouch() {
+        if (!multiActive) {
+            return
+        }
+        sendRaw(CarlifeTouch.MSG_ACTION, lastPx, lastPy, "UP (before disconnect)")
+        multiActive = false
+    }
+
+    /** 某个指针的屏幕坐标 → 视频坐标（钳到画面内）。 */
+    private fun pointOf(
+        e: MotionEvent, i: Int, left: Int, top: Int, w: Int, h: Int, pic: IntArray
+    ): IntArray {
+        val p = TouchMap.toVideo(e.getX(i), e.getY(i), left, top, w, h, pic[0], pic[1])
+        return intArrayOf(
+            p[0].coerceIn(0, (pic[0] - 1).coerceAtLeast(0)),
+            p[1].coerceIn(0, (pic[1] - 1).coerceAtLeast(0))
+        )
+    }
+
+    /** 直接按视频像素发一条（补发 UP 用，不再经过屏幕坐标换算）。 */
+    private fun sendRaw(msgId: Int, px: Int, py: Int, what: String) {
+        val lk = link ?: return
+        val pic = pictureSize()
+        val cx = px.coerceIn(0, (pic[0] - 1).coerceAtLeast(0))
+        val cy = py.coerceIn(0, (pic[1] - 1).coerceAtLeast(0))
+        // 复合通道补发的是 ACTION_UP（复合动作报文）；单点通道补发的是 0x68003
+        val body = if (msgId == CarlifeTouch.MSG_ACTION) {
+            CarlifeTouch.actionBody(CarlifeTouch.ACTION_UP, cx, cy, -1, -1)
+        } else {
+            CarlifeTouch.body(cx, cy)
+        }
+        val ok = lk.sendTouch(msgId, body)
+        if (ok) {
+            AppLog.i(TAG, "TOUCH " + what + " -> (" + cx + "," + cy + ")")
         }
     }
 
@@ -5870,6 +6292,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
+    /**
+     * 统计心跳的间隔：前台 500ms，**看不见时 2 秒**。
+     *
+     * 这个循环里三件事的急迫程度完全不同：
+     * ```
+     *   HUD 文本      → 只在调试面板打开时才拼（见 [stats]），前台 2Hz 正好
+     *   画面层对账    → 只在投屏页做（[healLayerSize] 自己判断），出问题也是人眼看着的时候
+     *   media3 兜底   → 判定窗口本来就是 3 秒，2 秒粒度照样抓得住
+     * ```
+     * 以前不管在不在前台一律 500ms —— 退到后台之后仍然每秒叫醒两次 CPU，
+     * 而这期间上面三件事一件都不会发生。降回 0.5Hz 对功能没有影响。
+     */
+    private fun tickMs(): Long = if (resumed) STATS_TICK_MS else STATS_TICK_BG_MS
+
     private val stats = object : Runnable {
         override fun run() {
             if (isFinishing) {
@@ -5877,7 +6313,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             val lk = link
             if (lk == null) {
-                ui.postDelayed(this, 500)
+                ui.postDelayed(this, tickMs())
                 return
             }
             val now = System.currentTimeMillis()
@@ -5933,104 +6369,110 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             } else {
                 hs = "进行中"
             }
-            val sb = StringBuilder()
-            sb.append("通道 ").append(lk.connectedCount()).append('/').append(CHANNEL_COUNT)
-                .append("　握手 ").append(hs)
-            val fmt = lk.videoFormat()
-            if (fmt != null) {
-                sb.append("　协商 ").append(fmt[0]).append('x').append(fmt[1])
-                    .append('@').append(fmt[2])
-            }
-            val a = avc
-            sb.append('\n').append("画面 ")
-                .append(if (videoKnown) "" + videoW + "x" + videoH else "未知")
-                .append("　块 ").append(chunkSeen)
-                .append("　帧 ").append(a?.units() ?: 0)
-            if (decoder != null) {
-                val d = decoder!!
-                sb.append('\n').append("解码 ").append(rendered)
-                    .append("　丢 ").append(d.dropped())
-                    .append("　").append(fps).append("fps")
-                    .append("　解码器 ").append(d.opens()).append(" 次")
-                    .append("　视频 ").append(bytes(lk.rxOf(CarlifeChannel.VIDEO)))
-                    .append("　触摸 ").append(touchSent)
-                if (touchFail > 0) {
-                    sb.append("(失败 ").append(touchFail).append(')')
+            // ★ 调试面板关着就整段不拼。
+            //
+            // 以前只 gate 了最后那一行 setText：StringBuilder 照拼 30 多次 append
+            // （含 String.format、字节换算、几个 getter），而 HUD 绝大多数时间是 GONE —
+            // 2Hz 的主线程白跑一趟，顺手还制造一堆临时字符串让 GC 收拾。
+            val hd = hud
+            if (hd != null && hd.visibility == View.VISIBLE) {
+                val sb = StringBuilder()
+                sb.append("通道 ").append(lk.connectedCount()).append('/').append(CHANNEL_COUNT)
+                    .append("　握手 ").append(hs)
+                val fmt = lk.videoFormat()
+                if (fmt != null) {
+                    sb.append("　协商 ").append(fmt[0]).append('x').append(fmt[1])
+                        .append('@').append(fmt[2])
                 }
-                if (useM3) {
-                    val m = m3
-                    if (m != null) {
-                        sb.append('\n').append("M3 ").append(m.decoderName())
-                            .append("　").append(m.stateText())
-                            .append("　出画 ").append(m.latencyMs()).append("ms")
-                            .append("　积压 ").append(m.lagMs()).append("ms")
-                            .append("　队 ").append(m.backlog()).append("帧")
-                        if (m.cutMs() > 0) {
-                            sb.append("　抹平 ").append(m.cutMs()).append("ms")
+                val a = avc
+                sb.append('\n').append("画面 ")
+                    .append(if (videoKnown) "" + videoW + "x" + videoH else "未知")
+                    .append("　块 ").append(chunkSeen)
+                    .append("　帧 ").append(a?.units() ?: 0)
+                if (decoder != null) {
+                    val d = decoder!!
+                    sb.append('\n').append("解码 ").append(rendered)
+                        .append("　丢 ").append(d.dropped())
+                        .append("　").append(fps).append("fps")
+                        .append("　解码器 ").append(d.opens()).append(" 次")
+                        .append("　视频 ").append(bytes(lk.rxOf(CarlifeChannel.VIDEO)))
+                        .append("　触摸 ").append(touchSent)
+                    if (touchFail > 0) {
+                        sb.append("(失败 ").append(touchFail).append(')')
+                    }
+                    if (useM3) {
+                        val m = m3
+                        if (m != null) {
+                            sb.append('\n').append("M3 ").append(m.decoderName())
+                                .append("　").append(m.stateText())
+                                .append("　出画 ").append(m.latencyMs()).append("ms")
+                                .append("　积压 ").append(m.lagMs()).append("ms")
+                                .append("　队 ").append(m.backlog()).append("帧")
+                            if (m.cutMs() > 0) {
+                                sb.append("　抹平 ").append(m.cutMs()).append("ms")
+                            }
+                            if (m.trimming()) {
+                                sb.append("　追赶 ").append(M3VideoSource.fmtSpeed(m.speed())).append('x')
+                            }
+                            if (m.dropped() > 0) {
+                                sb.append("　丢 ").append(m.dropped())
+                            }
                         }
-                        if (m.trimming()) {
-                            sb.append("　追赶 ").append(M3VideoSource.fmtSpeed(m.speed())).append('x')
-                        }
-                        if (m.dropped() > 0) {
-                            sb.append("　丢 ").append(m.dropped())
+                    } else {
+                        val cd = CodecPicker.chosenShort()
+                        if (cd != null) {
+                            sb.append('\n').append("硬解 ").append(cd)
                         }
                     }
-                } else {
-                    val cd = CodecPicker.chosenShort()
-                    if (cd != null) {
-                        sb.append('\n').append("硬解 ").append(cd)
+                    val au2 = audio
+                    if (au2 != null) {
+                        sb.append('\n').append("音频 ").append(au2.format())
+                            .append("　块 ").append(pcmFrames)
+                            .append("　写 ").append(CarlifeAudio.human(au2.bytesOut()))
+                            // 「写进去」和「声卡真的在放」是两件事，必须分开看：
+                            // 写入涨、播放头不动 = 设备没消费（路由/独占），代码这边无解
+                            .append("　声卡 ").append(au2.headFrames()).append("帧")
+                            .append("　").append(au2.playStateText())
+                            .append("　音量 ").append(au2.volumeText())
+                            .append("　").append(au2.routeText())
+                            // 体检：有数据却没声音时，这一行直接把「静音 / 密文 / 正常」分开
+                            .append('\n').append("　").append(au2.probeText())
+                            // 累计值一旦响过一次就永远是「正常」，所以「现在有没有声音」看窗口
+                            .append('\n').append("　最近5秒 ").append(au2.windowText())
+                    }
+                    // 导航播报（TTS 通道）单独记账：0 块就说明对端压根没往这条通道送东西，
+                    // 那样「导航没声音」就不是播放的问题，而是通道/消息号的问题。
+                    val na = nav
+                    val ttsRaw = lk.rxOf(CarlifeChannel.TTS)
+                    sb.append('\n').append("播报 ")
+                    if (na == null) {
+                        sb.append("未启用")
+                    } else if (ttsBlocks == 0L) {
+                        sb.append(if (ttsRaw == 0L)
+                            "TTS 通道 0 字节（对端没往这条送）"
+                        else "TTS 原始 " + bytes(ttsRaw) + "／成帧 " + ttsFrames
+                                + "（字节在涨但成不了帧 = 这条通道卡住了）")
+                    } else {
+                        sb.append(na.format()).append("　成帧 ").append(ttsFrames)
+                            .append("　块 ").append(ttsBlocks)
+                            .append("　混入 ").append(CarlifeAudio.human(na.bytesOut()))
+                            .append("　积压 ").append(navMix?.pendingMs() ?: 0).append("ms")
+                            .append("　限幅 ").append(navMix?.clipped() ?: 0)
+                            .append(if (ttsOddLen > 0) "　非音频块 $ttsOddLen" else "")
+                            .append("　").append(na.status())
+                            // 取证：这一段直接把「是不是裸 PCM / 有没有帧头」写在屏幕上，
+                            // 不用再靠听感猜（也不用等我分析日志）
+                            .append('\n').append("　").append(ttsStat.verdict())
+                            .append('\n').append("　").append(na.probeText())
                     }
                 }
-                val au2 = audio
-                if (au2 != null) {
-                    sb.append('\n').append("音频 ").append(au2.format())
-                        .append("　块 ").append(pcmFrames)
-                        .append("　写 ").append(CarlifeAudio.human(au2.bytesOut()))
-                        // 「写进去」和「声卡真的在放」是两件事，必须分开看：
-                        // 写入涨、播放头不动 = 设备没消费（路由/独占），代码这边无解
-                        .append("　声卡 ").append(au2.headFrames()).append("帧")
-                        .append("　").append(au2.playStateText())
-                        .append("　音量 ").append(au2.volumeText())
-                        .append("　").append(au2.routeText())
-                        // 体检：有数据却没声音时，这一行直接把「静音 / 密文 / 正常」分开
-                        .append('\n').append("　").append(au2.probeText())
-                        // 累计值一旦响过一次就永远是「正常」，所以「现在有没有声音」看窗口
-                        .append('\n').append("　最近5秒 ").append(au2.windowText())
-                }
-                // 导航播报（TTS 通道）单独记账：0 块就说明对端压根没往这条通道送东西，
-                // 那样「导航没声音」就不是播放的问题，而是通道/消息号的问题。
-                val na = nav
-                val ttsRaw = lk.rxOf(CarlifeChannel.TTS)
-                sb.append('\n').append("播报 ")
-                if (na == null) {
-                    sb.append("未启用")
-                } else if (ttsBlocks == 0L) {
-                    sb.append(if (ttsRaw == 0L)
-                        "TTS 通道 0 字节（对端没往这条送）"
-                    else "TTS 原始 " + bytes(ttsRaw) + "／成帧 " + ttsFrames
-                            + "（字节在涨但成不了帧 = 这条通道卡住了）")
-                } else {
-                    sb.append(na.format()).append("　成帧 ").append(ttsFrames)
-                        .append("　块 ").append(ttsBlocks)
-                        .append("　混入 ").append(CarlifeAudio.human(na.bytesOut()))
-                        .append("　积压 ").append(navMix?.pendingMs() ?: 0).append("ms")
-                        .append("　限幅 ").append(navMix?.clipped() ?: 0)
-                        .append(if (ttsOddLen > 0) "　非音频块 $ttsOddLen" else "")
-                        .append("　").append(na.status())
-                        // 取证：这一段直接把「是不是裸 PCM / 有没有帧头」写在屏幕上，
-                        // 不用再靠听感猜（也不用等我分析日志）
-                        .append('\n').append("　").append(ttsStat.verdict())
-                        .append('\n').append("　").append(na.probeText())
-                }
-            }
-            // 调试模式关掉时 HUD 根本不可见 —— 别每 500ms 拼一大段字符串再 setText
-            if (hud != null && hud!!.visibility == View.VISIBLE) {
-                hud!!.text = sb.toString()
+
+                hd.text = sb.toString()
             }
             // 画面层对账：「关调试 / 首连 / 从设置回来不全屏」都发生在没有任何
             // 布局回调的时刻，只能靠这条常驻巡检兜底（不一致才动手，正常时零开销）。
             healLayerSize()
-            ui.postDelayed(this, 500)
+            ui.postDelayed(this, tickMs())
         }
     }
 
@@ -6125,6 +6567,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         /** 触摸 MOVE 的最小间隔：60Hz 够顺，再密只会把 TOUCH 通道灌满。 */
         private const val MOVE_INTERVAL_MS = 16L
 
+
         /**
          * 断开与重连之间的空档（ms）。
          *
@@ -6150,11 +6593,28 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         private const val LOG_TICK_MS = 1000L
 
         /**
-         * 帧率观察的兜底上限（ms）：预热结束后最多等这么久，还攒不够「画面在动」的证据就放弃。
+         * 统计心跳（前台）：HUD 要跟着走，500ms 一刷正好。
+         *
+         * 这也是 media3「推了帧却不上屏」的兜底采样点 —— 判定窗口是 3 秒，
+         * 500ms 粒度足够，别指望它能更快。
+         */
+        private const val STATS_TICK_MS = 500L
+
+        /**
+         * 统计心跳（**看不见的时候**）：2 秒一次。
+         *
+         * 退到后台之后 HUD 不显示、画面层对账不适用，只剩 media3 兜底还需要跑，
+         * 而它的窗口是 3 秒 —— 2 秒采样最多晚 2 秒发现，换来的是把这 2Hz 的
+         * 唤醒降回 0.5Hz（车机上「放着不动也在热」的一大半就是这类心跳）。
+         */
+        private const val STATS_TICK_BG_MS = 2000L
+
+        /**
+         * 帧率观察的兜底上限（ms）：预热结束后最多等这么久，还攒不够证据就放弃。
          *
          * 判据已经不是固定窗口了（见 [maybeWarnFps]），正常情况下会一直等到有结论；
          * 这个上限只为「用户连上之后一直不碰屏幕、画面全程静止」这一种情况准备 ——
-         * 那时什么都不该提示，但也不能每 500ms 一直空转下去。
+         * 那时什么都不该提示，但也不能每秒一直空转下去。
          */
         private const val FPS_OBSERVE_MAX_MS = 120000L
 
@@ -6163,11 +6623,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
          *
          * 重连（尤其是换分辨率之后）头一两秒解码器还在追时间轴（日志里的
          * `Playback speed 1.30x ... catching up`），这一段的 [fps] 本来就偏低。
+         *
+         * V138 从 1.2 秒抬到 2 秒：判据改成「连续 5 个采样都低」之后，起步这几拍
+         * 不再靠 20 秒的长窗口去吸收，只能靠预热先避开 —— 多等 0.8 秒换掉一次误报。
          */
-        private const val FPS_WARMUP_MS = 1200L
+        private const val FPS_WARMUP_MS = 2000L
 
-        /** 观察窗口内的采样间隔（ms）。[fps] 本身每秒才算一次，500ms 采一次不会漏峰。 */
-        private const val FPS_SAMPLE_MS = 500L
+        /**
+         * 采样间隔（ms）：**必须对齐 [fps] 的更新周期**（1 秒一次）。
+         *
+         * 原来这里是 500ms，而 [fps] 每秒才刷新一次 —— 于是同一个数值被记两次，
+         * 「攒够 N 个采样点」实际只覆盖了 N/2 秒。判据以为自己看了 4 秒，
+         * 其实只看了 2 秒，这就是「太容易误报」的一半原因。
+         */
+        private const val FPS_SAMPLE_MS = 1000L
 
         /**
          * 抖音主页的唯一身份：`sec_uid`（账号的加密 id，一人一个、不会变）。
