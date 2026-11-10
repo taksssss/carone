@@ -84,6 +84,7 @@ public final class SelfTest {
         testPcmSine();
         testPcmCipher();
         testPcmOddLength();
+        testPcmNoiseLike();
         testPcmAccumulator();
 
         System.out.println("[14] 关键帧闸门（换解码器之后只放行 IDR，别的字节不许进硬解）");
@@ -112,6 +113,9 @@ public final class SelfTest {
 
         System.out.println("[21] 播报混进主轨（只留一条 AudioTrack —— 系统再没有第二条流可折腾）");
         testNavMix();
+        testResampleStream();
+        testNavMix44100();
+        testNavPrefill();
 
         System.out.println("[22] 混音不许破音（软限幅 / 静音不压音乐 / 结束平滑回满 / 帧对齐）");
         testNavNoBreak();
@@ -596,31 +600,57 @@ public final class SelfTest {
      *   只认协商帧率    → 协商报 30、画面明明很顺也照弹（太苛刻）
      *   只看固定窗口    → 刚连上画面是定住的（手机端发的是变率流，不动就不发帧），
      *                    这段峰值必然低 → 明明不卡也提示
-     *   先证明画面在动  → 现在的做法：静止的那些采样点不算证据，攒够了才下结论
+     *   先证明画面在动  → 静止的那些采样点不算证据，攒够了才下结论
+     *   4 秒就下结论    → V106 的前身：随手划两下就够数，60 帧档起步那几拍被判低
+     *   再看够 20 秒    → V106 的做法：时间闸门 + 10 秒动画面，两个都满足才判 ——
+     *                    误报是压住了，但真卡时提示要等 21 秒，用户早就滑完了
+     *   连续 5 秒都低    → 现在的做法（V138）：一冲高就清零，只有「一直低」才留证据，
+     *                    约 7 秒出声；20 秒那条退回成「断断续续地动」的兜底
      * ```
-     * 现在的规矩分两层：(1) 峰值高过 30 就认定 60 帧档，不提示；
-     * (2) 峰值不高时，必须先在「画面在动」的区间里攒够 ACTIVE_SAMPLES 个采样点，
-     * 才承认「这条流确实跑在这个帧率上」—— 证据不足返回 SKIP_STILL，让调用方继续等。
+     * 现在的规矩分四层：(1) 峰值高过 30 就认定 60 帧档跑得动，不提示（不等时间）；
+     * (2) 快判 `quickVerdict`：连续 QUICK_SAMPLES 个采样都低、且动过 QUICK_ACTIVE 个，
+     * 立刻按协商值分成两个方向相反的结论；(3) 快判说「还早」时退回 `decision` 的
+     * 20 秒闸门 + ACTIVE_SAMPLES 个动画面（兜住「动一秒停一秒」）；
+     * (4) 有证据之后按协商值分成两个方向相反的结论：
+     * 协商 60/120 的是「这台设备撑不住 60」，劝**调回 30**（ADVISE_30）；
+     * 协商 20/30 的是「档位本来就低」，劝**往上调**（WARN）。
      */
     private static void testFpsHint() {
         final int NONE = 0;      // 一帧都没测到
         final int P_25 = 25;
+        final int P_28 = 28;
         final int P_45 = 45;
         // 「画面在动的证据」够不够：MOVED = 攒够了，STILL = 连上之后画面一直定住
         final int MOVED = FpsHint.ACTIVE_SAMPLES;
         final int STILL = 0;
+        // 时间闸门：三个参数的 decision() 等价于「时间已经看够了」，下面单列一组考时间
+        final long WATCHED = FpsHint.OBSERVE_MIN_MS;
+        final long TOO_SOON = FpsHint.OBSERVE_MIN_MS - 1;
 
-        check("协商 60 帧 → 不提示",
-                FpsHint.decision(60, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
-        check("协商 120 帧 → 不提示",
-                FpsHint.decision(120, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
+        // ---- V105：协商到了 60 帧档、实测却跑不到 31 帧 —— 低端机型上最常见的那种「调了也卡」
+        check("协商 60、峰值 28、动过 → 建议调回 30 帧",
+                FpsHint.decision(60, P_28, MOVED) == FpsHint.ADVISE_30);
+        check("协商 120、峰值刚好 30 → 同样建议调回 30（边界：没「超过」30）",
+                FpsHint.decision(120, FpsHint.MEASURED_ENOUGH, MOVED) == FpsHint.ADVISE_30);
+        check("协商 60、峰值 25 → 也是劝降（20 几帧在 60 档上更难稳）",
+                FpsHint.decision(60, P_25, MOVED) == FpsHint.ADVISE_30);
+        check("协商 60、峰值 31 → 跑得动 60 档，不提示",
+                FpsHint.decision(60, FpsHint.MEASURED_ENOUGH + 1, MOVED) == FpsHint.SKIP_MEASURED);
+        check("协商 60、峰值 28、画面没动过 → 先等证据，别急着劝降",
+                FpsHint.decision(60, P_28, STILL) == FpsHint.SKIP_STILL);
+        check("协商 59、峰值 28 → 仍是「档位低，往上调」（不能反着劝）",
+                FpsHint.decision(59, P_28, MOVED) == FpsHint.WARN);
+        check("协商 60、一帧没测到且证据不足 → 继续等",
+                FpsHint.decision(60, NONE, STILL) == FpsHint.SKIP_STILL);
+        check("攒够了在动的采样却一帧没测到（自相矛盾）→ 不下结论",
+                FpsHint.decision(60, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
+
         check("对端没报帧率（max(1,…) 兜成 1）→ 不提示",
                 FpsHint.decision(1, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
         check("还没协商（0）→ 不提示", FpsHint.decision(0, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
         check("负数不当数值看 → 不提示", FpsHint.decision(-1, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
-        check("协商 30 帧 → 提示", FpsHint.decision(30, NONE, MOVED) == FpsHint.WARN);
-        check("协商 20 帧 → 提示", FpsHint.decision(20, NONE, MOVED) == FpsHint.WARN);
-        check("协商 59 帧也算不足 → 提示", FpsHint.decision(59, NONE, MOVED) == FpsHint.WARN);
+        check("协商 30 帧、峰值 28 → 提示往上调", FpsHint.decision(30, P_28, MOVED) == FpsHint.WARN);
+        check("协商 20 帧、峰值 18 → 提示往上调", FpsHint.decision(20, 18, MOVED) == FpsHint.WARN);
 
         // ---- V79：实测峰值高过 30 帧就认定对端配的是 60 帧档
         check("协商 30 帧但实测峰 45 帧 → 不提示（放宽判据的核心）",
@@ -635,8 +665,8 @@ public final class SelfTest {
                 FpsHint.decision(30, FpsHint.MEASURED_ENOUGH + 1, MOVED) == FpsHint.SKIP_MEASURED);
         check("实测峰低于协商值不反向判（25 < 30 只是没测满，不等于卡）",
                 FpsHint.decision(30, P_25, MOVED) == FpsHint.WARN);
-        check("实测峰 0（静止画面一帧没测到）按不知道处理，看协商值",
-                FpsHint.decision(60, NONE, MOVED) == FpsHint.SKIP_ENOUGH);
+        check("实测峰 0、证据够（矛盾输入）→ 不下结论，别凭它劝人改设置",
+                FpsHint.decision(30, NONE, MOVED) == FpsHint.SKIP_UNKNOWN);
 
         // ---- V98：刚连上画面定住那几秒不能当「卡」的证据（手机端发的是变率流）
         check("刚连上画面定住、协商 30 → 证据不足，先不提示",
@@ -649,18 +679,62 @@ public final class SelfTest {
                 FpsHint.decision(30, P_25, MOVED) == FpsHint.WARN);
         check("证据不足但峰值已经 45 → 立刻判 60 帧档，不用等",
                 FpsHint.decision(30, P_45, STILL) == FpsHint.SKIP_MEASURED);
-        check("协商 60 帧时不必等证据（本来就不提示）",
-                FpsHint.decision(60, NONE, STILL) == FpsHint.SKIP_ENOUGH);
+        check("协商 60 也不跳过证据：峰值 0、画面定住 → 继续等，不劝降",
+                FpsHint.decision(60, NONE, STILL) == FpsHint.SKIP_STILL);
+        check("协商 60、峰值 45、证据不足 → 立刻判 60 档跑得动",
+                FpsHint.decision(60, P_45, STILL) == FpsHint.SKIP_MEASURED);
         check("只有「画面在动」那一段算证据：[8,30] 之内才算",
                 !FpsHint.isActive(7) && FpsHint.isActive(8)
                         && FpsHint.isActive(30) && !FpsHint.isActive(31));
 
-        check("五种结论都有说明文案",
+        // ---- V106：观测时间放宽到 20 秒（用户反馈「太容易误报」）
+        check("观测才 5 秒、证据再多也先不下结论",
+                FpsHint.decision(60, P_28, MOVED, 5000L) == FpsHint.SKIP_EARLY);
+        check("观测差 1ms 没到 20 秒 → 还是等（边界）",
+                FpsHint.decision(30, P_25, MOVED, TOO_SOON) == FpsHint.SKIP_EARLY);
+        check("观测满 20 秒 → 才允许判「档位低」",
+                FpsHint.decision(30, P_25, MOVED, WATCHED) == FpsHint.WARN);
+        check("观测满 20 秒 → 才允许劝降 60 帧档",
+                FpsHint.decision(60, P_28, MOVED, WATCHED) == FpsHint.ADVISE_30);
+        check("峰值高过 30 → 不用等满时间，立刻判 60 帧档跑得动",
+                FpsHint.decision(60, P_45, STILL, 0L) == FpsHint.SKIP_MEASURED);
+        check("对端没报帧率 → 也不用等满时间",
+                FpsHint.decision(1, NONE, STILL, 0L) == FpsHint.SKIP_UNKNOWN);
+        check("时间够了但画面没动够 → 仍是 SKIP_STILL，不是结论",
+                FpsHint.decision(30, P_25, STILL, WATCHED) == FpsHint.SKIP_STILL);
+        check("两个中间状态都算「继续等」：SKIP_EARLY / SKIP_STILL",
+                FpsHint.isPending(FpsHint.SKIP_EARLY) && FpsHint.isPending(FpsHint.SKIP_STILL)
+                        && !FpsHint.isPending(FpsHint.WARN)
+                        && !FpsHint.isPending(FpsHint.ADVISE_30)
+                        && !FpsHint.isPending(FpsHint.SKIP_MEASURED)
+                        && !FpsHint.isPending(FpsHint.SKIP_UNKNOWN));
+
+        check("七种结论都有说明文案",
                 FpsHint.describe(FpsHint.SKIP_UNKNOWN).length() > 0
-                        && FpsHint.describe(FpsHint.SKIP_ENOUGH).length() > 0
                         && FpsHint.describe(FpsHint.SKIP_MEASURED).length() > 0
+                        && FpsHint.describe(FpsHint.SKIP_EARLY).length() > 0
                         && FpsHint.describe(FpsHint.SKIP_STILL).length() > 0
-                        && FpsHint.describe(FpsHint.WARN).length() > 0);
+                        && FpsHint.describe(FpsHint.WARN).length() > 0
+                        && FpsHint.describe(FpsHint.ADVISE_30).length() > 0);
+
+        // ---- V138：快判（连续低），解决「弹窗太慢」—— 20 秒的闸门留成兜底
+        final int FEW = FpsHint.QUICK_SAMPLES - 1;      // 差一个采样
+        final int ENOUGH = FpsHint.QUICK_SAMPLES;       // 攒满
+        final int ENOUGH_MOVING = FpsHint.QUICK_ACTIVE; // 其中动过几个
+        final int NOT_MOVING = FpsHint.QUICK_ACTIVE - 1;// 动得不够
+        check("连续低攒满、且动过 → 立刻劝降 60 帧档（不等 20 秒）",
+                FpsHint.quickVerdict(60, ENOUGH, ENOUGH_MOVING) == FpsHint.ADVISE_30);
+        check("连续低攒满、且动过 → 立刻提示往上调",
+                FpsHint.quickVerdict(30, ENOUGH, ENOUGH_MOVING) == FpsHint.WARN);
+        check("连续低差一个采样 → 还早，继续等（边界）",
+                FpsHint.quickVerdict(30, FEW, ENOUGH_MOVING) == FpsHint.SKIP_EARLY);
+        check("采样够但画面没怎么动 → 证据不足，不算「卡」",
+                FpsHint.quickVerdict(30, ENOUGH, NOT_MOVING) == FpsHint.SKIP_STILL);
+        check("对端没报帧率（0 / 1）→ 快判也不提示",
+                FpsHint.quickVerdict(0, ENOUGH, ENOUGH_MOVING) == FpsHint.SKIP_UNKNOWN
+                        && FpsHint.quickVerdict(1, ENOUGH, ENOUGH_MOVING) == FpsHint.SKIP_UNKNOWN);
+        check("快判窗口比原来的 20 秒闸门短得多（否则「太慢」没修掉）",
+                FpsHint.QUICK_SAMPLES * 1000L * 3 < FpsHint.OBSERVE_MIN_MS);
 
         // ---- V80：提示里那个数字要说清是 20 还是 30 帧（Car+ 有三档）
         check("协商 20 + 实测峰 20 → 20 帧档",
@@ -1002,6 +1076,53 @@ public final class SelfTest {
                 .equals("0804"));
         check("硬按键 HOME body = 0803", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_HOME))
                 .equals("0803"));
+
+        // ---- 多指：复合动作 0x68001，负载 {1: action, 2: x, 3: y}
+        //
+        // 单点通道的负载只有 {x, y}，没有指针概念 —— 双指缩放发不出去，
+        // 只能靠这条通道把「第几根手指」编进 action 的高字节。
+        check("ACTION(多指) = 0x68001", CarlifeTouch.MSG_ACTION == 0x68001);
+        check("动作码与 MotionEvent 一致",
+                CarlifeTouch.ACTION_DOWN == 0 && CarlifeTouch.ACTION_UP == 1
+                        && CarlifeTouch.ACTION_MOVE == 2
+                        && CarlifeTouch.ACTION_POINTER_DOWN == 5
+                        && CarlifeTouch.ACTION_POINTER_UP == 6);
+        check("指针索引进高字节：POINTER_DOWN 手指1 = 261",
+                CarlifeTouch.withPointer(CarlifeTouch.ACTION_POINTER_DOWN, 1) == 261);
+        check("指针索引进高字节：POINTER_UP 手指1 = 262",
+                CarlifeTouch.withPointer(CarlifeTouch.ACTION_POINTER_UP, 1) == 262);
+        check("手指0 的 POINTER_DOWN 仍是 5（索引 0 不脏化动作码）",
+                CarlifeTouch.withPointer(CarlifeTouch.ACTION_POINTER_DOWN, 0) == 5);
+        check("动作码是可以超过 127 的 varint（261 → 0x85 0x02）",
+                hex(CarlifeTouch.actionBody(261, 0, 0)).equals("08850210001800"));
+        check("复合动作 body " + hex(CarlifeTouch.actionBody(261, 100, 200)),
+                hex(CarlifeTouch.actionBody(261, 100, 200)).equals("088502106418c801"));
+        check("ACTION_UP 的 body", hex(CarlifeTouch.actionBody(1, 7, 9))
+                .equals("080110071809"));
+        check("坐标是负数也不会写出坏 varint（钳到 0）",
+                hex(CarlifeTouch.actionBody(2, -5, -1)).equals("080210001800"));
+
+        // MOVE 只能用不带索引的 action=2。两次现场对照：
+        //   action=2 + 两根交替 → 能动能缩，但坐标轮流灌进「当前指针」→ 旋转
+        //   action=258 + 只发一根 → 画面完全不动（对端严格匹配 0/1/2/5/6）
+        // 所以正解是 action=2 + 每帧只发一根，索引只留给 POINTER_DOWN/UP。
+        check("MOVE 是不带索引的 2（带索引 258 会被对端整条丢弃）",
+                CarlifeTouch.ACTION_MOVE == 2
+                        && CarlifeTouch.withPointer(CarlifeTouch.ACTION_MOVE, 1) == 258);
+        check("MOVE body 仍是两字段 {1:2, 2:x, 3:y}",
+                hex(CarlifeTouch.actionBody(CarlifeTouch.ACTION_MOVE, 10, 20))
+                        .equals("0802100a1814"));
+
+        // 双指：官方 `CarlifeTouchAction` 的 4/5 字段就是第二根手指。
+        // 一条消息带两个触点 —— 只填 x,y 的话对端永远只有一个点在动，
+        // 发多少条 MOVE 都缩放不了（前几版就是这么失败的）。
+        check("单指时第 4、5 字段不出现",
+                hex(CarlifeTouch.actionBody(0, 10, 20)).equals("0800100a1814"));
+        check("双指 body 带 pointerx/pointery " + hex(CarlifeTouch.actionBody(2, 100, 200, 300, 400)),
+                hex(CarlifeTouch.actionBody(2, 100, 200, 300, 400))
+                        .equals("0802106418c80120ac02289003"));
+        check("只填 pointerx 不填 pointery 也不会写坏（tag 4 单独出现）",
+                hex(CarlifeTouch.actionBody(2, 1, 2, 3, -1)).equals("0802100118022003"));
     }
 
     private static void testAesKey() {
@@ -1243,6 +1364,114 @@ public final class SelfTest {
     /**
      * 混音是「只留一条流」方案的唯一风险点：叠错就会削波、串位或者把音乐改坏。
      */
+    /**
+     * 主轨不是 48000 时（现场是 44100）播报仍然要**完整、连续**地混进去。
+     *
+     * 以前每块各自调一次 `Resample.convert`，相位每块归零；现在带小数相位往下一块延续。
+     * 这条用例守的是「别再退回逐块重采样」以及「队列不会被越吃越多」。
+     */
+    /**
+     * 起播前先攒够抖动缓冲（`setPrefillMs`）。
+     *
+     * 对端按 32ms 一块送、混音按需一块块取：队列贴着 0 的时候，对端晚到几毫秒
+     * 这一块就取不到，播报里立刻多一段静音 —— 攒两块的余量就能挡掉这件事。
+     */
+    private static void testNavPrefill() {
+        NavMix m = new NavMix();
+        m.setPrefillMs(64);                                   // 约两块
+        m.push(pcmFill(1536 * 4, 1000));                      // 32ms @48k/2
+        byte[] dst = pcmFill(1536 * 4, 10000);
+        m.mixInto(dst, 48000, 2);
+        check("只到一块时先不开口（攒抖动缓冲）", m.mixed() == 0);
+        check("音乐一个字节都不动（" + pcmAt(dst, 100) + "）", pcmAt(dst, 100) == 10000);
+
+        m.push(pcmFill(1536 * 4, 1000));                      // 再来一块，共 64ms
+        byte[] dst2 = pcmFill(1536 * 4, 10000);
+        m.mixInto(dst2, 48000, 2);
+        check("攒够之后开口（mixed " + m.mixed() + "）", m.mixed() > 0);
+    }
+
+    private static void testNavMix44100() {
+        NavMix m = new NavMix();
+        int inFrames = 1536;                 // 32ms @ 48000
+        int outFrames = 1411;                // 32ms @ 44100
+        int mixedBlocks = 0;
+        for (int b = 0; b < 10; b++) {
+            byte[] in = new byte[inFrames * 4];
+            for (int i = 0; i < inFrames; i++) {
+                int idx = b * inFrames + i;
+                int v = (int) Math.round(Math.sin(2 * Math.PI * 300 * idx / 48000.0) * 20000);
+                int off = i * 4;
+                in[off] = (byte) (v & 0xff);
+                in[off + 1] = (byte) ((v >> 8) & 0xff);
+                in[off + 2] = in[off];
+                in[off + 3] = in[off + 1];
+            }
+            m.push(in);
+            byte[] dst = new byte[outFrames * 4];
+            if (m.mixInto(dst, 44100, 2) > 0) {
+                mixedBlocks++;
+            }
+        }
+        check("44.1k 主轨：每一块播报都混进去了（" + mixedBlocks + "/10）", mixedBlocks >= 9);
+        check("44.1k 主轨：队列没有被越吃越多（剩 " + m.pending() + "B）", m.pending() < 8192);
+    }
+
+    /**
+     * 有状态的流式重采样：**分块与一次性必须等价**。
+     *
+     * 播报每 32ms 来一块 16k 单声道，主轨是 48k 双声道。以前每块各自 convert，
+     * 等于每秒把时间轴掰正 31 次 —— 现场听感是「音质比手机自己混的差很多」。
+     */
+    private static void testResampleStream() {
+        int inFrames = 512;                    // 16k 下 32ms
+        int blocks = 10;
+        int n = inFrames * blocks;
+        // 1kHz 正弦（16k 采样）
+        byte[] all = new byte[n * 2];
+        for (int i = 0; i < n; i++) {
+            int v = (int) Math.round(Math.sin(2 * Math.PI * 1000 * i / 16000.0) * 12000);
+            all[i * 2] = (byte) (v & 0xff);
+            all[i * 2 + 1] = (byte) ((v >> 8) & 0xff);
+        }
+        // 分块
+        Resample.Stream chunked = new Resample.Stream(16000, 1, 48000, 2);
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        for (int b = 0; b < blocks; b++) {
+            byte[] part = new byte[inFrames * 2];
+            System.arraycopy(all, b * inFrames * 2, part, 0, part.length);
+            byte[] out = chunked.convert(part);
+            if (out != null) {
+                bo.write(out, 0, out.length);
+            }
+        }
+        byte[] a = bo.toByteArray();
+        // 一次性
+        byte[] b1 = new Resample.Stream(16000, 1, 48000, 2).convert(all);
+        if (b1 == null) {
+            b1 = new byte[0];
+        }
+        int fa = a.length / 4;
+        int fb = b1.length / 4;
+        check("分块转换的帧数与一次性一致（" + fa + " vs " + fb + "）", Math.abs(fa - fb) <= 4);
+        check("16k→48k 是 3 倍（" + fa + " 帧，应为 " + (n * 3) + "）", Math.abs(fa - n * 3) <= 8);
+        // 波形对得上（取中段若干点比较）
+        int maxDiff = 0;
+        for (int i = 500; i < Math.min(fa, fb) - 500; i += 37) {
+            int x = pcmAt(a, i);
+            int y = pcmAt(b1, i);
+            maxDiff = Math.max(maxDiff, Math.abs(x - y));
+        }
+        check("分块与一次性的波形一致（最大差 " + maxDiff + "）", maxDiff <= 2);
+        // 连续：相邻样本跳变不超过正弦本身的斜率太多
+        int maxJump = 0;
+        for (int i = 1; i < fa; i++) {
+            maxJump = Math.max(maxJump, Math.abs(pcmAt(a, i) - pcmAt(a, i - 1)));
+        }
+        // 1kHz @48k 幅度 12000：每样本斜约 1570
+        check("跨块连续，没有台阶（最大跳变 " + maxJump + " < 2600）", maxJump < 2600);
+    }
+
     private static void testNavMix() {
         // ① 48k/2 等长：能混、队列能清、计数对
         NavMix m = new NavMix();
@@ -1300,7 +1529,8 @@ public final class SelfTest {
         for (int i = 0; i < 20; i++) {
             cap.push(big);
         }
-        check("积压不超过 400ms 上限（" + cap.pending() + "B）", cap.pending() <= 76800);
+        // 上限抬到 1200ms：主轨换格式/重建那一下混音会停一秒左右，400ms 会把整段播报切掉
+        check("积压不超过 1200ms 上限（" + cap.pending() + "B）", cap.pending() <= 230400);
         check("丢掉的字节被记账（" + cap.dropped() + "B）", cap.dropped() > 0);
 
         // ⑦ clear
@@ -1358,14 +1588,22 @@ public final class SelfTest {
         rel.mixInto(playing, 48000, 2);
         int ducked = pcmAt(playing, 1500);             // 稳态（淡入已完成）
         check("播报期间音乐被压低（" + ducked + " 应≈3000）", ducked < 4000);
-        // 播报没了：一块 100ms 的静音混音，音量应该已经往回走但还没到满
-        byte[] after = pcmFill(48000 * 4 / 10, 10000);
+        // ★ 队列空了 400ms：还不够 HOLD(600ms)，**必须继续让路**。
+        //   这一条正是「播报一顿一顿」的老病根：以前只要队列一空就 release()，
+        //   下一块到了再花 6ms 淡回来 —— 播报期间音频幅度每几十毫秒起伏一次。
+        byte[] hold = pcmFill(48000 * 4 * 4 / 10, 10000);       // 400ms
+        rel.mixInto(hold, 48000, 2);
+        int held = pcmAt(hold, 18000);
+        check("短暂没数据时保持让路、不抽一下（" + held + " 应≈3000）", held < 4000);
+
+        // 再放 400ms（累计 800ms > HOLD）：这时才开始渐进放开
+        byte[] after = pcmFill(48000 * 4 * 4 / 10, 10000);
         rel.mixInto(after, 48000, 2);
         int midRelease = pcmAt(after, 2000);
-        check("恢复是渐进的，不是一步跳回（" + midRelease + "）",
+        check("超过 HOLD 之后才是渐进的（" + midRelease + "）",
                 midRelease > ducked && midRelease < 10000);
-        // 继续放 500ms，必须完全回到满幅
-        for (int k = 0; k < 5; k++) {
+        // 继续放 1s，必须完全回到满幅
+        for (int k = 0; k < 10; k++) {
             rel.mixInto(pcmFill(48000 * 4 / 10, 10000), 48000, 2);
         }
         byte[] finalBuf = pcmFill(4800, 10000);
@@ -1976,6 +2214,39 @@ public final class SelfTest {
         check("奇数长度只算完整的采样（3B → 1 个）", s.samples == 1);
         check("奇数长度：参与统计的字节数是 2", s.bytes == 2);
         check("空指针/零长不抛异常", PcmProbe.scan(null, 0).samples == 0);
+    }
+
+    /**
+     * 「像不像噪声」——用来把**真密文**和**很响的人声**分开。
+     *
+     * 现场（17:30:24）一次丢掉 8 个播报块，日志写的理由是 rms 18471 ≥ 16000「像密文」，
+     * 但那串 rms 是 18471 → 18263 → … → 16256，一路跟着语音包络往下走 —— 那是人声，
+     * 不是密文（密文的 rms 稳定在 18918 附近，不会跟着句子起伏）。
+     * 每丢一块就是 32ms 的洞，播报自然「一顿一顿」。
+     */
+    private static void testPcmNoiseLike() {
+        // 1) 正弦：相邻样本连续 → 不是噪声（即使把它推到很响）
+        int n = 2048;
+        byte[] loud = new byte[n * 2];
+        for (int i = 0; i < n; i++) {
+            int v = (int) Math.round(Math.sin(2 * Math.PI * 300 * i / 16000.0) * 24000);
+            loud[i * 2] = (byte) (v & 0xff);
+            loud[i * 2 + 1] = (byte) ((v >> 8) & 0xff);
+        }
+        check("很响的正弦不算噪声（rms 高但样本是连续的）",
+                !PcmProbe.noiseLike(loud, loud.length));
+        check("很响的正弦 rms 确实超过 16000（旧判据会把它当密文丢掉）",
+                PcmProbe.scan(loud, loud.length).rms > 16000);
+
+        // 2) 随机字节：就是密文/噪声的样子
+        byte[] rnd = new byte[4096];
+        new java.util.Random(7).nextBytes(rnd);
+        check("随机字节判成噪声", PcmProbe.noiseLike(rnd, rnd.length));
+
+        // 3) 静音、过短、空指针都不算噪声（不该因此丢数据）
+        check("全 0 不算噪声", !PcmProbe.noiseLike(new byte[4096], 4096));
+        check("短到分不出相关性时保守判「不是噪声」", !PcmProbe.noiseLike(new byte[]{1, 2}, 2));
+        check("空指针不抛异常", !PcmProbe.noiseLike(null, 0));
     }
 
     /** 跨块累计：整场会话「到底有没有声音」靠它，不能只看最后一块。 */
