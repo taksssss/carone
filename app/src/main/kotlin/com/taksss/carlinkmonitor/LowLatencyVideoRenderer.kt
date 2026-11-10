@@ -75,17 +75,28 @@ internal class LowLatencyVideoRenderer(
         } catch (e: Throwable) {
             AppLog.w("M3", "Decoder rejected the low-latency keys (falling back to defaults, only slower): $e")
         }
+        // 主循环节奏跟着**这条流真实的帧率**走（见 [PROGRESS_LOW_FPS_US]）：
+        // 30 帧档没必要按 60 帧的密度空转，60 帧档也不能按 30 帧的节奏采样。
+        progressUs = if (format.frameRate > HIGH_FPS) PROGRESS_HIGH_FPS_US else PROGRESS_LOW_FPS_US
         AppLog.i(
             "M3", "Decoder options: LOW_LATENCY=" + (if (lowLatency) 1 else -1) +
-                " PRIORITY=0 wakeup=" + (PROGRESS_US / 1000) + "ms"
+                " PRIORITY=0 wakeup=" + (progressUs / 1000) + "ms" +
+                " (stream " + format.frameRate + "fps)"
         )
         return fmt
     }
 
-    /** 主循环的回访节奏。渲染器报得越勤，「有帧该上屏」被发现得越早。 */
+    /**
+     * 主循环的回访节奏。
+     *
+     * 渲染器报得越勤，「有帧该上屏」被发现得越早 —— 但也越费电。这个值在
+     * [getMediaFormat] 里按帧率定好（一帧探三次），默认用省电的那一档。
+     */
+    private var progressUs = PROGRESS_LOW_FPS_US
+
     override fun getDurationToProgressUs(
         positionUs: Long, elapsedRealtimeUs: Long, isRealtimeUs: Boolean
-    ): Long = PROGRESS_US
+    ): Long = progressUs
 
     /**
      * 只放一个视频渲染器入列，不再让工厂去建默认的那个。
@@ -117,7 +128,23 @@ internal class LowLatencyVideoRenderer(
     }
 
     private companion object {
-        /** 主循环唤醒间隔（us）：默认 `DEFAULT_DURATION_TO_PROGRESS_US` 是 10000。 */
-        const val PROGRESS_US = 5_000L
+        /**
+         * 主循环唤醒间隔（us）—— **按帧率分两档**，不再一律 5ms。
+         *
+         * `MediaCodecVideoRenderer` 每 `getDurationToProgressUs()` 才回访一次「有没有帧该
+         * 上屏」，这个间隔是**空转**：没帧该出也照样把播放线程叫醒。原来写死 5000（200Hz），
+         * 而 30 帧档一帧 33ms —— 相当于每帧白白空转 6 次，播放线程的 CPU 时间与唤醒次数
+         * 都翻了几倍，车机上就是「什么都没干，机器一直温温的」。
+         *
+         * 现在的口径是「一帧探三次」：30 帧 → 10ms（默认值，省一半唤醒）、
+         * 60 帧 → 5ms（跟原来一样，高帧率本来就需要更密的采样）。最坏只多等 5ms 上屏，
+         * 人眼分不出来。
+         */
+        const val PROGRESS_LOW_FPS_US = 10_000L
+
+        const val PROGRESS_HIGH_FPS_US = 5_000L
+
+        /** 高于这个帧率才用 5ms 的节奏。Car+ 的三档是 20/30/60，分界放 50 不会误伤。 */
+        const val HIGH_FPS = 50f
     }
 }

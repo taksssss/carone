@@ -94,6 +94,14 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
     private var fmtSps: ByteArray? = null
     private var fmtPps: ByteArray? = null
 
+    /**
+     * 协商出来的编码帧率（`0x10008` 的 field 3）。
+     *
+     * 只用来填 [Format.frameRate]：渲染器靠它决定主循环的回访节奏，
+     * 填 30 而实际跑 60 会让 60 帧档也按 30 的节奏采样（见 LowLatencyVideoRenderer）。
+     */
+    private var fmtFps = 0
+
     fun isRunning(): Boolean = player != null
 
     /** 本次 start() 的时刻（毫秒）；0 表示还没起过。见 [startedAt]。 */
@@ -313,6 +321,7 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
             fmtH = 0
             fmtSps = null
             fmtPps = null
+            fmtFps = 0
         }
         firstFrame = false
         decoderName = null
@@ -320,8 +329,12 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
     }
 
     /** SPS 解出来的真实尺寸 + 参数集，交给 media3 建 Format。 */
-    fun setVideoFormat(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
+    fun setVideoFormat(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?, fps: Int = 0) {
+        val fpsNow: Int
         synchronized(this) {
+            if (fps > 0) {
+                fmtFps = fps
+            }
             if (w > 0 && h > 0) {
                 fmtW = w
                 fmtH = h
@@ -332,8 +345,10 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
             if (pps != null && pps.isNotEmpty()) {
                 fmtPps = pps
             }
+            // 锁里取一次：调用方可能是 VIDEO 读线程，而格式也可能被别的线程设过
+            fpsNow = fmtFps
         }
-        source?.setVideoFormat(w, h, sps, pps)
+        source?.setVideoFormat(w, h, sps, pps, fpsNow)
     }
 
     /** 把这台引擎记着的 Format 交给当前 source（新建 source 之后必须立刻做）。 */
@@ -342,18 +357,20 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
         val h: Int
         val sps: ByteArray?
         val pps: ByteArray?
+        val fps: Int
         synchronized(this) {
             w = fmtW
             h = fmtH
             sps = fmtSps
             pps = fmtPps
+            fps = fmtFps
         }
         val s = source ?: return
         if (w <= 0 || h <= 0) {
             AppLog.i("M3", "No SPS yet - the format is fixed once an AU with parameter sets arrives")
             return
         }
-        s.setVideoFormat(w, h, sps, pps)
+        s.setVideoFormat(w, h, sps, pps, fps)
         AppLog.i(
             "M3", "Reusing the previous Format: " + w + "x" + h +
                 " (no need to wait for SPS again after an engine switch or a return to foreground)"

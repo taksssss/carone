@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Locale
 import kotlin.math.max
 
@@ -93,6 +94,14 @@ class M3VideoSource : BaseMediaSource() {
     @Volatile
     private var dropped = 0L
 
+    /**
+     * 已经有一个「搬运 staging」的 Runnable 排在播放线程上（见 [push]）。
+     *
+     * 高帧率下帧来得比播放线程处理得快，不合并的话每一帧都 post 一次 ——
+     * 一秒几十次跨线程唤醒，每次只是重复一遍「队列已经空了」。
+     */
+    private val pumpPosted = AtomicBoolean(false)
+
     @Volatile
     private var queuedBytes = 0L
 
@@ -160,7 +169,7 @@ class M3VideoSource : BaseMediaSource() {
      * 只认第一次：跑起来之后再变分辨率也不重建 Format —— 直播换格式要重新 prepare，
      * 代价比「尺寸标错一点」大得多。
      */
-    fun setVideoFormat(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
+    fun setVideoFormat(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?, fps: Int = 0) {
         if (w <= 0 || h <= 0) {
             return
         }
@@ -175,7 +184,11 @@ class M3VideoSource : BaseMediaSource() {
             .setSampleMimeType(MimeTypes.VIDEO_H264)
             .setWidth(w)
             .setHeight(h)
-            .setFrameRate(30f)
+            // 帧率**照协商值填**，不再写死 30：
+            //   - 渲染器拿它决定「主循环多久回访一次」（见 LowLatencyVideoRenderer）；
+            //     写死 30 的话 60 帧档也只能按 30 的节奏采样，白白多等半格。
+            //   - 对端没报（0 / 负数）时才退回 30，那是个安全的中间值。
+            .setFrameRate(if (fps > 0) fps.toFloat() else 30f)
             // 不显式给像素比时，个别 media3 版本会按 0 处理 → 画面被压成一条线
             .setPixelWidthHeightRatio(1f)
             .setInitializationData(if (init.isEmpty()) null else init)
@@ -218,7 +231,16 @@ class M3VideoSource : BaseMediaSource() {
         // 立刻叫醒播放线程搬帧。不 post 的话只能等 ExoPlayer 自己来问 —— 它在
         // BUFFERING 里的唤醒间隔最长 1s（RendererHolder 的 10ms 只覆盖一部分状态），
         // 而「画面刚静止过又动起来」恰好就是 BUFFERING。这一行把这段等待直接砍掉。
-        PLAYBACK.post { pump() }
+        //
+        // ★ 但**合并连发**：这一帧的 post 还没轮到执行，下一帧就到了 —— 60fps 下
+        //   就是一秒 60 次跨线程唤醒。而 [pump] 的语义本来就是「把 staging 搬空」，
+        //   多叫几次只是重复劳动（还多一次锁）。一个在飞的就够。
+        if (pumpPosted.compareAndSet(false, true)) {
+            PLAYBACK.post {
+                pumpPosted.set(false)
+                pump()
+            }
+        }
     }
 
     fun pushed(): Long = pushed
@@ -783,8 +805,17 @@ class M3VideoSource : BaseMediaSource() {
          */
         private const val STAGING_BEFORE_READY = 40
 
-        /** 队列已经能收帧之后，staging 只留 8 帧 —— 再多就只是往延迟上加码。 */
-        private const val STAGING_READY = 8
+        /**
+         * 队列已经能收帧之后，staging 留多少帧。
+         *
+         * **这不是延迟**：pump 只往 [SampleQueue] 里搬到 [MAX_BACKLOG] 为止，staging 里多出来的
+         * 部分只是「还没轮到搬」。它唯一的用途是吸收 Wi-Fi 突发。
+         *
+         * 原来是 8 帧（≈270ms @30fps），现场日志里 `dropped` 以每 20 秒 25 帧的速度往上爬 ——
+         * 每丢一帧 P 帧，解码器的参考链就断一次，而 IDR 是 4 秒一张，于是**花屏一挂就是几秒**。
+         * 抖动的对手是缓冲深度，这里也一样。
+         */
+        private const val STAGING_READY = 30
 
         /**
          * 队列里最多压这么多帧（4 帧 ≈ 133ms）。
@@ -797,7 +828,7 @@ class M3VideoSource : BaseMediaSource() {
          * 超了就在 staging 里丢**最老**的帧（不反压 socket），队列被解码器自然抽干，
          * 延迟马上回落 —— 代价是解码跟不上时画面跳帧，直播本来就该这么处理。
          */
-        private const val MAX_BACKLOG = 3
+        private const val MAX_BACKLOG = 8
 
         /** ExoPlayer 的播放线程 = 主线程；所有回调都从这里发出去。 */
         private val PLAYBACK = Handler(Looper.getMainLooper())
