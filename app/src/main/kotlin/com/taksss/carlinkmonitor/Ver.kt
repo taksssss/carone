@@ -12,5 +12,5 @@ object Ver {
     const val VERSION = "0.2.0"
 
     /** 构建时间戳，精确到分钟。 */
-    const val STAMP = "2026-11-10 08:00"
+    const val STAMP = "2026-11-10 13:55"
 }

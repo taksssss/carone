@@ -45,8 +45,8 @@ VMINOR=2
 # 0.2.0 定稿后的若干轮修补：**显示版本仍写 0.2.0，但每次出包都要 +1 VCODE**
 # （用户 2026-11-07 明确要求：说 0.3.0 之前名字不动，versionCode 可以变）。
 # 做法是把基准点一起抬 —— VNAME 只由 VCODE - VBASE 决定，两者同进同退。
-VBASE=141
-VCODE=141
+VBASE=142
+VCODE=142
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
