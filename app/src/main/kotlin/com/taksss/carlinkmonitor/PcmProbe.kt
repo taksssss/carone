@@ -103,6 +103,53 @@ internal object PcmProbe {
     }
 
     /**
+     * 这一段到底像不像**噪声**（密文解出来就是噪声，人声不是）。
+     *
+     * 只看 rms 分不开「密文」和「很响的人声」：AES 输出的 rms 稳定在 18918 附近，
+     * 而一句重音播报的 rms 也能到 16000~18500 —— 现场日志里就是这样，
+     * 于是 32ms 一块的播报被当成密文丢掉，一丢一串，听感就是「播报一顿一顿」。
+     *
+     * 真正能分开两者的是**相邻样本的相关性**：
+     *
+     * ```
+     *   人声 / 音乐   相邻样本几乎连续   E|s[n]-s[n-1]| / rms ≈ 0.1 ~ 0.4
+     *   白噪声 / 密文 相邻样本互不相关   E|s[n]-s[n-1]| / √2·rms ≈ 1.13
+     * ```
+     *
+     * 取阈值 0.9：正常音频离它很远，均匀噪声也离它很远。
+     */
+    @JvmStatic
+    fun noiseLike(pcm: ByteArray?, len: Int): Boolean {
+        if (pcm == null || len <= 0) {
+            return false
+        }
+        val n = min(len, pcm.size) / 2
+        if (n < 8) {
+            return false
+        }
+        var prev = 0
+        var sum2 = 0.0
+        var diff = 0.0
+        for (i in 0 until n) {
+            val lo = pcm[i * 2].toInt() and 0xff
+            val hi = pcm[i * 2 + 1].toInt()
+            val v = (hi shl 8) or lo
+            if (i > 0) {
+                val d = v - prev
+                diff += if (d < 0) -d.toDouble() else d.toDouble()
+            }
+            prev = v
+            sum2 += v.toDouble() * v.toDouble()
+        }
+        val rms = sqrt(sum2 / n)
+        if (rms <= 0.0) {
+            return false
+        }
+        // 用 (n-1) 个差做分母，再和 rms 比
+        return diff / (n - 1) / rms > 0.9
+    }
+
+    /**
      * 累积器：跨多块累计的版本，用于「整场会话到底有没有声音」。
      *
      * 只累加统计量、不保留样本，所以几十兆音频也不会占内存。

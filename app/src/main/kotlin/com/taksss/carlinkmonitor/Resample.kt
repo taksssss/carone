@@ -80,6 +80,135 @@ internal object Resample {
         return dst
     }
 
+    /**
+     * **有状态的**流式重采样器（连续的一块块 PCM 送进来，输出也是连续的）。
+     *
+     * 为什么需要它：播报是 16kHz 单声道、主轨是 48kHz 双声道，`convert()` 一次只处理一块
+     * （对端每 32ms 送 1024B）。每块都从头开始算，等于每秒把时间轴**掰正 31 次**：
+     * 每次差不到一个采样（16k 下 62µs），但它是**周期性**的，听感是播报上蒙着一层
+     * 细碎的沙沙、发闷 —— 用户的原话是「分开后由车联小屏处理音质就差很多」。
+     *
+     * 除了相位连续，插值也从线性升到 **Catmull-Rom 三次**（用前后各一个采样做斜率），
+     * 3 倍升采样时高频损失和镜像都明显小一档。
+     *
+     * 内部维护：交织的输入样本缓冲 + 小数读位置。块与块之间保留最后 3 帧做插值历史，
+     * 所以输出跟「一次性把整段转完」几乎一样。
+     */
+    class Stream(inRate0: Int, inCh0: Int, outRate0: Int, outCh0: Int) {
+        private val inRate = if (inRate0 > 0) inRate0 else outRate0
+        private val outRate = if (outRate0 > 0) outRate0 else inRate
+        private val inCh = inCh0.coerceIn(1, 2)
+        private val outCh = outCh0.coerceIn(1, 2)
+
+        /** 一个输出帧跨过多少个输入帧。 */
+        private val step = inRate.toDouble() / outRate
+
+        /** 交织的输入样本（float）。 */
+        private var buf = FloatArray(8192)
+
+        /** `buf` 里有多少**帧**。 */
+        private var frames = 0
+
+        /** 下一个输出帧的读位置（相对 `buf` 第 0 帧，带小数）。 */
+        private var pos = 1.0
+
+        /** 已经交付过输出（第一块要跳过起点的历史帧）。 */
+        private var started = false
+
+        fun convert(src: ByteArray?): ByteArray {
+            if (src == null || src.size < 2) {
+                return ByteArray(0)
+            }
+            append(src)
+            // Catmull-Rom 需要 i-1 .. i+2 四个点，所以只用 frames-3 之前的读位置。
+            // 上限按「最多放得下多少帧」估，循环里再兜一次 —— 估少了会越界（真越界过）。
+            val upper = ((frames - 3) * outRate / inRate) + 8
+            if (upper <= 0) {
+                return ByteArray(0)
+            }
+            val out = FloatArray(upper * outCh)
+            var n = 0
+            while (true) {
+                val i = pos.toInt()
+                if (i > frames - 3 || n + outCh > out.size) {
+                    break
+                }
+                val f = pos - i
+                for (oc in 0 until outCh) {
+                    // 单声道 → 双声道是复制；双声道 → 单声道取平均
+                    val v: Float = if (inCh == 1) {
+                        hermite(sample(i - 1, 0), sample(i, 0), sample(i + 1, 0), sample(i + 2, 0), f)
+                    } else if (outCh == 1) {
+                        val a = hermite(sample(i - 1, 0), sample(i, 0), sample(i + 1, 0), sample(i + 2, 0), f)
+                        val b = hermite(sample(i - 1, 1), sample(i, 1), sample(i + 1, 1), sample(i + 2, 1), f)
+                        (a + b) / 2f
+                    } else {
+                        hermite(sample(i - 1, oc), sample(i, oc), sample(i + 1, oc), sample(i + 2, oc), f)
+                    }
+                    out[n++] = v
+                }
+                pos += step
+            }
+            if (n == 0) {
+                return ByteArray(0)
+            }
+            // 只留最后 3 帧做下一块的插值历史
+            val consumed = maxOf(0, frames - 3)
+            if (consumed > 0) {
+                val keep = frames - consumed
+                System.arraycopy(buf, consumed * inCh, buf, 0, keep * inCh)
+                frames = keep
+                pos -= consumed
+            }
+            started = true
+            val bytes = ByteArray(n * 2)
+            for (k in 0 until n) {
+                val v = out[k].toInt().coerceIn(-32768, 32767)
+                bytes[k * 2] = (v and 0xff).toByte()
+                bytes[k * 2 + 1] = ((v shr 8) and 0xff).toByte()
+            }
+            return bytes
+        }
+
+        private fun append(src: ByteArray) {
+            val add = src.size / 2 / inCh
+            if (add <= 0) {
+                return
+            }
+            val need = (frames + add) * inCh
+            if (need > buf.size) {
+                var cap = buf.size
+                while (cap < need) {
+                    cap *= 2
+                }
+                buf = buf.copyOf(cap)
+            }
+            var off = 0
+            for (k in 0 until add * inCh) {
+                val lo = src[off].toInt() and 0xff
+                val hi = src[off + 1].toInt()
+                buf[frames * inCh + k] = (((hi shl 8) or lo).toShort()).toFloat()
+                off += 2
+            }
+            frames += add
+        }
+
+        private fun sample(frame: Int, ch: Int): Float {
+            val f = frame.coerceIn(0, frames - 1)
+            return buf[f * inCh + ch]
+        }
+
+        /** Catmull-Rom：经过 p1、p2，用 p0/p3 定斜率。 */
+        private fun hermite(p0: Float, p1: Float, p2: Float, p3: Float, t: Double): Float {
+            val t2 = t * t
+            val t3 = t2 * t
+            val a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3
+            val b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3
+            val c = -0.5 * p0 + 0.5 * p2
+            return (a * t3 + b * t2 + c * t + p1).toFloat()
+        }
+    }
+
     private fun at(src: ByteArray, frame: Int, ch: Int, inCh: Int): Int {
         val off = (frame * inCh + ch) * 2
         return (((src[off + 1].toInt() and 0xff) shl 8) or (src[off].toInt() and 0xff)).toShort().toInt()

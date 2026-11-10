@@ -42,6 +42,35 @@ internal class NavMix {
     /** 播报开始之后，连续静音了多少帧（超过 [HOLD_MS] 就认为说完了）。 */
     private var silentFrames = 0L
 
+    /**
+     * 48000 → 主轨采样率换算时**留给下一块的小数相位**（0 ~ 一步长）。
+     *
+     * 主轨常常是 44100Hz（对端谈下来多少就是多少），而播报统一是 48000。
+     * 以前每块各自调一次 `Resample.convert`：每块都从相位 0 开始，
+     * 于是块与块之间的时间轴被反复掰正 —— 每秒四十几次、每次最多一个采样（22µs）的跳变，
+     * 听感是播报上蒙了一层细碎的「沙沙」，夹杂着「一顿一顿」。
+     * 把这个小数位留着，下一块接着走，波形就是连续的。
+     */
+    private var rsPos = 0.0
+
+    /**
+     * 起播前先攒多少字节才开口（**抖动缓冲**）。
+     *
+     * 对端按 32ms 一块送播报，而混音是「要一块、从队列里取一块」——
+     * 队列深度是 0 的时候，只要对端晚到几毫秒，这一块就取不到，
+     * 播报里立刻多出一段静音，听感正是「一顿一顿」。
+     *
+     * 攒两块的量（约 64ms）再开口：之后消费速度和到达速度相等，这点余量会一直留着，
+     * 挡掉网络的抖动。代价是播报晚 64ms 出声，听不出来。
+     */
+    private var prefillBytes = 0
+
+    /** 设置起播前的抖动缓冲（毫秒，按 48k 双声道折算）。0 = 来一块就播。 */
+    @Synchronized
+    fun setPrefillMs(ms: Int) {
+        prefillBytes = maxOf(0, ms) * 48000 * 4 / 1000
+    }
+
     @Volatile
     private var pushed = 0L
 
@@ -84,6 +113,16 @@ internal class NavMix {
         queued += pcm.size
     }
 
+    /**
+     * 播报这一刻在不在说话。
+     *
+     * 「说话」包含句间那几百毫秒的停顿（[level] 还没放回去）—— 这正是主轨**不能变速**的
+     * 那些时刻：播报数据按实时 32ms 一块送过来，主轨一旦用 1.1 倍速往外放，
+     * 播报就会被吃掉 10%，队列一会儿就空，句子里被挖出一道道静音（听感正是「卡顿」）。
+     */
+    @Synchronized
+    fun speaking(): Boolean = level > 0.001
+
     @Synchronized
     fun pending(): Int = queued
 
@@ -95,7 +134,105 @@ internal class NavMix {
     fun clear() {
         queue.clear()
         queued = 0
+        rsPos = 0.0
+        level = 0.0
+        silentFrames = 0
     }
+
+    /**
+     * 从队列里取够 [dstFrames] 帧播报，并转成主轨的采样率/声道。
+     *
+     * 两条路：
+     * ```
+     *   主轨就是 48000/立体声   → 原样搬（绝大多数情况）
+     *   主轨是别的采样率       → 按 [rsPos] 接着上一块的小数相位做线性插值
+     * ```
+     * 数据不够（播报刚起头、或者被对端断了一下）时退回「从相位 0 重来」——
+     * 那一段本来就听不出连续性，别再留着半块相位去凑。
+     */
+    private fun pull(dstFrames: Int, dstRate: Int, dstCh: Int): ByteArray {
+        val fast = dstRate == 48000 && dstCh == 2
+        val step = if (fast) 1.0 else 48000.0 / dstRate
+        // 按「帧数」取量，不按毫秒凑字节：凑字节会算出 4 的非整数倍，
+        // 一旦取走奇数字节，队列里剩下的数据就整体错开一个字节 ——
+        // 之后每个 16bit 样本的高低字节互换，听感就是一片噪声。
+        val needFrames = if (fast) {
+            dstFrames
+        } else {
+            // 多要两帧：插值要用到 i0 与 i0+1，而且块尾要留一帧给下一块的相位
+            (rsPos + (dstFrames - 1) * step).toInt() + 2
+        }
+        var want = min(needFrames * 4, queued)
+        want = want and 3.inv()
+        if (want < 8) {
+            rsPos = 0.0
+            return ByteArray(0)
+        }
+        val src = ByteArray(want)
+        var off = 0
+        while (off < want && queue.isNotEmpty()) {
+            val b = queue.peekFirst()
+            val n = min(b.size, want - off)
+            System.arraycopy(b, 0, src, off, n)
+            off += n
+            queued -= n
+            queue.pollFirst()
+            if (n < b.size) {
+                // 只取走一部分：剩下的挪到新数组里留在队头
+                val rest = ByteArray(b.size - n)
+                System.arraycopy(b, n, rest, 0, rest.size)
+                queue.addFirst(rest)
+            }
+        }
+        val frames = want / 4
+        if (fast) {
+            rsPos = 0.0
+            return src
+        }
+        // 够不够插出这么多帧？不够就退回「从 0 相位重来」的老路
+        val maxOut = ((frames - 2 - rsPos) / step).toInt() + 1
+        if (maxOut < dstFrames) {
+            rsPos = 0.0
+            return Resample.convert(src, 48000, 2, dstRate, dstCh) ?: ByteArray(0)
+        }
+        val out = ByteArray(dstFrames * dstCh * 2)
+        for (j in 0 until dstFrames) {
+            val pos = rsPos + j * step
+            val i0 = pos.toInt()
+            val f = pos - i0
+            val l = lerp(at48(src, i0, 0), at48(src, i0 + 1, 0), f)
+            val r = lerp(at48(src, i0, 1), at48(src, i0 + 1, 1), f)
+            val base = j * dstCh * 2
+            if (dstCh == 1) {
+                put16(out, base, (l + r) / 2)
+            } else {
+                put16(out, base, l)
+                put16(out, base + 2, r)
+            }
+        }
+        // 记下这一块走到的位置：整数帧算「已消费」，小数留给下一块
+        val next = rsPos + dstFrames * step
+        val consumed = next.toInt()
+        rsPos = next - consumed
+        if (consumed < frames) {
+            val rest = ByteArray((frames - consumed) * 4)
+            System.arraycopy(src, consumed * 4, rest, 0, rest.size)
+            queue.addFirst(rest)
+            queued += rest.size
+        }
+        return out
+    }
+
+    /** 读 48000 双声道缓冲里的一个样本（有符号 16bit）。 */
+    private fun at48(src: ByteArray, frame: Int, ch: Int): Int {
+        val off = (frame * 2 + ch) * 2
+        if (off < 0 || off + 1 >= src.size) {
+            return 0
+        }
+        return (((src[off + 1].toInt() and 0xff) shl 8) or (src[off].toInt() and 0xff)).toShort().toInt()
+    }
+
+    private fun lerp(a: Int, b: Int, f: Double): Int = (a + (b - a) * f).roundToInt()
 
     @Synchronized
     fun resetStats() {
@@ -132,44 +269,37 @@ internal class NavMix {
         if (dst == null || dst.size < frame) {
             return 0
         }
-        if (queued <= 0) {
-            // 播报说完了（或还没来）：把音乐的音量平滑放回去。
-            // 不能直接 level=0 —— 音乐从 0.30 跳回 1.00 是 10dB 的台阶，听感是「咚」一下。
-            return release(dst, dstRate, dstCh, frame)
-        }
         val dstFrames = dst.size / frame
         if (dstFrames <= 0) {
             return 0
         }
-        // 按「帧数」取量，不按毫秒凑字节：凑字节会算出 4 的非整数倍，
-        // 一旦取走奇数字节，队列里剩下的数据就整体错开一个字节 ——
-        // 之后每个 16bit 样本的高低字节互换，听感就是一片噪声。
-        val needFrames48 = (dstFrames * 48000.0 / dstRate).roundToInt()
-        var take = min(needFrames48 * 4, queued)
-        take = take and 3.inv()
-        if (take <= 0) {
+        if (level <= 0 && queued < prefillBytes) {
+            // 起播前先攒够抖动缓冲：见 [prefillBytes]
             return 0
         }
-        var nav: ByteArray? = ByteArray(take)
-        var off = 0
-        while (off < take && queue.isNotEmpty()) {
-            val b = queue.peekFirst()
-            val n = min(b.size, take - off)
-            System.arraycopy(b, 0, nav!!, off, n)
-            off += n
-            queued -= n
-            queue.pollFirst()
-            if (n < b.size) {
-                // 只取走一部分：剩下的挪到新数组里留在队头
-                val rest = ByteArray(b.size - n)
-                System.arraycopy(b, n, rest, 0, rest.size)
-                queue.addFirst(rest)
+        if (queued <= 0) {
+            // ★ 队列这一刻空了**不等于播报结束**。
+            //
+            // 对端每 32ms 送一块，主轨一块可能只有 20ms ——「这块取完、下一块还没到」
+            // 是常态。以前这里直接 release()：让路幅度按 [RELEASE_MS] 往回放，
+            // 下一块来了再花 [FADE_MS] 淡回来。于是播报期间音频幅度每隔几十毫秒起伏一次，
+            // 听感就是「一顿一顿、比之前更卡」。
+            // 现在和「句间停顿」走同一条路：先保持让路，连续 [HOLD_MS] 没有新数据
+            // 才算这段播报说完。
+            if (level <= 0) {
+                return 0
             }
+            silentFrames += dstFrames
+            if (silentFrames > holdFrames(dstRate)) {
+                return release(dst, dstRate, dstCh, frame)
+            }
+            applyGain(dst, 0, dstFrames, frame, dstCh, level)
+            return 0
         }
-        if (dstRate != 48000 || dstCh != 2) {
-            nav = Resample.convert(nav, 48000, 2, dstRate, dstCh)
+        val navArr = pull(dstFrames, dstRate, dstCh)
+        if (navArr.isEmpty()) {
+            return 0
         }
-        val navArr = nav ?: return 0
         val nFrames = min(dstFrames, navArr.size / frame)
         // 播报块本身可能是「静音」（对端在句间停顿、词间停顿都按定长 32ms 送）。
         // ★ 静音块**也必须让音乐继续让路**，只是不往里加播报样本。
@@ -182,7 +312,7 @@ internal class NavMix {
             if (level <= 0) {
                 return 0                      // 从来没开始播，主轨一个字节都不碰
             }
-            if (silentFrames > maxOf(1, dstRate * HOLD_MS / 1000).toLong()) {
+            if (silentFrames > holdFrames(dstRate)) {
                 // 连续静音超过 HOLD：这段播报结束了，把音乐慢慢放回去
                 return release(dst, dstRate, dstCh, frame)
             }
@@ -251,6 +381,9 @@ internal class NavMix {
      *
      * @return 0 —— 没有叠加任何播报数据，调用方不必记账
      */
+    /** 「多久没有新数据就算这段播报说完了」。 */
+    private fun holdFrames(rate: Int): Long = maxOf(1, rate * HOLD_MS / 1000).toLong()
+
     private fun release(dst: ByteArray, dstRate: Int, dstCh: Int, frame: Int): Int {
         if (level <= 0) {
             return 0
@@ -304,7 +437,15 @@ internal class NavMix {
         const val KNEE = 26000
 
         /** 约 400ms（48k 双声道 16bit = 192KB/s）。播报晚 400ms 就错过路口了，宁可丢旧的。 */
-        private const val CAP_BYTES = 48000 * 2 * 2 * 400 / 1000
+        /**
+         * 播报队列上限（**1200ms**）。
+         *
+         * 原来 400ms：主轨换格式 / 重建那一下混音会停一秒左右，播报还在按 32ms 一块进来，
+         * 400ms 的容量立刻顶满 → 丢最旧 → 现场日志里就是 `dropped 109KB`（≈0.57 秒的播报被扔掉）。
+         * 抬到 1200ms 让这种瞬时停顿能兜住；真要是长时间不混音，丢的也是整整一大段，
+         * 不会像 400ms 那样「每满一次切掉一截」。
+         */
+        private const val CAP_BYTES = 48000 * 2 * 2 * 1200 / 1000
 
         /**
          * 这一段里到底有没有「人声」。

@@ -89,6 +89,146 @@ internal class CarlifeAudio(ctx: Context?) {
     /** 播放头看门狗的现场（写进去了但声卡不消费）。 */
     private var lastOutAtDiag = 0L
     private var lastHeadAtDiag = 0L
+
+    /** 已经走过的帧数（跨轨累计，见 [headFrames]）。 */
+    private var headBase = 0L
+
+    /** 播放头最后一次**真的往前走了**的时刻（0 = 这条轨还没走起来）。 */
+    private var lastHeadAliveAt = 0L
+
+    /** 上一次看到的播放头值（判断「有没有前进」）。 */
+    private var lastHeadSeen = 0L
+
+    /** 通话中：停止喂 PCM（通话期间系统把媒体流衰减并重路由）。 */
+    private var inCall = false
+
+    /**
+     * 系统最后一次报「在通话」的时刻 —— **包括一闪而过的那种**。
+     *
+     * 为什么要单独记：系统的通话策略会把这条媒体流按住（现场实测只按 61% 的速率放），
+     * 而「闪一下又恢复 NORMAL」**不会**把那个策略解掉。真正解除的只有重建一条新轨。
+     * 所以只要最近 15 秒里系统说过「在通话」，出现「播放头跟不上」就直接重建，
+     * 不再等第二个窗口 —— 多等 2 秒就是多 2 秒的卡顿。
+     */
+    private var lastCallModeAt = 0L
+
+    /** 已经察觉到「系统说在通话」的时刻（0 = 没在观察）。见 [CALL_GHOST_MS]。 */
+    private var callPendingAt = 0L
+
+    /** 通话结束的时刻（日志里算「声音走了多久」）。 */
+    private var callEndedAt = 0L
+
+    /** 上一次「通话结束 → 重建轨」的时刻（防抖）。 */
+    private var lastCallRebuildAt = 0L
+
+    /** 挂断后的静默期截止时刻：到了才允许建新轨（见 [CALL_SETTLE_MS]）。 */
+    private var settleUntil = 0L
+
+    /** 通话/静默期里丢掉的块数。 */
+    private var callSkipped = 0L
+
+    /** 「通话后放弃劝它、老实留着这条轨」这条日志的节流时刻。 */
+    private var lastPostCallGiveUpAt = 0L
+
+    /** 静默期满之后又发现「消化不了」的次数（最多 [CALL_SETTLE_RETRIES] 次）。 */
+    private var settleAttempt = 0
+
+    /** 上一次轮询 `AudioManager.mode` 的时刻。 */
+    private var lastModePollAt = 0L
+
+    /** [outputHealthTick] 的采样窗口起点与当时的累计值。 */
+    private var healthAt = 0L
+    private var healthIn = 0L
+    private var healthHead = 0L
+    private var healthDrop = 0L
+    private var healthUnder = 0
+
+    /**
+     * 「这一条 AudioTrack」的编号，每 [open]/[releaseTrack] 各加一。
+     *
+     * ★ 这是上一版最贵的那个 bug 的修法。`headFrames()` 靠 [headBase] 做成单调递增，
+     * 所以**换轨那一刻 `dHead` 恒为 0** —— 一个跨越了「拆轨 + 静默 5 秒 + 建轨」的
+     * 采样窗口算出来必然是 `consumed 0%`，于是判「这条轨被按住了」→ 再拆 → 再静默更久。
+     * 现场（20:38:20~20:38:37）就这么空转了 18 秒：5.4 秒静默、重建、10.4 秒静默、重建。
+     * 窗口一旦跨过一条轨，它测的就不是任何一条轨，**必须整段作废**。
+     */
+    private var trackGen = 0
+
+    /** 当前采样窗口属于哪条轨（和 [trackGen] 不一致 = 跨轨了，作废重来）。 */
+    private var healthGen = 0
+    private var lastHealthRebuildAt = 0L
+
+    /**
+     * 「真的挂了一通电话」的时刻 —— 只由 [leaveCall] / [abandonForCall] 写。
+     *
+     * 和 [lastCallModeAt] 的区别：那个连「闪一下 IN_CALL 又回 NORMAL」也记（因为那种
+     * 闪烁说明系统在借用通话通路，值钱）。但**通话后的那套「输出被按住」政策不能跟着闪
+     * 一下就走** —— 现场 20:38:19.6 只闪了 1.3 秒，接着就按通话后待遇判了两次，两次都是
+     * 假阳性，代价是 16 秒没声音。闪一下的结论本来就是「轨留着、只重钉路由」，它不该
+     * 触发任何重建。
+     */
+    private var postCallAt = 0L
+
+    /** 连续多少个窗口「播放头没跟上」（见 [outputHealthTick] 的去抖）。 */
+    private var slowWindows = 0
+
+    /**
+     * 设备缓冲倍数（× `getMinBufferSize`）。默认 2（约 240ms）。
+     *
+     * 一旦真的观测到欠载就**永久**提到 3：欠载的听感是「一顿一顿」，比多 120ms 延迟糟得多。
+     * 通话刚结束新建的那条轨天生更容易欠载（写线程正忙着重建、解码器还在追时间轴），
+     * 所以那条路上直接按 3 倍建，见 [open]。
+     */
+    private var bufMul = 2
+
+    /** 见过几次欠载（只用来「见过就加深、日志只打一次」）。 */
+    private var underrunsSeen = 0
+
+    /**
+     * 这个时刻之前**不许改播放速度**。
+     *
+     * 刚建好的轨还在预热（我们自己也会先灌 120ms 再 play），这时候动
+     * `setPlaybackParams` 等于在 Sonic 还没跑起来时重配一次 —— 现场听感就是「刚挂完电话
+     * 音乐一顿一顿」。每条新建的轨给 3 秒静默期，之后再让它参与排水。
+     */
+    private var tempoFreezeUntil = 0L
+
+    /**
+     * 观察线程最后一次看到「系统说在通话」的时刻。
+     *
+     * **为什么不能只靠写线程里的 [modeTick]**：通话期间声卡会被系统暂停，
+     * 我们的 `write()` 就直接**阻塞**在那里不动 —— 现场（19:29:07~09）就是这样：
+     * 写线程卡了 2.9 秒，`modeTick` 一次都没跑到，于是既没进 `enterCall`，
+     * 也没停止入队，队列在 3 秒里堆到上限（`queued 3072ms`），挂断后只能丢掉 135 块。
+     *
+     * 观察线程只做一件事：看到通话就记时间戳，**不碰任何轨道状态**。写线程解阻塞后
+     * 一读就知道「刚才有过通话」，再自己去收拾。分工明确，不会有并发改状态的问题。
+     */
+    @Volatile
+    private var callSeenAt = 0L
+
+    /** 观察线程（每 [MODE_POLL_MS] 读一次 `AudioManager.mode`，只记时间戳）。 */
+    private var callWatch: Thread? = null
+
+    /** 「轨明明在写却没在播、我补了一次 play()」只提示一次，免得刷屏。 */
+    private var saidPlayNudge = false
+
+    /**
+     * 队列里现在压着多少字节（近似「声音比画面晚多少」）。
+     *
+     * 入队加、出队减、丢块减 —— 用来把延迟压在一个固定目标附近，见 [tuneTempo]。
+     */
+    private var queuedBytes = 0L
+
+    /** 当前播放速度倍率（1.0 = 原速）。见 [tuneTempo]。 */
+    private var tempo = 1f
+    private var lastTempoAt = 0L
+
+    /** 这台机器的 AudioTrack 认不认变速（试过失败就不再试）。 */
+    private var tempoBroken = false
+
+    /** 上一次打「路由跑偏」日志的时刻（节流）。 */
+    private var reassertLoggedAt = 0L
     private var stuckTicks = 0
 
     private val appCtx: Context? = ctx?.applicationContext
@@ -213,11 +353,11 @@ internal class CarlifeAudio(ctx: Context?) {
      * 都属于这一类，而这些情况 `write()` 不会报错。
      */
     fun headFrames(): Long {
-        val t = track ?: return 0
+        val t = track ?: return headBase
         return try {
-            t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            headBase + (t.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
         } catch (e: Throwable) {
-            0
+            headBase
         }
     }
 
@@ -422,10 +562,21 @@ internal class CarlifeAudio(ctx: Context?) {
         running = true
         rebuild = true
         refreshDiagnostics()
-        val t = Thread({ loop() }, "carlife-audio")
+        val t = Thread({
+            // 这条线程的全部工作就是「按时把 PCM 交给声卡」。默认优先级（0）下它要和
+            // 解码器、UI、链路读线程一起排队 —— 切回前台那一瞬间解码器正在追时间轴
+            // （日志里成串的 `Playback speed 1.3x`），音频线程一旦抢不到 CPU，声卡就欠载，
+            // 听感就是「偶现卡顿」。AUDIO 档（-16）比默认高一大截，成本可以忽略。
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            } catch (ignored: Throwable) {
+            }
+            loop()
+        }, "carlife-audio")
         t.isDaemon = true
         t.start()
         thread = t
+        startCallWatch()
         AppLog.i("AUD", "Audio output thread started (the track opens with the first PCM block, "
                 + "not before: an empty playing track makes the head end start with underruns; "
                 + "media volume " + volumeText + ", output " + routeText + ")")
@@ -435,6 +586,7 @@ internal class CarlifeAudio(ctx: Context?) {
         running = false
         lock.withLock {
             queue.clear()
+            queuedBytes = 0
             arrival.signalAll()
         }
         val t = thread
@@ -483,6 +635,7 @@ internal class CarlifeAudio(ctx: Context?) {
         this.bits = bits
         lock.withLock {
             queue.clear()
+            queuedBytes = 0
             rebuild = true
             arrival.signalAll()
         }
@@ -495,8 +648,17 @@ internal class CarlifeAudio(ctx: Context?) {
         if (!running || pcm == null || pcm.isEmpty()) {
             return
         }
+        val nowFeed = System.currentTimeMillis()
+        // 通话期间**一块都不入队**：写线程这时多半正卡在 `write()` 里，不拦的话
+        // 队列会在几秒内堆满，挂断后只能整段丢掉（现场丢了 3 秒）。
+        if (callNowFresh(nowFeed)) {
+            bytesIn += pcm.size.toLong()
+            lastPcmAt = nowFeed
+            callSkipped++
+            return
+        }
         bytesIn += pcm.size.toLong()
-        lastPcmAt = System.currentTimeMillis()
+        lastPcmAt = nowFeed
         // 体检只累加统计量（零值占比 / 峰值 / rms），不保留样本：
         // 「有数据、没声音」时，这一行就能把「静音 / 正常 / 密文」分开。
         probe.add(pcm, pcm.size)
@@ -504,10 +666,11 @@ internal class CarlifeAudio(ctx: Context?) {
         lock.withLock {
             if (queue.size >= MAX_QUEUE) {
                 // 丢最旧的一段：音频宁可断一下也不能越积越延迟
-                queue.pollFirst()
+                queue.pollFirst()?.let { queuedBytes -= it.size }
                 dropped++
             }
             queue.addLast(pcm)
+            queuedBytes += pcm.size
             arrival.signalAll()
         }
     }
@@ -580,6 +743,561 @@ internal class CarlifeAudio(ctx: Context?) {
      * AudioTrack 卡死（设备被独占、HAL 挂住）。`write()` 在这种状态下**照样成功**，
      * 所以只能靠播放头判断 —— 连续三个周期不前进就重建一条轨。
      */
+    /**
+     * 通话观察线程：**只记时间戳，不改状态**。
+     *
+     * 存在的理由见 [callSeenAt]：通话期间 `write()` 会阻塞，写线程里那套 120ms 轮询
+     * 会整段失效。这条线程和声卡无关，永远走得动。
+     */
+    private fun startCallWatch() {
+        if (callWatch != null) {
+            return
+        }
+        val t = Thread({
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (ignored: Throwable) {
+            }
+            while (running) {
+                try {
+                    val m = am?.mode ?: -1
+                    if (isCallMode(m)) {
+                        callSeenAt = System.currentTimeMillis()
+                    }
+                } catch (ignored: Throwable) {
+                }
+                try {
+                    Thread.sleep(MODE_POLL_MS)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }, "cldbg-callwatch")
+        t.isDaemon = true
+        t.start()
+        callWatch = t
+    }
+
+    /**
+     * 「这一刻是不是在通话里」——用观察线程的时间戳判断。
+     *
+     * 阈值 400ms 是观察周期的三倍多：既能盖住轮询间隙，又不会在通话结束后还当自己在通话。
+     */
+    private fun callNowFresh(now: Long): Boolean =
+        callSeenAt != 0L && now - callSeenAt <= 400L
+
+    /**
+     * 写线程被 `write()` 卡住之后补一次「当通话处理」：清队列、还轨、静默后再建。
+     *
+     * 不补这一下会发生什么（现场）：队列堆到 3 秒上限 → 挂断后一口气丢 135 块
+     * （`Queued audio was 3072ms behind the picture`）—— 用户听到的就是「挂断之后
+     * 声音卡顿、还跳了一大段」。
+     */
+    private fun abandonForCall(now: Long, why: String) {
+        var flushed = 0
+        lock.withLock {
+            flushed = queue.size
+            queue.clear()
+            queuedBytes = 0
+            rebuild = true
+            arrival.signalAll()
+        }
+        releaseTrack()
+        callSkipped = 0
+        settleAttempt = 0
+        lastCallModeAt = now
+        postCallAt = now
+        settleUntil = now + CALL_SETTLE_MS
+        resetHealthWindow(now)
+        AppLog.w("AUD", "A call came and went while the writer was blocked (" + why + "): dropped "
+                + flushed + " queued blocks and handed the AudioTrack back, staying silent for "
+                + CALL_SETTLE_MS + "ms before opening a fresh one - draining that backlog would "
+                + "have been several seconds of stale audio")
+    }
+
+    /**
+     * 每 120ms 看一眼 `AudioManager.mode`，只为了**尽早**发现通话的开始与结束。
+     *
+     * 这件事不能挂在 3 秒一次的体检里：挂断那一刻要等到下一次体检才被看见，平均晚 1.5 秒、
+     * 最坏 3 秒 —— 用户听到的就是「挂断之后还要哑好几秒」。
+     */
+    private fun modeTick(now: Long) {
+        if (now - lastModePollAt < MODE_POLL_MS) {
+            return
+        }
+        lastModePollAt = now
+        val m = am ?: return
+        val mode = try {
+            m.mode
+        } catch (e: Throwable) {
+            return
+        }
+        val name = modeName(mode)
+        if (name != modeText) {
+            modeText = name
+            AppLog.w("AUD", "Audio mode changed: " + name
+                    + " (in call mode media streams are attenuated and rerouted by the system, "
+                    + "nothing to do with our data)")
+        }
+        val callNow = isCallMode(mode)
+        if (callNow) {
+            if (inCall) {
+                return
+            }
+            if (callPendingAt == 0L) {
+                callPendingAt = now
+                lastCallModeAt = now
+                AppLog.w("AUD", "Audio mode says in call (" + modeText + "): holding the output for "
+                        + CALL_GHOST_MS + "ms before tearing it down - a notification, a voice "
+                        + "prompt or coming back from the background does this for a second too")
+                return
+            }
+            if (now - callPendingAt < CALL_GHOST_MS) {
+                return
+            }
+            callPendingAt = 0L
+            enterCall(now)
+            return
+        }
+        if (inCall) {
+            leaveCall(now)
+            return
+        }
+        if (callPendingAt != 0L) {
+            // 抖动：不拆轨、不丢队列、不静默。系统只是借用了一下通话通路，松开就恢复。
+            val held = now - callPendingAt
+            callPendingAt = 0L
+            lastCallModeAt = now
+            resetHealthWindow(now)
+            // 轨道留着，但**路由和音量要重新钉一遍**：通话那一小会儿系统可能已经把这条流
+            // 弄到听筒/一条没有输出的通路上（播放头照走、没人听得见）。这一步没有间隙。
+            reassertOutput(now)
+            AppLog.i("AUD", "Call flicker (" + held + "ms, now " + modeText + "): the output was "
+                    + "left alone - this was not a call, so there is nothing to tear down, "
+                    + "only the route and volume are re-pinned")
+        }
+    }
+
+    /** 真通话开始：停喂 + 把轨交还给系统（见 [enterCall] 里的两段理由）。 */
+    private fun enterCall(now: Long) {
+        inCall = true
+        callSkipped = 0
+        settleUntil = 0L
+        settleAttempt = 0
+        var flushed = 0
+        lock.withLock {
+            flushed = queue.size
+            queue.clear()
+            queuedBytes = 0
+            rebuild = true
+            arrival.signalAll()
+        }
+        val had = track != null
+        releaseTrack()
+        AppLog.w("AUD", "Call started (" + modeText + "): stop feeding PCM, drop the "
+                + flushed + " queued blocks and hand the AudioTrack back to the system"
+                + (if (had) "" else " (there was none open)")
+                + " - during a call the system throttles and reroutes media streams, so there "
+                + "is nothing to hear and nothing worth keeping")
+    }
+
+    /**
+     * 通话结束：**整条轨重建**，而且要等系统把通话链路拆完（[CALL_SETTLE_MS]）。
+     *
+     * 早建一条轨的代价是真机上验过的：它继承了通话那份「只按 43% 消费」的策略，
+     * 头在走、`write()` 全成功、路由写着 speaker，就是没声音 / 一直卡。
+     */
+    private fun leaveCall(now: Long) {
+        inCall = false
+        callEndedAt = now
+        postCallAt = now
+        // 防抖：铃声 -> 通话 -> 正常 这种抖动不要在 1 秒内反复 release/build
+        if (now - lastCallRebuildAt < 1000) {
+            AppLog.w("AUD", "Call ended (" + modeText + "): ignoring, the mode flipped less than "
+                    + "1s ago (ringtone/answer jitter) - the existing output is left alone")
+            return
+        }
+        lastCallRebuildAt = now
+        settleAttempt = 0
+        settleUntil = now + CALL_SETTLE_MS
+        resetHealthWindow(now)
+        lock.withLock {
+            queue.clear()
+            queuedBytes = 0
+            rebuild = true
+            arrival.signalAll()
+        }
+        AppLog.w("AUD", "Call ended (" + modeText + "): staying silent for " + CALL_SETTLE_MS
+                + "ms so the phone framework can finish tearing the call path down, then opening a "
+                + "brand new AudioTrack (skipped " + callSkipped + " blocks while the call was up)")
+    }
+
+    /**
+     * **自适应排水**：队列压了多少毫秒，就用一点点变速把它放到目标附近。
+     *
+     * 现场（14:09~14:11 的日志）是这个样子：`dropped` 以每秒 2~3 块的速度一直涨 ——
+     * 说明队列**长期顶在上限**上，也就是声音比画面晚了整整一个队列（144 块 ≈ 2.9 秒）。
+     * 对端送音频的速率比这条 44.1k 的轨快 5% 左右，差出来的部分以前只会「堆到顶再丢一块」，
+     * 于是延迟恒等于队列上限、还每隔一会儿咔一下。
+     *
+     * 正确做法不是把队列做小（突发又会丢），而是**让它自己排出去**：
+     *
+     * ```
+     * 队列 > 目标+100ms  → 1.03x      （目标 200ms，也就是超过 300ms 才开始追）
+     * 队列 > 目标+250ms  → 1.06x
+     * 队列 > 目标+500ms  → 1.10x
+     * 队列 < 目标-20ms   → 回到 1.00x （留 20ms 回差，免得在阈值上反复切）
+     * 队列 > 2.5s        → 硬丢到 ~目标（兜底：变速不被支持时也不会一直延迟）
+     * ```
+     *
+     * 变速走 `AudioTrack.setPlaybackParams`（Sonic 时间伸缩，**不变调**），5~10% 听不出来；
+     * 只是把「多出来的那几秒」慢慢吃掉。它不可用时（个别 ROM）`tempoBroken` 置位，
+     * 退回原来的「到上限丢一块」，延迟由那条 2.5s 的硬阈值兜住。
+     */
+    private fun tuneTempo(now: Long) {
+        if (now - lastTempoAt < TEMPO_TICK_MS) {
+            return
+        }
+        lastTempoAt = now
+        val tk = track ?: return
+        if (!started || inCall || (settleUntil != 0L && now < settleUntil)) {
+            return
+        }
+        // 刚建好的轨先让它安静跑一段（见 [tempoFreezeUntil]）
+        if (now < tempoFreezeUntil) {
+            return
+        }
+        val ms = queuedMs()
+        // 兜底：不管变速能不能用，延迟都不许长期挂在两三秒上
+        if (ms > LATENCY_HARD_MS) {
+            var droppedNow = 0
+            lock.withLock {
+                while (queue.isNotEmpty() && queuedBytes * 1000L / max(1, rate * bytesPerFrame()) > TARGET_MS) {
+                    queue.pollFirst()?.let { queuedBytes -= it.size }
+                    dropped++
+                    droppedNow++
+                }
+            }
+            if (droppedNow > 0) {
+                AppLog.w("AUD", "Queued audio was " + ms + "ms behind the picture: dropped "
+                        + droppedNow + " blocks to get back to about " + TARGET_MS
+                        + "ms (a source that sends slightly faster than real time would otherwise "
+                        + "keep the delay pinned at the queue limit)")
+            }
+            return
+        }
+        // ★ 正在播报时主轨**一格都不许变速**。
+        //
+        // 播报是混在音乐这条轨里的（见 NavMix），而播报数据由对端按实时速度送来
+        // （16k 单声道每 32ms 一块）。主轨一旦用 1.06~1.10 倍速往外写，
+        // 播报就被多消费 6%~10% —— 队列几秒内见底，句子里被挖出一道道静音，
+        // 这就是现场听到的「播报卡顿」。音乐那点延迟晚几秒再追不吃亏。
+        if (navMix?.speaking() == true) {
+            if (tempo != 1f) {
+                try {
+                    tk.playbackParams = android.media.PlaybackParams().setSpeed(1f)
+                    AppLog.i("AUD", "Playback tempo " + tempo + "x -> 1.0x: a navigation prompt "
+                            + "is being mixed into this track and it is fed in real time, so "
+                            + "speeding the track up would eat the prompt")
+                    tempo = 1f
+                } catch (t: Throwable) {
+                    tempoBroken = true
+                }
+            }
+            return
+        }
+        // 分档相对目标深度来定：超过目标 100ms 就开始轻微加速，超得越多加得越快；
+        // 回到目标以下才回原速。留出 20ms 的回差，免得在阈值上反复切。
+        val want = when {
+            ms > TARGET_MS + 500 -> 1.10f
+            ms > TARGET_MS + 250 -> 1.06f
+            ms > TARGET_MS + 100 -> 1.03f
+            ms < TARGET_MS - 20 -> 1.00f
+            else -> tempo
+        }
+        if (want == tempo || tempoBroken) {
+            return
+        }
+        try {
+            tk.playbackParams = android.media.PlaybackParams().setSpeed(want)
+            AppLog.i("AUD", "Playback tempo " + tempo + "x -> " + want + "x (queued " + ms
+                    + "ms, pausing is not an option so the extra is played out slightly faster)")
+            tempo = want
+        } catch (t: Throwable) {
+            tempoBroken = true
+            AppLog.w("AUD", "This device refuses playback speed changes (" + t.javaClass.simpleName
+                    + "): the delay will be trimmed by dropping instead")
+        }
+    }
+
+    /** 队列里压着的音频大约有多少毫秒。 */
+    private fun queuedMs(): Long {
+        val b = lock.withLock { queuedBytes }
+        return b * 1000L / max(1, rate * bytesPerFrame())
+    }
+
+    private fun bytesPerFrame(): Int = max(1, channels * (bits / 8))
+    /** 记下「播放头刚刚前进过」—— 切回前台时靠它判断这条轨还活着没有。 */
+    private fun headTick(now: Long) {
+        if (track == null) {
+            return
+        }
+        val h = headFrames()
+        if (h != lastHeadSeen) {
+            lastHeadSeen = h
+            lastHeadAliveAt = now
+        }
+    }
+
+    private fun resetHealthWindow(now: Long) {
+        healthAt = now
+        healthIn = bytesIn
+        healthHead = headFrames()
+        healthDrop = dropped
+        healthUnder = track?.underrunCount ?: 0
+        healthGen = trackGen
+    }
+
+    /**
+     * 输出消化速度看门狗：**源端按实时送，声卡却只按一半速度放**。
+     *
+     * 分母必须用**墙钟**而不是 `dIn`：对端在 Wi-Fi 抖动后往往补发一串（一波 1.5 倍实时的
+     * 突发），拿它当分母会把健康的轨算成 0.67，平白重建一次、多一次咔哒。
+     */
+    private fun outputHealthTick(now: Long) {
+        // `callPendingAt != 0` = 看见 IN_CALL 但还没落定（见 CALL_GHOST_MS）。
+        // 这一段里输出变慢是**正常**的，重建等于白拆一条；等它落定再说。
+        if (inCall || callPendingAt != 0L || settleUntil != 0L && now < settleUntil || track == null) {
+            resetHealthWindow(now)
+            return
+        }
+        if (healthAt == 0L) {
+            resetHealthWindow(now)
+            return
+        }
+        // ★ 窗口跨过了一条轨（拆过 / 重建过）：这段里 `dHead` 恒为 0，测不出任何东西。
+        //   以前就是这一条让「重建 → 判 0% → 再重建、静默翻倍」变成死循环（见 [trackGen]）。
+        if (healthGen != trackGen) {
+            resetHealthWindow(now)
+            return
+        }
+        // 通话刚擦过去的那几秒，系统的通话策略把这条流按住（现场实测 37%~61%），
+        // 用 2 秒的窗口要等两轮才看得出来 —— 这段改用 1 秒窗口，早一点动手。
+        val freshCall = postCallAt != 0L && now - postCallAt < 15000
+        val window = if (freshCall) HEALTH_WINDOW_MS / 2 else HEALTH_WINDOW_MS
+        // 新建的轨前 [TEMPO_FREEZE_MS] 还在预热（灌 180ms + Sonic 起振），这期间播放头
+        // 走得慢是**我们自己造的**，没有诊断价值。
+        if (now < tempoFreezeUntil) {
+            resetHealthWindow(now)
+            return
+        }
+        val dtMs = now - healthAt
+        if (dtMs < window) {
+            return
+        }
+        val frameBytes = max(1, channels * (bits / 8))
+        val dIn = bytesIn - healthIn
+        val dHead = headFrames() - healthHead
+        val dDrop = dropped - healthDrop
+        val dUnder = (track?.underrunCount ?: 0) - healthUnder
+        resetHealthWindow(now)
+        val winSec = dtMs / 1000.0
+        val inSec = dIn.toDouble() / (rate.toDouble() * frameBytes)
+        if (inSec < winSec * 0.6) {
+            return                            // 源端自己没在实时送：没有信息量
+        }
+        val headSec = dHead.toDouble() / rate
+        // ★ 轨建好了、数据也在写，但它**没在播**（`playState != PLAYSTATE_PLAYING`）。
+        //   通话之后系统会把这条流暂停，我们 play() 过一次就以为它一直在播 —— 现场
+        //   （20:11）连着三条轨都是 `stopped`、播放头一动不动，媒体照常放、就是没声音。
+        //   这里每轮补一次 play()：对已经播着的轨是空操作，对停住的轨就是救它一把。
+        val tkNow = track
+        if (tkNow != null && started) {
+            // 用 `playState`（老 API，一直可用；本项目的 android.jar 里没有 getPlaybackState）
+            val st = try {
+                tkNow.playState
+            } catch (e: Throwable) {
+                AudioTrack.PLAYSTATE_PLAYING
+            }
+            if (st != AudioTrack.PLAYSTATE_PLAYING) {
+                try {
+                    tkNow.play()
+                    if (!saidPlayNudge) {
+                        saidPlayNudge = true
+                        AppLog.w("AUD", "The AudioTrack was not playing any more (state " + st
+                                + ") although we are writing to it: asked it to play again - after a "
+                                + "call the system pauses our stream and nothing else un-pauses it")
+                    }
+                } catch (e: Throwable) {
+                    AppLog.w("AUD", "Could not restart the AudioTrack (state " + st + "): " + e.message)
+                }
+            }
+        }
+        // 欠载：声卡把缓冲吃空了。这条轨的缓冲太浅（写线程被打断、解码器抢 CPU），
+        // 下一把建轨就加深一档 —— 「一顿一顿」比多 120ms 延迟糟得多。
+        val ur = track?.underrunCount ?: 0
+        if (ur > 0 && underrunsSeen < ur) {
+            val wasNew = underrunsSeen == 0
+            underrunsSeen = ur
+            if (bufMul < 3) {
+                bufMul = 3
+                AppLog.w("AUD", "The device ran dry " + ur + " time(s): raising the output buffer to "
+                        + "3x the minimum for the next AudioTrack (a deeper buffer costs latency but "
+                        + "a dry buffer is heard as a stutter)")
+            } else if (wasNew) {
+                AppLog.w("AUD", "The device ran dry " + ur + " time(s) even with a 3x buffer: the "
+                        + "writer is being starved, look at the thread priorities")
+            }
+        }
+        val slow = headSec < winSec * SLOW_RATIO
+        // **只有「播放头真的没跟上」才重建**。
+        //
+        // 以前「一个窗口里丢掉 ≥8 块」也算触发条件，那是把「Wi-Fi 突发把队列顶满」
+        // 当成了「这条轨坏了」：现场日志里两次重建（`only consumed 67%` /
+        // `it fell behind, dropped 48`）之后都是一次可听见的空白 + 跳一段。
+        // 丢块本身就是我们自己的缓冲策略，它不说明轨有病。
+        if (!slow) {
+            slowWindows = 0
+            return
+        }
+        // ★ 这个窗口里声卡被吃干过（欠载）→ **播放头慢是有解释的**：我们的写线程那时候
+        //   没喂上（切后台回来要重建 Surface、重建解码器，CPU 被抢）。欠载恰恰证明系统
+        //   没在压这条流；把它当成「轨被按住了」去拆，等于把一条还在正常工作的轨扔掉。
+        //   现场 20:38:20.79 就是这么判错的，代价 5.4 秒静默。
+        if (dUnder > 0) {
+            slowWindows = 0
+            AppLog.i("AUD", "This window looks slow but the device ran dry " + dUnder
+                    + " time(s) in it: we were the ones not feeding fast enough (surface/decoder "
+                    + "rebuild), so the track is fine and is left alone")
+            return
+        }
+        // 「真的挂了一通电话」之后的那段窗口**不等第二个**：系统的通话策略不会自己解除，
+        // 多等 2 秒就是多 2 秒「一顿一顿」。
+        val postCall = postCallAt != 0L && now - postCallAt < 15000
+        // 其余情况一个窗口慢不算数：写线程偶尔被打断一下（系统忙、调度抖动）也会让播放头
+        // 在一个 2 秒窗口里少走一截。连续两个窗口都慢才当成「这条轨真的被按住了」。
+        if (!postCall && ++slowWindows < 2) {
+            val shortPct = (headSec * 100 / max(0.001, winSec)).toInt()
+            AppLog.i("AUD", "Output looks slow in this window (the head advanced only "
+                    + shortPct + "% of real time), waiting for one more window before rebuilding")
+            return
+        }
+        slowWindows = 0
+        if (!postCall && now - lastHealthRebuildAt < HEALTH_COOLDOWN_MS) {
+            return
+        }
+        lastHealthRebuildAt = now
+        val pct = (headSec * 100 / max(0.001, winSec)).toInt()
+        var why = if (slow) "it only consumed $pct% of real time" else "it fell behind"
+        why = if (dDrop > 0) why + ", dropped " + dDrop + " queued blocks" else why + ", nothing dropped"
+        if (postCall && settleAttempt < CALL_SETTLE_RETRIES) {
+            // 通话后的观察期里出现这种症状 = 上一把还是建早了（还在拆链路窗口里）。
+            //
+            // ★ 但**绝不靠「越不行就静默越久」来解决**。上一版每次多等 5 秒
+            //   （5400ms、10400ms、15400ms），现场 20:38:26 那一下就静默了 10.4 秒 ——
+            //   用户听到的是「挂断之后十几秒没声音」，比原来的卡顿糟得多。
+            //   重建本来就只要 200ms（建轨 + 灌 180ms），等这么久毫无道理。
+            settleAttempt++
+            AppLog.w("AUD", "Post-call output still cannot keep up (" + why + "): building the "
+                    + "AudioTrack again right away (attempt " + (settleAttempt + 1) + " of "
+                    + (CALL_SETTLE_RETRIES + 1) + ") - going quiet for seconds would only turn a "
+                    + "stutter into silence")
+            settleUntil = now + CALL_SETTLE_MS
+            resetHealthWindow(now)
+            lock.withLock {
+                queue.clear()
+                queuedBytes = 0
+                rebuild = true
+                arrival.signalAll()
+            }
+            return
+        }
+        if (postCall) {
+            // 试够了：系统就是不放这条流（车载 ROM 的策略），再拆也没用。
+            // 留着这条轨慢慢放，总比「永远在重建、一直在静默」强。
+            if (now - lastPostCallGiveUpAt > 20000) {
+                lastPostCallGiveUpAt = now
+                AppLog.w("AUD", "Post-call output is still slow (" + why + ") after "
+                        + settleAttempt + " rebuild(s): leaving the track alone - rebuilding again "
+                        + "would not help, only add another gap")
+            }
+            return
+        }
+        AppLog.w("AUD", "The output cannot keep up with real time (" + why + "): rebuilding the "
+                + "AudioTrack - a healthy one consumes what the peer sends")
+        lock.withLock {
+            queue.clear()
+            queuedBytes = 0
+            rebuild = true
+            arrival.signalAll()
+        }
+    }
+
+    /** 把「我们要的输出状态」重新写一遍：音量归位、路由跑偏就钉回扬声器。 */
+    private fun reassertOutput(now: Long) {
+        val tk = track ?: return
+        try {
+            tk.setVolume(1f)
+        } catch (ignored: Throwable) {
+        }
+        try {
+            val cur = tk.routedDevice
+            if (cur == null || cur.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                val spk = builtinSpeaker() ?: return
+                tk.setPreferredDevice(spk)
+                if (now - reassertLoggedAt > 2500) {
+                    reassertLoggedAt = now
+                    AppLog.w("AUD", "The output drifted off the built-in speaker (now "
+                            + (if (cur == null) "not routed yet" else (typeName(cur.type) ?: ("type " + cur.type)))
+                            + "): pinning it back to the speaker")
+                }
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    /** 让输出链路重新来一遍（换新轨 + 重新钉设备 + 重新预热）。 */
+    fun reopen(reason: String) {
+        if (!running) {
+            return
+        }
+        lock.withLock {
+            queue.clear()
+            queuedBytes = 0
+            rebuild = true
+            arrival.signalAll()
+        }
+        AppLog.i("AUD", "Re-opening the audio output: " + reason)
+    }
+
+    /**
+     * 从后台回来、`Surface` 重新挂上时调一次：**先看证据再动手**。
+     *
+     * 以前这里无条件 [reopen]，等于把还在正常播放的那条轨当面掐断（丢半个缓冲 +
+     * 跳过队列里那截）—— 用户听到的就是「切回来音乐卡一下、还跳了一小段」。
+     * 播放头最近 [HEAD_ALIVE_MS] 内还在走，就只重钉设备 + 重置健康窗口，一个字节都不动。
+     */
+    fun onSurfaceBack(reason: String) {
+        if (!running) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val alive = track != null && started && lastHeadAliveAt != 0L &&
+            now - lastHeadAliveAt <= HEAD_ALIVE_MS
+        if (alive) {
+            resetHealthWindow(now)
+            reassertOutput(now)
+            AppLog.i("AUD", "Back in the foreground (" + reason + "): the output is still "
+                    + "running (its head moved " + (now - lastHeadAliveAt) + "ms ago), so the "
+                    + "AudioTrack is left alone - tearing it down here is exactly what made the "
+                    + "music skip on the way back")
+            return
+        }
+        reopen(reason + "; the output had stopped (head " +
+                (if (lastHeadAliveAt == 0L) "never moved" else "idle for " + (now - lastHeadAliveAt) + "ms") +
+                "), so a fresh AudioTrack is the only way back")
+    }
+
     private fun checkHead(now: Long) {
         val out = bytesOut
         val head = headFrames()
@@ -735,7 +1453,7 @@ internal class CarlifeAudio(ctx: Context?) {
                         }
                         pcm = null
                     } else {
-                        pcm = queue.pollFirst()
+                        pcm = queue.pollFirst()?.also { queuedBytes -= it.size }
                     }
                     needBuild = rebuild
                     // **没有数据就先别把轨道建起来**。
@@ -745,11 +1463,40 @@ internal class CarlifeAudio(ctx: Context?) {
                     // 会让 HAL 立刻进入 standby，等真有音频写进去时先欠载一阵 ——
                     // 听感就是「刚开始连接时音频一顿一顿」，把音乐暂停再播放（源端重新出流）
                     // 反而正常。标志留着，等有数据了同一次循环里就建。
-                    if (needBuild && pcm != null) {
-                        rebuild = false
-                    }
                 }
+                val nowLoop = System.currentTimeMillis()
+                modeTick(nowLoop)
+                headTick(nowLoop)
+                // 通话中 / 挂断后的静默期：**一块都不往声卡里送**。
+                // 通话期间系统把媒体流衰减并重路由（真机 5 秒只走 43% 的帧），继续喂只会
+                // 把队列堆满、一块块丢掉，挂断后听到「半截旧音频 + 一个空洞」。
+                if (inCall || callNowFresh(nowLoop) || nowLoop < settleUntil) {
+                    if (pcm != null) {
+                        callSkipped++
+                    }
+                    // 静默期不计入健康窗口：这段时间播放头本来就不许动，
+                    // 让它进窗口只会算出「consumed 0%」（见 [trackGen] 那段）
+                    resetHealthWindow(nowLoop)
+                    continue
+                }
+                // 写线程刚从「阻塞在 write() 里」的状态出来，而这段时间里确实有过通话：
+                // 队列可能已经被堆到上限（feed 拦截是这一版才有的，老数据也可能还在），
+                // 与其慢慢排掉几秒旧音频，不如换一条干净的轨。
+                // ★ 只认「真的挂了一通电话」（[postCallAt]）。只看 [callSeenAt] 的话，
+                //   一次 1.3 秒的 IN_CALL 闪烁 + 一次 Wi-Fi 突发（队列过 1.2 秒）就会把
+                //   一条健康的轨拆掉，白搭一次 400ms 静默。
+                if (postCallAt != 0L && nowLoop - postCallAt < 6000 && queuedMs() > 1200) {
+                    abandonForCall(nowLoop, "the queue had grown to " + queuedMs() + "ms")
+                    continue
+                }
+                // ★ 建轨放在**静默期之后**。
+                //
+                // 以前这里在静默期之前：`leaveCall` 说「安静 400ms 再建」，可循环下一轮
+                // 拿到一块 PCM 就立刻建了一条 —— 静默期形同虚设，新轨又落在系统还没松手的
+                // 那段时间里，被按到 0% 消费，然后我们判它坏、再建，一路空转。
+                // 现场（20:11）就是这么过的：连续 4 次重建全是 0%，直到 14 秒后系统松开才恢复。
                 if (needBuild && pcm != null) {
+                    lock.withLock { rebuild = false }
                     releaseTrack()
                     if (!open()) {
                         // 建不起来（比如音频设备被独占）：过一会儿再试，别把线程跑死
@@ -759,6 +1506,8 @@ internal class CarlifeAudio(ctx: Context?) {
                         continue
                     }
                 }
+                outputHealthTick(nowLoop)
+                tuneTempo(nowLoop)
                 diagTick()
                 val t = track
                 if (t == null) {
@@ -842,8 +1591,15 @@ internal class CarlifeAudio(ctx: Context?) {
             if (mn <= 0) {
                 mn = r / 10 * ch * (b / 8)          // 兜底：约 100ms
             }
-            // 两倍最小缓冲：太小会卡顿，太大延迟高（对着车机操作时延迟很要命）
-            val bufBytes = max(mn * 2, 4096)
+            // 设备缓冲 = 2 × min（44.1k/立体声约 240ms），见过欠载就永久提到 3。
+            //
+            // 3×（360ms）那 120ms 是**实打实的延迟**，所以默认仍是 2×，靠队列那边的
+            // 自适应排水（见 [tuneTempo]）压延迟。但**通话刚结束建的那条轨例外**：
+            // 那时写线程正忙着重建、解码器还在追时间轴，欠载的现场表现就是
+            // 「挂断之后音乐一顿一顿」（用户反馈过的正是这一段）。
+            val postCall = postCallAt != 0L && System.currentTimeMillis() - postCallAt < 15000
+            val mul = if (postCall) maxOf(3, bufMul) else bufMul
+            val bufBytes = max(mn * mul, 8192)
             val bb = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -866,6 +1622,8 @@ internal class CarlifeAudio(ctx: Context?) {
             // 46ms 的缓冲对讲一句话完全够用，先保证「有声音」，低延迟以后单独做开关。
             val tk = bb.build()
             track = tk
+            // 新的一条轨：编号 +1，健康窗口里的播放头基准从这里重新起算（见 [trackGen]）
+            trackGen++
             try {
                 // 以防上一次重建时被谁设过 0（AudioTrack 的音量是每实例的）
                 tk.setVolume(1f)
@@ -901,6 +1659,15 @@ internal class CarlifeAudio(ctx: Context?) {
             stuckTicks = 0
             lastOutAtDiag = bytesOut
             lastHeadAtDiag = 0
+            // 新轨一律从原速起步（上一轮可能正以 1.06x 排水），而且前 3 秒**不许再动速度**：
+            // 这条轨还在预热（先灌半个缓冲再 play），这时候调 setPlaybackParams 相当于
+            // 在 Sonic 还没跑起来时重配一次 —— 现场听感就是「刚挂完电话音乐一顿一顿」。
+            tempo = 1f
+            lastTempoAt = 0L
+            tempoFreezeUntil = System.currentTimeMillis() + TEMPO_FREEZE_MS
+            // 新轨的播放头从 0 开始：跨轨基准记在这里，「活着」的时间戳等它真的走起来再记
+            lastHeadSeen = headFrames()
+            lastHeadAliveAt = 0L
             refreshDiagnostics()
             try {
                 val now = tk.routedDevice
@@ -931,11 +1698,18 @@ internal class CarlifeAudio(ctx: Context?) {
     private fun releaseTrack() {
         val t = track
         track = null
+        // 换轨了：健康窗口里那些累计值从此属于「另一条轨」，见 [trackGen]
+        trackGen++
         // 预热状态属于「这一条轨」：换轨就要重新攒，不能带着上一轮的进度往下写
         started = false
         primeLeft = 0
         if (t == null) {
             return
+        }
+        // 把这条轨走过的帧数记进基数：headFrames() 之后仍然单调递增
+        try {
+            headBase += t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        } catch (ignored: Throwable) {
         }
         try {
             t.pause()
@@ -962,8 +1736,77 @@ internal class CarlifeAudio(ctx: Context?) {
         /** PCM 数据帧（MEDIA 通道）。 */
         const val MSG_PCM = 0x30006
 
-        /** 队列上限：约 4 秒的音频。堆太多只会让声音越来越延迟。 */
-        private const val MAX_QUEUE = 96
+        /**
+         * 队列上限（块数）。
+         *
+         * 一块约 21ms（4096B @48k/2ch/16bit），144 块 ≈ **3 秒**。
+         *
+         * 原来只有 96 块（2 秒），现场日志里一次 Wi-Fi 突发就灌进来 50 多块把队列顶满，
+         * 然后「丢最旧」一次丢掉一秒的音频 —— 听感就是定期卡一下。抖动的对手是缓冲深度，
+         * 不是更勤快的丢弃。
+         */
+        private const val MAX_QUEUE = 144
+
+        /** 轮询 `AudioManager.mode` 的间隔（通话边沿的发现延迟就是它）。 */
+        private const val MODE_POLL_MS = 120L
+
+        /**
+         * 看到「系统说在通话」之后先按住多久，才认定这是一通真电话。
+         *
+         * 通知音、语音提示、**从后台切回来的那一下**，都会让 `mode` 短暂变成 `IN_CALL`。
+         * 现场实测这种闪烁有 1322ms —— 原来 1200ms 的阈值只差 122ms 就误拆了一条健康的轨。
+         * 真通话以秒计，1.8 秒足够把两者分开；误判一次的代价是「拆轨 + 静默 400ms + 重建」。
+         */
+        private const val CALL_GHOST_MS = 1800L
+
+        /** 挂断后先安静这么久，等系统把通话链路拆完再建新轨。 */
+        private const val CALL_SETTLE_MS = 400L
+
+        /**
+         * 通话后最多再重试几次（0 = 不重试）。
+         *
+         * ★ 每次重试都是**立刻**重建（只等 [CALL_SETTLE_MS]），**不再递增静默时长**。
+         * 上一版是 400 + 5000×n，第三次就是静默 10.4 秒 —— 用户听到的是「挂断之后十几秒
+         * 没声音」，把人逼得去重启 APP。超过这个次数就老实留着这条轨。
+         */
+        private const val CALL_SETTLE_RETRIES = 2
+
+        /** 输出消化速度的采样窗口。 */
+        private const val HEALTH_WINDOW_MS = 2000L
+
+        /** 一个窗口里播放头走过的时间不到窗口的 70%，就算「被按住了」。 */
+        private const val SLOW_RATIO = 0.70
+
+        /** 一个窗口里丢掉这么多块，也算被按住。 */
+        private const val HEALTH_DROP_BLOCKS = 8L
+
+        /** 两次「按消化速度重建」之间的冷却。 */
+        private const val HEALTH_COOLDOWN_MS = 10_000L
+
+        /** 多久评估一次「要不要变速」。 */
+        private const val TEMPO_TICK_MS = 500L
+
+        /** 新建的轨在多长时间内不参与变速排水（预热期）。 */
+        private const val TEMPO_FREEZE_MS = 3000L
+
+        /**
+         * 目标缓冲深度（毫秒）。
+         *
+         * 这是「声音比画面晚多久」的主要成分：声卡那 240ms 是固定的，加上这里就是总延迟。
+         * 太小扛不住抖动，太大就是「口型对不上」。200ms 是个折中。
+         */
+        private const val TARGET_MS = 200L
+
+        /** 超过这个延迟就硬丢，不管变速能不能用（延迟不能无限涨）。 */
+        private const val LATENCY_HARD_MS = 2500L
+
+        /** 播放头多久没动就算这条轨已经死了（切回前台时判断用）。 */
+        private const val HEAD_ALIVE_MS = 1500L
+
+        /** 这几种 mode 都是「通话通路」：媒体流会被系统衰减并重路由。 */
+        private fun isCallMode(mode: Int): Boolean =
+            mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION ||
+                mode == AudioManager.MODE_RINGTONE || mode == 4
 
         private fun modeName(mode: Int): String = when (mode) {
             AudioManager.MODE_NORMAL -> "NORMAL"

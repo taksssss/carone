@@ -131,6 +131,8 @@ internal class NavAudio(private val mix: NavMix?) {
         bits = b
         configured = true
         if (changed) {
+            // 转换器也要换：带着旧采样率的相位去算新数据，出来就是变调
+            converter = if (bits == 16) Resample.Stream(rate, channels, 48000, 2) else null
             mix?.clear()       // 格式变了，积压的旧数据按新格式播就是噪声
             AppLog.i(
                 TAG, "Navigation audio format $rate" + "Hz " + channels + "ch " + bits + "bit" +
@@ -139,6 +141,9 @@ internal class NavAudio(private val mix: NavMix?) {
         }
         return changed
     }
+
+    /** 源格式 → 48000/双声道 的有状态转换器（格式变了就重建）。 */
+    private var converter: Resample.Stream? = null
 
     /** 入队一段源格式 PCM。不阻塞、不抛异常（跑在 TTS 读线程上）。 */
     fun feed(pcm: ByteArray?) {
@@ -159,8 +164,18 @@ internal class NavAudio(private val mix: NavMix?) {
         }
         autoFit(now, pcm.size)
         val m = mix ?: return
-        // 源格式 → 主轨格式（48000/双声道）。格式已经一致时原样返回，不做拷贝。
-        val out: ByteArray? = if (bits == 16) Resample.convert(pcm, rate, channels, 48000, 2) else pcm
+        // 源格式 → 主轨格式（48000/双声道）。
+        //
+        // ★ 必须用**有状态的**转换器：播报是按 32ms 一块送来的，每块各自 convert 等于
+        //   每秒把时间轴掰正 31 次 —— 听感就是「音质比手机自己混的差很多」（发闷、沙沙）。
+        //   见 [Resample.Stream]。
+        val cv = converter ?: if (bits == 16) {
+            // 参数帧还没到就先按当前（默认）格式开一个，别退回「原样灌进去」那条错路
+            Resample.Stream(rate, channels, 48000, 2).also { converter = it }
+        } else {
+            null
+        }
+        val out: ByteArray? = if (bits == 16 && cv != null) cv.convert(pcm) else pcm
         if (out != null && out.isNotEmpty()) {
             m.push(out)
             status = "播报中（混入主轨）"
