@@ -9306,3 +9306,3787 @@ VCODE=98      # → versionCode 98 / versionName 0.2.0
 | 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
 | dex 抽查 | `recording page(s) ` / `page scroll=` 在（新逻辑进包） |
 | 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,381,693 字节） |
+
+---
+
+## 第 97 章 磨砂不再自己算坐标 —— 快速滑动时那条白/黑条
+
+### 97.1 现象
+
+> 滑动速度很慢的话就正常，稍微一快上面或者下面就会出现一整条白色/黑色条。
+
+慢滑正常、快滑出条、位置在上缘或下缘、颜色正好是胶囊自己的底色（浅色 `0xF2FFFFFF`
+→ 白条，暗色 `0xF21A1A1A` → 黑条）。这三条指向同一件事：**磨砂节点里有一块没画到的地方**，
+露出来的就是垫在它下面的那层实色胶囊。
+
+### 97.2 前两版错在哪
+
+前两版是自己在录制画布上把页面画一遍：
+
+```kotlin
+c.translate(dx, dy - bd.scrollY)       // 翻页容器的位置 + 它自己的 scroll
+c.translate(ch.left - ch.scrollX, ch.top - ch.scrollY)   // 每页自己再减一遍
+ch.draw(c)
+```
+
+这等于**把框架的绘制流程重写了一遍**：页面在翻页容器里的位置、页面自身的竖滚量、
+页面背景在滚动时怎么补偿（`View.drawBackground` 自己会 `+scroll`），全得手工对上。
+只要有一个量跟框架真正画那一帧差一点（差一帧、差一次 `computeScroll`），磨砂里的内容
+就跟底下错位；**滚得越快，一帧的位移差越大**，错位就从「看不见的 1~2px」变成
+「肉眼可见的一条」。而错位露出来的那块没有内容，就是胶囊底色 —— 白条 / 黑条。
+
+前几次修补都在调这几个 `translate` 的加减（92~96 章），方向从一开始就错了：
+**问题不是「算式差一项」，而是「不该由我们算」。**
+
+### 97.3 这一版：把「怎么画」交回框架
+
+新增 `Backdrop.kt` 里的 `BackdropBox`，三页的翻页容器套在它里面：
+
+```kotlin
+override fun dispatchDraw(canvas: Canvas) {
+    contentNode.setPosition(0, 0, width, height)
+    val rec = contentNode.beginRecording()
+    try {
+        super.dispatchDraw(rec)          // ← 框架自己画子视图：滚动/裁剪/背景补偿全对
+    } finally {
+        contentNode.endRecording()
+    }
+    canvas.drawRenderNode(contentNode)   // 再原样贴回真画布，只在屏幕上出现一次
+}
+```
+
+`Frosted` 那边只剩下一件事：把这张显示列表**整块平移**进来。
+
+```kotlin
+c.translate((there[0] - me[0]).toFloat(), (there[1] - me[1]).toFloat())
+c.drawRenderNode(src.contentNode)
+```
+
+平移量是「背景容器的窗口位置 − 本 View 的窗口位置」—— 一个**常量**：滚动不变、翻页不变、
+换页不变。于是：
+
+| | 前一版 | 这一版 |
+|---|---|---|
+| 谁算页面的位置/滚动 | 自己 | 框架 |
+| 滚动时要重录吗 | 每帧重录（还怕漏回调） | 内容本身不变，只是重画 |
+| 快滑会不会错位 | 会，越快越大 | 不可能：录的就是屏幕上那张显示列表 |
+
+`buildKey()` / `sameKey()` / 逐页 `translate` / `pageScroll()` 日志全部删掉 —— 没有坐标要
+比对了。日志只剩一行失败告警：`Backdrop record failed (n): …`。
+
+约束写进注释：**这一层里不能有 SurfaceView / TextureView**（它们不进显示列表，会整块消失）。
+投屏画面 `cast` 本来就挂在 pager 的兄弟节点上，正好在框外。
+
+### 97.4 顺带堵掉另一个白/黑条来源
+
+磨砂现在映的就是屏幕上的内容，那「边缘一条白/黑」还有另一个可能来源：Android 12+ 的
+**overscroll 拉伸**（快速滑到顶/底时内容被拉开、边缘露出窗口底色）。磨砂忠实映过去，
+看起来就像磨砂自己冒了条。
+
+三页都关掉：`overScrollMode = OVER_SCROLL_NEVER`。整页本来就是自己的底色，回弹不遮挡任何
+东西，关掉没有观感损失。
+
+### 97.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='99' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `BackdropBox` / `nav-backdrop` 在（新逻辑进包） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,381,693 字节） |
+
+待真机确认：① 快速上下滑，看底栏上/下缘还有没有条；② 翻页拖到两页中间、边拖边竖滑；
+③ 慢滑时磨砂内容与屏幕上完全一致（这一版是「同一张显示列表」，理论上一像素都不差）。
+
+---
+
+## 第 98 章 默认解码换成 media3 —— 拿几十毫秒换掉大部分花屏
+
+### 98.1 起因
+
+> 默认解码改成 Media3，降低花屏概率。
+
+花屏的成因在这条链路上很清楚：视频是手机侧**实时编码**出来的 H.264，走 Wi-Fi 回环进来，
+丢包 / 丢帧躲不掉。一帧丢了，后面几帧里凡是「参考了它」的 P 帧就解不全 —— 画面上就是
+一块块花的、糊的、错位的方块，得等下一个 IDR 才自愈。
+
+两种解码引擎对「解不全的帧」的态度完全不同：
+
+| | 本地 MediaCodec | media3 ExoPlayer |
+|---|---|---|
+| 谁来喂 | 我们自己一帧一帧 `queueInputBuffer` | 自己的 `MediaCodecVideoRenderer` |
+| 有没有时间轴 | 没有，解完立刻 `releaseOutputBuffer` 上屏 | 有，按 PTS 排队 |
+| 遇到残缺帧 | 照解，解出来什么就上什么 | 有丢帧追赶/渲染器排队，会跳过明显不对的 |
+| 延迟 | 最低 | 多一层排队，几十毫秒 |
+
+本地解码是「最快」的基准线，但它对残帧零容错 —— 这也是花屏最容易被看见的地方。
+media3 那一层排队本来是我们不太想要的成本，现在反过来变成了它的价值：**用几十毫秒换掉
+大部分花屏，划算。**
+
+### 98.2 改了什么
+
+改动只有一处是真正有语义的，就是 `Prefs.decoder()` 的默认值：
+
+```kotlin
+fun decoder(): Int =
+    if (sp.getInt("decoder", DECODER_M3) == DECODER_M3) DECODER_M3 else DECODER_LOCAL
+//                                ^^^^^^^^^^^ 原来这里是 DECODER_LOCAL
+```
+
+配套的三处：
+
+1. `Prefs.decoder()` 的注释整段重写，把「为什么默认换」写清楚（原来写的是「默认本地，
+   延迟最低」——那句话现在只剩后半句成立）。
+2. `DbgActivity.pickDecoder()` 里下拉框的初始选中项：`prefs?.decoder() ?: 0` →
+   `?: Prefs.DECODER_M3`。这个 `?:` 只在 prefs 还没建好的极端情况下走到，但写成 `0`
+   就会让下拉框在那一瞬间指错项。
+3. `pickDecoder` 上方的方法注释、以及装配处的「（默认本地）」注释同步改掉。
+
+**没有加迁移代码，是有意的**：`Prefs` 里这个键只有在用户**手动点过下拉框**时才会写入，
+没点过就一直是默认值。所以「键不存在 → 现在是 media3」正好等于「没选过的人跟着新默认走」；
+而「键存在 = 0」说明用户确实手动选了本地解码，会继续留在本地。两边都对。
+
+### 98.3 兜底还是三条，一条没少
+
+默认值换成 media3 之后，原来那几条「装不上就退回去」的路径更重要了：
+
+| 情况 | 行为 |
+|---|---|
+| `M3Deps.ok()` 为假（四条依赖缺） | 本轮退回本地，日志 `media3 selected in settings but dependencies are missing: …` |
+| 上一次崩溃栈里有 media3 的痕迹 | 本轮退回本地，日志 `Last crash happened inside media3 …` |
+| 用户手动选「Media3解码」但依赖不全 | 直接拒绝并提示，不写设置（`setDecoder` 开头那道判断） |
+
+也就是说 media3 装不上时，用户看到的是「能用但可能花屏的本地解码」，而不是黑屏 ——
+默认值换了，但**不会因为默认值换而把人卡死**。
+
+### 98.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='100' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,381,693 字节） |
+
+待真机确认：① 设置页「解码方式」默认显示 **Media3解码**；② 投屏一段时间里花屏是否明显
+变少；③ 启动日志里的引擎名应该是 media3（`Decoder engine -> …` / 装配处的
+`decoder=Media3解码`）。
+
+---
+
+## 第 99 章 通话挂断后「无声 + 卡顿」—— 通话不是噪音，是一次路由重算
+
+### 99.1 用户报的现象与日志
+
+> 通话挂断后，音频无声、卡顿。
+
+日志包（`carlinkmonitor-logs-20261107-125824.zip`，OnePlus PLK110 / Android 17 / 0.2.0）
+里那通电话只持续了 3.2 秒，但它留下的痕迹全在：
+
+```
+12:56:30.330 I/DBG: Surface destroyed: media3 has to restart     ← 通话界面把我们盖住了
+12:56:30.839 W/AUD: Audio mode changed: NORMAL -> IN_CALL
+12:56:32.161 I/DBG: Surface ready, starting decoder …             ← 回来
+12:56:33.996 W/AUD: Audio mode changed: IN_CALL -> NORMAL
+12:56:35.863 I/AUD: … mode NORMAL … | dropped 42                  ← 第一次出现丢帧
+12:56:35.863 I/AUD: Last 5 seconds: peak 2990 rms 108 silent 99% -> mostly silent
+```
+
+把 `device`（播放头，48k）按 5 秒一档排开，能直接看到那条轨在通话期间被**限速**了：
+
+| 时刻 | 播放头 | 5 秒前进 | 折算 |
+|---|---|---|---|
+| 12:56:25.392 | 6,155,904 | 192,024 | 35.2k/s（≈73%） |
+| 12:56:30.840 | 6,347,928 | 103,788 | **20.7k/s（≈43%）** |
+| 12:56:35.863 | 6,451,716 | 259,580 | 50.7k/s（正常） |
+| 12:56:40.979 | 6,711,296 | 239,616 | 47.9k/s（正常） |
+
+`48k 的轨一秒只走 20.7k 帧` → 写线程堵在 `write()` 里 → 队列（96 块 ≈ 2 秒）堆满 →
+`dropped` 从 0 涨到 42（≈0.9 秒的音频被扔掉）。**这就是「卡顿」**：挂断后接着播的是
+「半截旧音频 + 一个 0.9 秒的空洞」。
+
+「无声」是另一回事，而且日志证明**不是我们没数据**：
+
+```
+12:57:30.522 I/AUD: Tone test: 300ms 1kHz … queued on the main track | volume 101/160
+                              | output speaker (available earpiece/speaker) | playing
+12:57:31.249 I/AUD: Tone test result: the device consumed 46128 frames … -> it played
+```
+
+那几条健康行里 `written` 在涨、播放头在走、`rms 6300`、`system thinks music is playing yes`
+——唯一还在解释「听不见」的，只剩**输出链路被通话改过、没有恢复**。
+
+### 99.2 根因
+
+两件事，一个来源：
+
+1. **通话期间不该继续喂**。媒体流在通话时被系统衰减、重路由，声卡消费速度砍半；
+   我们照旧每 21ms 喂一块，只会把队列堆满再一块块丢，挂断后听到的是残片 + 空洞。
+2. **通话结束后没人重建输出**。这条轨被系统按「通话」重算过路由与音量策略，回到
+   `NORMAL` 之后它**不一定会自己恢复** —— 播放头在走、`write()` 全成功、`routedDevice`
+   还写着 speaker，就是没有声音。这正是代码注释里早就写下的那种现场
+   （「写了几兆、播放头在走、就是没声」），只是以前没有触发它的时机。
+
+### 99.3 改法：把通话当成一次「输出链路事件」
+
+`CarlifeAudio` 里新增一对边沿处理 `onCallChanged(now)`，由 `refreshDiagnostics` 里
+`isCallMode(mode)` 的变化触发（`IN_CALL` / `IN_COMMUNICATION` / `RINGTONE` / `4` 都算通话）：
+
+| 边沿 | 动作 |
+|---|---|
+| 进入通话 | `inCall = true`；清空队列；`feed()` 只记账不入队（`callSkipped++`） |
+| 离开通话 | `inCall = false`；清空队列；`rebuild = true` → 下一块 PCM 到来时 **release + 新建一条 AudioTrack** |
+
+新建轨这一步是关键：`open()` 会重新 `setPreferredDevice(内建扬声器)`、重设 `setVolume(1f)`、
+重新预热 46ms —— 等于让系统把路由和音量策略重新算一遍，而不是赌旧轨自己醒过来。
+防抖 1.2 秒，避免「铃声 → 通话 → 正常」来回抖时反复 release/build。
+
+配套四个小改动：
+
+- **`headBase`**：`headFrames()` 取的是当前轨的播放头，换轨就归零 —— 日志里 `device` 会
+  突然倒退。现在把已经 release 掉的轨走过的帧数累加进基数，跨重建仍然单调。
+  （`checkHead` / 测音都拿它做差值，单调才不会误判。）
+- **队列溢出终于会说话**：以前 `dropped++` 是静默的，用户听见「咔」一下、日志里什么都没有。
+  现在第一次溢出就打 `Audio queue overflowed (cap 96 blocks) …`。
+- **通话期间跳过播放头看门狗**：那段时间「字节在涨、头不走」是系统限速，不是轨坏了，
+  不该触发重建。
+- **`reopen(reason)`**：Surface 重新挂上来时（`surfaceGoneAt` 距今 > 1.5 秒，说明真的离开过
+  前台，不是 `rebuildSurface` 那种几十毫秒的换 View）顺手把音频输出也重开一条 —— 通话
+  在我们处于后台时结束时，靠这条兜住。
+
+### 99.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='101' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `Call started (` / `Call ended (` / `Re-opening the audio output` / `Audio queue overflowed` 均在 |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk` |
+
+下次复现时日志里应该看到这一对：
+
+```
+W/AUD: Call started (IN_CALL): stop feeding PCM and drop the N queued blocks …
+W/AUD: Call ended (NORMAL): rebuilding the AudioTrack … (skipped N blocks while the call was up)
+```
+
+然后 `AudioTrack opened: 48000Hz 2ch 16bit …` 紧跟其后，`device` 一栏继续单调上涨、
+`dropped` 不再增长。若「无声」还在，那就不是轨的问题 —— 该看 `volume` / `output` 那两栏了。
+
+---
+
+## 第 100 章 通话之后没声音 —— 上一版修错了地方
+
+### 100.1 这一版日志说的三件事
+
+用户带回 13:30:51–13:31:09 的日志（一加 PLK110 / Android 17 / 0.2.0 / versionCode 101），
+里面那通电话 3 秒，之后「还是不行」，但**暂停音乐再播放就恢复**。先把日志能证明的三件事列清：
+
+```
+13:30:56.691 W/AUD: Call started (IN_CALL): … drop the 62 queued blocks
+13:30:59.775 W/AUD: Call ended (NORMAL): rebuilding the AudioTrack … (skipped 206 blocks)
+13:30:59.892 I/AUD: Output pinned to the built-in speaker (id 3): applied
+13:30:59.894 I/AUD: AudioTrack opened: 48000Hz 2ch 16bit … | volume 81/160 | output speaker
+13:31:05.171 I/AUD: Audio health: peak 31155 rms 5831 silent 15% | written 15.9MB |
+                   device 4171776 frames | playing | underruns 0 | volume 81/160 |
+                   output speaker (available earpiece/speaker) | mode NORMAL
+13:31:05.172 I/AUD: Last 5 seconds: peak 28786 rms 4135 silent 22% -> normal
+```
+
+| 我们怀疑的 | 日志里的实情 |
+|---|---|
+| 数据是静音 / 对端不发了 | 发送速率 47.6 块/秒（**正好实时**），`rms 4135`、`peak 28786`，是正常音乐 |
+| 声卡不走 / 轨卡死 | `device` 5 秒走 238592 帧 = 47k/s，`underruns 0` |
+| 音量被调到 0 / 被 mute | `volume 81/160`，而且**通话前也是 81**，`isStreamMute` 为假 |
+| 路由跑到听筒/蓝牙 | `output speaker` + `Actual output device: speaker id 3` |
+
+四样全健康，声音却出不来 —— 说明**我们的那一层是通的，问题在它下游**：系统把
+`USAGE_MEDIA` 这条通路留在「通话」那套策略里了。而用户手动「暂停再播放」之所以能救回来，
+是因为那一下让**对端**（同一个手机上的播放器）重新成为了「当前媒体」，系统才把策略重算一遍。
+
+### 100.2 上一版错在哪
+
+0.2.0 第一次实现（第 99 章）做的是：通话期间不喂 PCM，**挂断后立刻** release + 新建一条轨。
+真机上 `IN_CALL -> NORMAL` 是 `13:30:59.775`，新轨建好是 `13:30:59.894` —— **119ms 之后**。
+
+问题有两层：
+
+1. **建早了**。`AudioManager.mode` 变回 NORMAL 只代表通话应用把模式还回来了；Telecom 撤链路、
+   音频策略把「通话版」路由与音量拆掉，还要再走几百毫秒。落在拆链路窗口里新建的播放器，
+   拿到的是「通话中的媒体策略」—— 于是它一出生就是「播放头在走、写入成功、就是没声音」。
+2. **通话期间那条旧轨一直留着**。它被限速、被重路由，等于让「通话那份策略」在整个通话期间
+   都挂着我们；挂断后再从它身上换轨，换出来的还是同一个策略上下文。
+
+（顺带说明为什么更早的版本（0.1.x / v100，完全没有重建）也是同一个症状：那条轨从通话里活下来，
+被 mute 之后没有任何东西去把它叫醒。）
+
+### 100.3 这一版做了什么
+
+| 时机 | 动作 |
+|---|---|
+| 进入通话 | 停喂 PCM、清队列，**立刻把 AudioTrack 交还给系统**（release）。通话期间我们名下干干净净，不留一条被通话改过的流 |
+| 挂断后 | 先静默 `CALL_SETTLE_MS = 1200ms`（这期间 PCM 只记账不入队），等拆链路走完 |
+| 静默期满 | 见到下一块 PCM 时才新建轨 → 这次是在**通话结束之后**创建的播放器，拿到的是普通媒体策略 |
+| 新轨开播后 12 秒 | 每 3 秒把 `setVolume(1f)` 重写一遍；路由若不在内建扬声器就重新钉回去（每次打一行日志） |
+
+为什么要「静默期满才建」而不是「挂断就建、建完再等」：轨是在 `open()` 那一刻被系统归类的，
+晚一秒建就等于晚一秒归类。而这段静默本来也听不见，1.2 秒没有代价。
+
+### 100.4 新增两个能定性的日志
+
+**一、对端是不是在重复送同一块数据**（`noteSameBlock`）：
+
+```
+W/AUD: The peer has sent the same PCM block 60 times in a row (1276ms of identical samples,
+       rms 5231): its audio source is stuck, not our output - stopping and restarting playback
+       on the peer side is what clears this
+```
+
+这条能一刀切开「我们放不出来」和「对端在重复送旧内容」。后者波形统计完全正常
+（rms、峰值都像音乐），光看 `Audio health` 那一行永远发现不了，但听感就是卡住的一小段 ——
+而「暂停再播放就恢复」正是这种故障的典型解法。全零块不算（那属于 PcmProbe 的「对端没在放」）。
+
+**二、输出路由是否在通话后跑偏**：
+
+```
+W/AUD: The output drifted off the built-in speaker after the call (now earpiece):
+       pinning it back to the speaker
+```
+
+### 100.5 手动兜底：长按「测音」
+
+调试栏的「测音」现在**长按 = 重开音频输出**（release + 新建）。以前的兜底是去手机那边
+把音乐暂停再播放，现在不用切出去，长按一下就行。日志里是
+`Re-opening the audio output: manual button (long-press 测音)`。
+
+### 100.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='102' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `Call teardown looks done` / `Post-call output is up` / `the same PCM block` / `drifted off the built-in speaker` 均在 |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+下次复现按这个顺序看日志：
+
+```
+W/AUD: Call started (…): … hand the AudioTrack back to the system
+W/AUD: Call ended (…): staying silent for 1200ms so the phone framework can finish …
+I/AUD: Call teardown looks done: opening a fresh AudioTrack now …
+I/AUD: AudioTrack opened: … (这一行的时间戳必须比“Call ended”晚 ≥1.2 秒)
+W/AUD: Post-call output is up: for the next 12000ms the volume and the speaker pin are …
+```
+
+- 有 **Post-call output is up** 但仍然听不见 → 不是轨、不是路由、不是音量，只剩系统那一层，
+  下一步就是查「对端有没有在重复送同一块数据」（`the same PCM block`）这一条；
+- 两条 `the same PCM block` 都没出现、声音也回来了 → 就是「建早了」；
+- 出现 `the same PCM block` → 别在我们这边找了，问题在手机侧播放器/编码线程。
+
+---
+
+## 第 101 章 挂断后哑了「好几秒」—— 边沿发现晚了 3 秒，不是静默期太长
+
+### 101.1 用户报的
+
+> 第二次通话后还是会卡顿，第一次通话挂断停几秒之后声音正常了，看能否缩短没声音的时间。
+
+「停几秒」这三个字把上一版的账算清楚了：静默期只设了 1.2 秒，凭什么是「几秒」？
+
+### 101.2 真凶：通话边沿挂在 3 秒一次的体检上
+
+上一版（v102）判定「通话开始了 / 结束了」是在 `refreshDiagnostics()` 里做的，而它被
+`diagTick()` 门控成 **每 3 秒跑一次**：
+
+```kotlin
+if (now - lastDiagAt >= 3000) {      // ← 通话边沿就藏在这个 if 里面
+    refreshDiagnostics()             //   里面才管 mode 变化 → onCallChanged()
+}
+```
+
+于是挂断那一刻，我们要等下一次体检才看得见它：**平均晚 1.5 秒、最坏晚 3 秒**，
+再加 1.2 秒静默期、120ms 预热 —— 最坏 4.3 秒。用户耳朵里的「几秒」就是这么来的，
+跟静默期设多长关系不大。
+
+### 101.3 改法一：边沿每 120ms 看一次
+
+新增 `modeTick(now)`，每 120ms 读一次 `AudioManager.mode`（一次很便宜的本地调用），
+它独立负责三件事：`modeText`、`Audio mode changed` 那行日志、`onCallChanged()`。
+`refreshDiagnostics()` 里的那段整块删掉，注释写明为什么不能放回去。
+
+顺带把静默期从 1200ms 压到 **400ms**：拆链路的主要部分在几百毫秒内就走完了，
+真建早了还有下一道看门狗兜（见 101.4）。
+
+到点之后也不再「无条件建」：先过一道 `mediaReady()`（`mode == NORMAL` 且媒体流没被静音），
+不满足就再等 150ms 重试。另设硬上限 `CALL_SETTLE_MAX = 2500ms` —— 过了这个点就带病建轨，
+**绝不因为某个标志不复位而把声音永久哑掉**。
+
+拿掉这两段之后，挂断到出声 ≈ 400 + 20 + 120 ≈ **0.55 秒**。
+
+### 101.4 改法二：第二次通话「卡顿」的机器指纹 —— 只按 43% 消费
+
+第一次通话修好了（哑几秒后恢复），第二次是**卡顿**。这两件事其实是同一个故障的两种面孔：
+新轨如果还挂在「通话那份策略」上，
+
+| 表现 | 机制 |
+|---|---|
+| 没声音 | 媒体流被策略静音（播放头照样走、写入照样成功、路由写着 speaker） |
+| 卡顿 | 声卡只按 **43%** 的速度消费 → 队列 2 秒堆满 → 一块块丢 → 断断续续 |
+
+43% 这个数字不是猜的：上一版日志里通话期间那条 48k 的轨，5 秒只走了 103788 帧，
+折算 20.7k/s，正好是实时的 43%。
+
+新增 `outputHealthTick(now)`，2 秒一档，只看两个量：
+
+```
+winSec   这一档的墙钟时长
+headSec  这一档声卡走了多少秒（playbackHeadPosition / rate）
+inSec    这一档从网络收到多少秒的音频（只用来确认「源端确实在实时送」）
+
+源端在送（inSec ≥ 60% 墙钟），而 headSec < 0.7 × winSec  →  输出被按住了
+```
+
+分母必须是**墙钟**，不能拿 `dIn` 当分母：对端在 Wi-Fi 抖动之后会补发一串
+（一波 1.5 倍实时的突发），拿它当分母会把健康的轨算成 0.67，平白重建一次、多一次咔哒。
+
+同时把「队列溢出」也当成同一个故障的另一个面孔：一档里丢掉 ≥8 块（≈170ms）也算
+「消化不了」。触发后：
+
+| 时机 | 动作 |
+|---|---|
+| 通话后 15 秒内（观察期） | **再静默更久**（400 → 1300 → 2200ms）重建，最多 3 次 —— 说明上一把还是建早了 |
+| 其他时候 | 立刻重建（冷却 10 秒，且这条路本来就有 `checkHead` 兜「头完全不走」） |
+
+### 101.5 日志多了三行，每行都能定位一个结论
+
+```
+I/AUD: Audio mode changed: IN_CALL -> NORMAL (…)          ← 现在最迟 120ms 内出现
+I/AUD: Call teardown looks done: opening a fresh AudioTrack now
+       (waited 421ms since the call ended, dropped 20 blocks meanwhile, attempt 1)
+W/AUD: Post-call output is up: the sound was away for 545ms after the call ended; …
+W/AUD: Post-call output still cannot keep up (it only consumed 47% of real time,
+       dropped 12 queued blocks): going quiet for 1300ms and building the AudioTrack
+       again (attempt 2 of 4)
+```
+
+第二行的 `waited …ms` 就是**挂断到开轨**的实际静默时长；第三行的 `was away …ms`
+是挂断到真正出声的完整时长。这两个数直接回答「还能不能再短」。
+
+### 101.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 388 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='103' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（沿用原密钥，可覆盖安装） |
+| dex 抽查 | `Post-call output still cannot keep up` / `it only consumed ` / `Call teardown looks done` 均在 |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上要看的：① 挂断后 `Post-call output is up … was away NNNms` 的 NNN 是不是 500~700 级别；
+② 连续两通电话，第二通之后有没有 `Post-call output still cannot keep up` —— 有就说明
+「建早了」这条路还能再往后推；③ 没有这行、声音也正常，那就彻底好了。
+
+---
+
+## 第 102 章 连接模式第一档改叫「OPPO、一加、真我」
+
+### 102.1 起因
+
+> 将连接模式的自动连接改为 OPPO、一加、真我，以便后续增加其他品牌的兼容。
+
+第 87 章那一轮把「连接对端」改叫「手动连接」，是因为「对端」是协议视角的词。现在轮到另一头：
+「自动连接」这个名字其实也不准 —— 它**不是什么手机都能自动连**，能不能用只取决于本机有没有
+`com.oplus.ocar`（ColorOS 的 Car+ 车联）。用户在一台别的品牌手机上看到「自动连接」，第一反应
+必然是「那怎么连不上」，而真正的原因（我这台没有这个组件）藏在一个他从没听过的包名里。
+
+改成按品牌写，一句话就把适用范围说清了：**OPPO、一加、真我**都带这个组件
+（realme UI 的底子就是 ColorOS）；别的品牌请走「手动连接」。
+
+### 102.2 除了改字符串，还留了扩展位
+
+只改一个显示名不算「便于后续增加其他品牌」，所以顺手把三处耦合拆开了：
+
+| 位置 | 以前 | 现在 |
+|---|---|---|
+| 常量 | `MODE_AUTO = 0` | `MODE_OPLUS = 0`（名字说的是「哪一家的通路」，不是「自动与否」） |
+| 下拉框 | 手写 `arrayOf("自动连接", "手动连接")` + `if (idx == 1) PEER else AUTO` | `Prefs.connModes()` 给出档位数组，名字由 `connModeName()` 逐个取，下标换成值用 `modes[idx]` |
+| 日志 | `Connection mode -> 自动连接` | `Connection mode -> oplus`（`connModeTag()`） |
+
+第二行是关键：以前「下拉框第几项 = 哪个常量」只写在 `pickConnMode` 那个 if 里，加一档就得记得
+去改，忘了就是「选了小米、跑的是 OPPO」这种事故。现在档位数组在 `Prefs` 里排好，界面照着它
+生成，加品牌只动一处。
+
+日志换成英文短标识（`oplus` / `manual`）也是为这个：界面文案以后一定会随品牌调整，甚至可能
+再改词，但排障时 grep 的那一串不该跟着变。
+
+### 102.3 界面上的四句话都跟着改了
+
+| 位置 | 现在的文案 |
+|---|---|
+| 设置 → 连接模式 | `OPPO、一加、真我` |
+| 下拉框 | `OPPO、一加、真我` / `手动连接` |
+| 切换成功 | `已切到「OPPO、一加、真我」：会拉起车机端再连本机端口` |
+| 没有 Car+ 的提窗 | `本机没有 com.oplus.ocar，「OPPO、一加、真我」这一档用不了。` |
+| 首页状态下的说明 | `本机没找到车机端（com.oplus.ocar）——「OPPO、一加、真我」这一档走不通。` |
+
+全部用 `Prefs.connModeName()` 拼，没有一处再硬编码品牌名 —— 下次名字再动，改一个函数就够。
+
+### 102.4 以后加品牌要动哪四处
+
+1. `Prefs` 里加常量（**往后排**，别改已有数字，用户存的选择会指错档）；
+2. `connMode()` 的白名单放行新值（现在是 `when`，不是 `if`，未知值一律回默认档）；
+3. `connModeName()` 补一个分支、`connModeTag()` 补一个日志标识；
+4. `connModes()` 把新值排进数组。
+
+链路那边不用动：`CarlifePlusLink.setPeerMode()` 只关心「是不是手动」。真正要新增的只有
+「拉起哪一家的车联组件」——那一步在 `CarPlusLauncher`，将来按档位传包名即可。
+
+### 102.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 394 通过 / 0 失败 |
+| `aapt2 dump badging` | `versionCode='105' versionName='0.2.0'` |
+| dex 抽查 | `OPPO、一加、真我` 在；`自动连接` **不在**（界面文案已清干净） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk` |
+
+---
+
+## 第 103 章 60 帧撑不住就说出来 —— 「建议改回 30 帧」
+
+### 103.1 起因
+
+> 同时优化帧率测试，部分低端型号可能调了 60 帧也还是比较卡，实际不超过 30 帧，
+> 那就建议切回 30 帧，减轻负担。
+
+这是一条**方向相反**的建议：以前的帧率提示只会劝人「往上调」（20 → 30 → 60），
+而低端机上正确的动作是「调低」。
+
+### 103.2 旧判据正好把这种情形豁免掉了
+
+第 98 章那版的判据里有一条：
+
+```kotlin
+if (negotiated >= 60) {
+    return SKIP_ENOUGH          // 协商 60 就不提示
+}
+```
+
+写它的时候想的是「已经调到顶了，没什么可建议的」。但真实情况是：**协商 60 只代表手机端
+配了 60，不代表这台设备跑得动**。低端机上标称 60、实际只有 20 几帧，比老老实实跑 30 更卡、
+更费电，而这条 `SKIP_ENOUGH` 让判据对这种机器一句话都不说。
+
+同一个「峰值 ≤ 30」，两种完全相反的病因：
+
+| 协商值 | 实测峰值 | 病因 | 该说的话 |
+|---|---|---|---|
+| 20 / 30 | ≤ 30 | 档位本来就低 | **往上调**（`WARN`） |
+| 60 / 120 | ≤ 30 | 这台设备撑不住这个档 | **调回 30**（`ADVISE_30`） |
+
+所以协商值没有消失，它的作用从「豁免」变成了「决定建议的方向」。
+
+### 103.3 新判据
+
+```kotlin
+if (measuredPeak > MEASURED_ENOUGH) return SKIP_MEASURED   // 真的跑过 30 帧以上
+if (negotiated <= 1)                return SKIP_UNKNOWN    // 对端没报
+if (activeSamples < ACTIVE_SAMPLES) return SKIP_STILL      // 画面没动过，证据不足
+if (measuredPeak <= 0)              return SKIP_UNKNOWN    // 动过却一帧没测到：数据自相矛盾
+return if (negotiated >= 60) ADVISE_30 else WARN
+```
+
+三条边界值得写下来：
+
+- **峰值 > 30 一律不提示**，与协商值无关。偶尔能冲到 35 就说明这台机器扛得住 60 档的峰值，
+  劝他降档只是折腾。
+- **`ADVISE_30` 也必须先攒够「画面在动」的证据**。第 98 章那条误报的教训在这里同样成立：
+  刚连上车联首页是定住的，那几秒峰值 0，不能因为「协商 60、实测 0」就去劝人降档。
+- **`measuredPeak <= 0` 且证据够**是自相矛盾的输入（真动过，峰值不可能为 0）。不当结论，
+  宁可少说一句，也不凭一个说不通的数字去改用户设置。
+
+新加的那个结论 `SKIP_ENOUGH` 已经没人返回，删掉了 —— 留着只会让人以为「协商 60 就跳过」。
+
+### 103.4 提示长什么样
+
+标题与以前那种「投屏只有 N 帧」不同，直接给动作：
+
+```
+建议改成 30 帧
+
+手机端已经把帧率设成 60 帧，但这台手机实测峰值只有 27 帧 —— 这一档它跑不满，
+掉了帧反而更卡，也更费电。
+
+到手机端的「设置 → 显示设置 → 帧率设置」里改成 30 帧：
+稳在 30 帧比「标称 60、实际 27」顺得多。
+```
+
+- 正文里两个数字都是实测值（`f` 是协商值、`fpsPeak` 是实测峰值），不写「档位」那种抽象词；
+- 路径还是写全（设置 → 显示设置 → 帧率设置），这一句在两种提示里共用；
+- 按钮还是「不再提醒 / 知道了」，同一个开关（设置页「帧率不足提示」）管两种提示 ——
+  用户关掉的是「这件事别再烦我」，不是「别告诉我可以降档」。
+
+日志锚点：
+
+```
+I/DBG: Frame-rate hint: negotiated 60 fps but the measured peak is only 27 fps over 12 active
+       samples - this device cannot hold that tier, suggesting 30 fps instead
+```
+
+### 103.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 394 通过 / 0 失败（新增 8 条判据用例，改写 4 条） |
+| 新增用例 | 协商 60 峰值 28 → 劝降 / 峰值 30 边界 → 劝降 / 峰值 31 → 不提示 / 协商 59 峰值 28 → 仍是往上调 / 证据不足 → 先等 |
+| `aapt2 dump badging` | `versionCode='105' versionName='0.2.0'` |
+| dex 抽查 | `建议改成 30 帧` / `cannot hold that tier` 在 |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk` |
+
+真机上要看的：低端机把帧率调到 60 → 滑动几秒（让判据攒到「在动」的证据）→ 应该出现
+「建议改成 30 帧」；调回 30 之后再连，则不该再出现这条（协商值变了，走的是 `WARN` 分支，
+而 30 帧档实测本来就 30，除非它连 25 都跑不到）。
+
+---
+
+## 第 104 章 帧率检测放宽到 20 秒 —— 4 秒的窗口撑不住 60 帧档的起步
+
+### 104.1 反馈
+
+「检测帧数时间放宽到 10 秒甚至 20 秒，现在太容易误报了。」
+
+第 103 章刚把判据从「固定窗口」改成「先攒够 8 个在动的采样点」，以为够了 ——
+其实还是急。两个原因叠在一起：
+
+```
+采样间隔 500ms，而 fps 每秒才刷新一次  → 同一个数值被记两次，
+                                        「8 个采样点」实际只覆盖 2 秒左右
+60 帧档不是匀速的                      → 起步那一两拍（解码器追时间轴、
+                                        对端刚补完丢包）peak 只有 20 几，
+                                        2 秒的窗口正好整段落在低的那一边
+```
+
+于是「60 帧档明明跑得动」被读成「撑不住 60」，用户按提示把手机改成 30 帧 ——
+**照着改完更卡了**。这比不提示恶劣得多。
+
+### 104.2 改法：时间闸门 + 更长的动画面
+
+`FpsHint` 加了一个**最短观测时间**，`decision()` 多一个参数 `observedMs`：
+
+```kotlin
+const val OBSERVE_MIN_MS = 20000L   // 预热结束后至少看 20 秒
+const val ACTIVE_SAMPLES = 10       // 其中至少 10 秒是「真的在动」
+
+if (measuredPeak > MEASURED_ENOUGH) return SKIP_MEASURED  // 早认出来，不用等
+if (negotiated <= 1)                return SKIP_UNKNOWN
+if (observedMs < OBSERVE_MIN_MS)    return SKIP_EARLY     // ★ 新的中间状态
+if (activeSamples < ACTIVE_SAMPLES) return SKIP_STILL
+if (measuredPeak <= 0)              return SKIP_UNKNOWN
+return if (negotiated >= 60) ADVISE_30 else WARN
+```
+
+两条要点：
+
+1. **时间闸门放在「在动」之前**。画面动得再勤也不提前下结论 —— 判据要的是
+   「足够长的窗口里峰值始终没超过 30」，不是一个短窗口里恰好没超过。
+2. **`SKIP_EARLY` 和 `SKIP_STILL` 一样可以反悔**。调用方共用 `FpsHint.isPending()`，
+   看到它就继续采样、**不置** `saidFpsWarn`。分开两个码只为日志能分清
+   「时间没到」还是「画面没动」。
+
+`FPS_SAMPLE_MS` 从 500 改成 **1000**，对齐 `fps` 的刷新周期 —— 原来的 500ms 是让
+「采样点数 ≠ 秒数」的那个 bug。改完之后 `ACTIVE_SAMPLES` 这个数字就是秒数，
+读代码时不用再心算。
+
+代价写清楚：真卡的场景提示要晚 20 秒才弹。可以接受 —— 这个提示不是急救，
+说错一次（用户改了设置反而更卡）远贵于晚说一会儿。
+
+### 104.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **402 通过 / 0 失败**（新增 8 条时间闸门用例） |
+| 新增用例 | 观测 5 秒不判 / 差 1ms 不判 / 满 20 秒才判 WARN 与 ADVISE_30 / 峰值 45 不等时间 / 没报帧率不等时间 / 时间够但没动够仍 SKIP_STILL / `isPending` 六种输入 |
+| `aapt2 dump badging` | `versionCode='106' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上要看的：连上后**前 20 秒内不该出现任何帧率提示**；60 帧档正常滑动 20 秒以上
+也不该出现（只要峰值碰过 31）；真跑不到 30 帧的机器，20 秒后该出现「建议改成 30 帧」。
+
+日志锚点从 `over 12 active samples` 换成带观测时长的形式：
+
+```
+I/DBG: Frame-rate hint: negotiated 60 fps but the measured peak is only 27 fps over 10 active
+       samples - this device cannot hold that tier, suggesting 30 fps instead
+I/DBG: Frame-rate hint skipped: 观测时间还不够，证据不足，继续等 even after 120s
+       (peak 25 fps, 3 active samples, observed 120s)
+```
+
+---
+
+## 第 105 章 降发热：把「什么都没干也在跑」的那几处关掉
+
+### 105.1 五处，三种性质
+
+用户问的是「还有哪些地方可以降低发热」。全项目扫下来，真正能省的不是解码本身
+（硬解 1080p 就该那么热），而是**什么都没干时仍在按时醒来的那几处**：
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `stats` 里的 HUD 文本 | 每 500ms 拼一整段 StringBuilder，**只在最后一行**判断「HUD 可不可见」 | 不可见时整段不拼 |
+| `stats` 心跳 | 一律 500ms，进后台也不停 | 前台 500ms / 后台 **2000ms** |
+| `FLAG_KEEP_SCREEN_ON` | `boot()` 里无条件加，**首页、设置页也永不熄屏** | 跟着 `showPage()` 走，只有投屏页加 |
+| 渲染器主循环 | `getDurationToProgressUs` 写死 **5ms**（200Hz） | 30 帧档 10ms，60 帧档 5ms |
+| `M3VideoSource.push()` | 每来一帧就 `PLAYBACK.post { pump() }` | 已有在飞的就合并 |
+
+### 105.2 那条注释和实现说的不是一回事
+
+`stats` 里原本就写着：
+
+```kotlin
+// 调试模式关掉时 HUD 根本不可见 —— 别每 500ms 拼一大段字符串再 setText
+if (hud != null && hud!!.visibility == View.VISIBLE) {
+    hud!!.text = sb.toString()
+}
+```
+
+写得没错，但它只挡住了 `setText`。`sb` 在 90 行之前就开始 `append` 了 —— 三十多次拼接、
+几个 `String.format`、`bytes()` 换算，全都照跑。而 HUD 默认是 GONE（调试模式默认关），
+也就是说这条 2Hz 的心跳**绝大多数时间在为一个看不见的 TextView 干活**。
+
+现在整段进 `if (hd != null && hd.visibility == View.VISIBLE)`，一次都不白拼。
+
+### 105.3 后台 2 秒：三件事的急迫程度不一样
+
+`stats` 每轮做三件事，前台必须快、后台可以慢：
+
+```
+HUD 文本      → 只在可见时拼，前台 2Hz 正好
+画面层对账    → 只在投屏页做（healLayerSize 自己判断），且是「不一致才动手」
+media3 兜底   → 判定窗口 3 秒，2 秒采样最多晚 2 秒发现
+```
+
+以前一律 `postDelayed(this, 500)`，`onStop` 也不停 —— 退到后台、锁屏之后仍然每秒把
+CPU 叫醒两次。加了个 `tickMs()`：
+
+```kotlin
+private fun tickMs(): Long = if (resumed) STATS_TICK_MS else STATS_TICK_BG_MS
+```
+
+`resumed` 是现成的（onResume/onPause 置位），不新增状态。
+
+### 105.4 屏幕常亮跟着页面走
+
+`boot()` 里那句 `window.addFlags(FLAG_KEEP_SCREEN_ON)` 是「整个 Activity 永不熄屏」。
+问题是首页、设置页、关于页都不需要 —— 车机上就是「没人看也一直亮着」，而亮屏是整机
+最大的一口电（比解码还大）。
+
+改成 `showPage()` 里按页切换，`keepScreenOn(on)` 只做 add/clear 两件事。
+PiP 不受影响：浮窗里页面还是投屏页，照样常亮。
+
+### 105.5 播放线程的 5ms
+
+`LowLatencyVideoRenderer` 里 `PROGRESS_US = 5000`：`MediaCodecVideoRenderer` 每
+`getDurationToProgressUs()` 才回访一次「有没有帧该上屏」，**没帧也照样醒**。
+30 帧档一帧 33ms，5ms 的粒度等于每帧空转 6 次。
+
+现在按帧率分档，一帧探三次：
+
+```kotlin
+PROGRESS_LOW_FPS_US  = 10_000L   // 30 帧及以下
+PROGRESS_HIGH_FPS_US = 5_000L    // 60 帧以上（和原来一样）
+```
+
+帧率从哪来？原来是 `Format.setFrameRate(30f)` **写死**的 —— 60 帧档也只能按 30 的节奏
+采样。这一轮顺手改成照协商值填（`0x10008` field 3 经 `M3Decoder` 传进 `M3VideoSource`），
+对端没报才退回 30。
+
+代价：最坏多等 5ms 上屏。人眼分不出来，而播放线程的唤醒次数直接减半。
+
+### 105.6 `push()` 的合并
+
+```kotlin
+if (pumpPosted.compareAndSet(false, true)) {
+    PLAYBACK.post { pumpPosted.set(false); pump() }
+}
+```
+
+`pump()` 的语义本来就是「把 staging 搬空」—— 连发两次和一次没有区别，只是多一次跨线程
+唤醒和多一次锁。60fps 下这是每秒 60 次的浪费。
+
+### 105.7 选项提示符：`›` 与 `⇅` 不是一件事
+
+顺手按 ColorOS 那套（「安全性   WPA2-Personal  ⌃⌄」）改了列表行尾的选择符。原来所有
+可点行都画 `›`，但它们的动作其实分两种：
+
+```
+›            点进去是另一页        → 运行日志、外链（保持原样）
+上下双箭头    点开就地弹出候选      → 连接模式、主题、解码方式、分辨率、方向、适配
+```
+
+`M3Icon` 加了 `UNFOLD`（Material Symbols 的 `unfold_more`，两个朝外的 V，只描边不填充，
+笔宽固定 1.6 —— 选择符不是底栏图标，没有选中态）。`Ui.row()` 加了 `picker: Boolean`，
+为 true 时画它、否则还是 `›`；颜色用 `DIM`（和行值同色，比 `OUTLINE` 浅一档，
+跟参照图一致）。
+
+### 105.8 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | 402 通过 / 0 失败（判据没动，全部沿用） |
+| `aapt2 dump badging` | `versionCode='107' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk` |
+
+真机上要看的：
+
+- 停在首页/设置页放着不动 → 系统该按自己的超时熄屏（原来是永不熄）
+- 进投屏页 → 屏不黑；回首页 → 又能熄
+- `adb shell top -H -p <pid>`：`ExoPlayer:Playback` 的 CPU 占比应比上一版低，
+  30 帧档尤其明显
+- 日志 `M3: Decoder options: LOW_LATENCY=1 PRIORITY=0 wakeup=10ms (stream 30.0fps)`
+- 设置页「连接模式 / 主题 / 解码方式」、首页「投屏画面 / 屏幕方向 / 画面适配」
+  行尾应是上下双箭头；「运行日志」还是 `›`
+
+---
+
+## 第 106 章 切回来那一下：一秒的 IN_CALL 不是通话，回弹不能用系统的 stretch
+
+### 106.1 三条反馈
+
+```
+1. 优化「音频正在走互联通道」这条提醒 —— 声音要走车机蓝牙的话，一定要关掉
+2. 三页都加回弹：拖到顶/底还能继续拉，松手弹回（Coui 风格）
+3. 最近一次从 APP 外切回 APP 内，音频卡顿异常（附日志包）
+```
+
+第 3 条日志能读出来的事实（`run-full.log`，时间戳连续无缺口）：
+
+| 时刻 | 事件 |
+|---|---|
+| 03:00:49 | `Surface is gone`，切到后台 |
+| 03:00:51 | 对端发 `0x10026 = MD channel state: 1 entries [3=0]` —— **音频模块被标记为关** |
+| 03:00:56 起 | `No new PCM on the MEDIA channel for 11s/21s/…/102s: the peer stopped sending` |
+| 03:01:47 | 回到前台，`Surface ready` + `Re-opening the audio output: came back after 58476ms` |
+| 03:01:47 → 03:03:02 | **画面正常，声音一直没有**（`written` 卡在 4.5MB，`blocks` 卡在 1144） |
+| 03:03:02 | 对端发 `[3=1]`，`AudioTrack opened`，声音回来 |
+| 03:03:08 | `Audio mode changed: NORMAL -> IN_CALL`，0.9 秒后又变回 NORMAL |
+| 03:03:16 | 又一次，0.9 秒 |
+
+两个独立的问题叠在一起：
+
+1. **对端把音频模块关了就不自己开**。参考实现（`CarPToCarL`）收到 status=0 会回
+   `0x18028` 把模块置 1；我们一直「只解密 + 打日志」，注释里也写着「not answered:
+   touch works without it」。触控确实不需要它，但**音频需要** —— 这就是「切回来
+   音乐没声，去车机上点一下才响」。
+2. **0.9 秒的 IN_CALL 被当成真通话**。以前一看见 `IN_CALL` 就 `enterCall()`：清队列、
+   `releaseTrack()`、静默 400ms、再建一条。一次抖动换来 1.2 秒无声 + 丢掉 42 块
+   （另一段丢了 36 块），用户听到的就是「卡顿」。
+
+### 106.2 音频：先按住 1.2 秒再看
+
+`modeTick()` 里的边沿判断改成一个三段状态机：
+
+```kotlin
+if (callNow) {
+    if (inCall) return
+    if (callPendingAt == 0L) {          // 第一次看见：只记时间，什么都不拆
+        callPendingAt = now
+        log("Audio mode says in call …: holding the output for 1200ms")
+        return
+    }
+    if (now - callPendingAt < CALL_GHOST_MS) return
+    enterCall()                          // 撑过 1.2 秒 = 真通话，照旧拆
+    return
+}
+if (inCall) { leaveCall(); return }
+if (callPendingAt != 0L) {               // 抖动：什么都不动
+    log("Call flicker (900ms, now NORMAL): the output was left alone")
+}
+```
+
+真通话的路径一个字没改（`enterCall` / `leaveCall` 只是把原来 `onCallChanged` 的两个
+分支拆成两个函数）：进通话仍然立刻交还音轨，挂断仍然静默 400ms 后新建 —— 那两条是
+第 101~103 章换来的，不能动。
+
+抖动期间只是「系统借用了一下通话通路」，媒体流被衰减但没被重路由，松开就恢复；
+代价只有那 0.9 秒的音量压低，没有拆轨、没有空档、不丢块。
+
+第二条是回前台补一包：
+
+```kotlin
+// CarlifePlusLink
+private var mdOffIds: List<Int> = emptyList()      // 0x10026 里 status=0 的模块号
+
+fun askMdModulesOn(reason: String) {                // 只在 Surface 重新挂上时调
+    if (!handshakeDone || mdOffIds.isEmpty()) return
+    val off = mdOffIds
+    mdOffIds = emptyList()                          // 发一次就清，不来回乒乓
+    reply(MSG_MODULE_CONTROL, Pb.moduleControl(off), "module control: turn on $off ($reason)")
+}
+```
+
+**不在后台补**：切出去之后对端关模块是它在省电，我们跟着安静；等 Surface 回来那一刻
+再要一次。`mdOffIds` 每次 `0x10026` 都重新算，所以对端真把模块打开之后不会再发。
+
+### 106.3 三页回弹：系统那套会把内容拉变形
+
+`OVER_SCROLL_ALWAYS` 在 Android 12+ 是 stretch effect —— **内容自身被拉伸**，拉到顶/底
+时窗口边缘露出一条底色（浅色白条、暗色黑条），底栏磨砂会把这条一起映进去。第 97 章
+就是因为这个把三页设成了 `OVER_SCROLL_NEVER`。
+
+所以回弹自己做，新建 `BouncyScrollView`（三页都改成继承它）：
+
+```
+拖到边界后继续拖 → raw 累加 → 位移 = maxPull × |raw| / (|raw| + maxPull) → 平移内容
+松手            → 260ms、M3 emphasized decelerate 回到 0
+```
+
+- **只平移，不拉伸**：露出来的是页面自己的底色（`Ui.pageBg`），不是窗口底色，不会
+  再出现那条白/黑条。
+- **阻尼是渐近的**：越拉越硬，最多 132dp —— 「还能继续拉，但拉不了太多」。
+- **只在自己滚不动的那一侧响应**；起手方向不对就整次让给 `ScrollView`（连惯性都不打断）。
+- 平移只改子 View 的显示列表，`Frosted` 不会因此重绘 —— 所以每次位移都
+  `rootView.invalidate()` 一次，把磨砂带进同一帧（拉动时本来每帧都在重绘）。
+- 第二根手指落下 / `ACTION_CANCEL` 都退回给 `ScrollView`，不跟翻页手势抢。
+
+### 106.4 提醒文案
+
+原来只说「在车机端设置里关掉互联通道音频，让手机自己出声即可」。用户要的是**先讲清楚
+为什么必须关**：
+
+```
+CarLife 正在把音频传到应用里再解码播放：多一次编码和传输，音质会比手机直接播放差一档。
+
+想让声音走车机（车机蓝牙 / 车机喇叭），一定要先在车机端设置里关掉「互联通道音频」。
+两路同时开着，会出现声音重复、断续，车机音量键按了也没反应。
+
+关掉之后声音由手机自己输出，投屏画面不受影响。
+```
+
+设置页那个开关也补了副标题「声音走车机蓝牙时务必关掉互联通道音频」—— 提醒被关掉之后，
+这里是唯一还能看到这句话的地方。
+
+### 106.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → **125 classes**（新增 `BouncyScrollView`），OK |
+| `build-test.sh` | **402 通过 / 0 失败**（判据逻辑未动） |
+| `aapt2 dump badging` | `versionCode='108' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+| dex 抽查 | `Call flicker` / `module control: turn on` / `走车机蓝牙时务必关掉互联通道音频` 各 1 处 |
+
+真机上要看的：
+
+1. 切出去 1 分钟再回来 —— 声音应该**立刻**跟上（日志里出现 `TX 0x18028 module control:
+   turn on [3]`，随后 `AudioTrack opened`），不用再去车机上点一下。
+2. 有通知音/语音提示擦过时，日志应是 `Call flicker (Nms …)`，**不该**有 `Call started`。
+3. 三页拖到顶/底还能再拉一截，松手弹回，边缘**不该**再出现白/黑条；底栏磨砂跟着一起动。
+
+---
+
+## 第 107 章 回弹的手感，问题全在物理模型上
+
+### 107.1 反馈与文案
+
+两条要求：
+
+1. 「关掉『互联通道传输音频』，只写声音走车机蓝牙通道即可，不用说喇叭啥的。两路同时开着那几句直接删掉。」
+2. 「新版本上下滑动手感很奇怪，优化一下，可以参考公有方案。」
+
+文案是减法，一句话就改完了：
+
+```
+想让声音走车机蓝牙，一定要先在车机端设置里关掉「互联通道传输音频」。
+```
+
+原来那句「（车机蓝牙 / 车机喇叭）」和「两路同时开着，会出现声音重复、断续，
+车机音量键按了也没反应」整句删掉。设置页开关的副标题同步改成
+「走车机蓝牙时请关掉互联通道传输音频」。
+
+### 107.2 手感为什么怪：四条，全在模型上
+
+第 106 章的 `BouncyScrollView` 能拉能弹，但那是「能跑」不是「好用」。
+逐条对下来，四个问题彼此独立、又叠加在一起：
+
+| # | 原来的写法 | 用户感受到的 |
+|---|---|---|
+| 1 | 阻尼 `d = L·a/(a+L)`，起手导数 = **1** | 前半段一像素不衰减（完全跟手），到 a=L 时斜率只剩 0.25 —— **中间有个拐点**，像「先随便拉、忽然被拉住」 |
+| 2 | 回弹用 `emphasized decelerate`（`PathInterpolator(0.2, 0, 0, 1)`） | 这条曲线**起点切线水平**（v=0），松手后先顿一下再冲回去，看着慢半拍 |
+| 3 | 回弹是 `ValueAnimator.ofFloat(from, 0)`，固定 260ms | 轻拉一下和死命拉一截，**同一个节奏**。手快的时候内容追不上手，手慢的时候又弹得太急 |
+| 4 | `ACTION_DOWN` 里 `translationY = 0`、`raw = 0` | 回弹途中再按下去，内容**瞬间跳回原位**再重新跟手 |
+| 5 | 接管要等 `abs(ev.y - downY) > slop`，接管时 `raw` 从 0 开始 | 前 8dp 白走，**起手有死区** |
+
+前三条是主要的。第 1 条尤其致命：`d = L·a/(a+L)` 是教科书上最常见的阻尼写法，
+但它的导数在 a=0 处是 1，也就是说「第一像素完全跟手」—— 这正好和真实弹性相反。
+真实橡皮筋从第一毫米起就在储能，手感应该是「一开始就打折」。
+
+### 107.3 改法：iOS rubber band + 临界阻尼弹簧
+
+**阻力**换成 `UIScrollView` 那条公式（`c = 0.55`，这里取 0.6）：
+
+```
+d = (1 - 1/(|a|·k/L + 1))·L        k = RUBBER = 0.6,  L = LIMIT_DP = 160
+```
+
+差别只在起手那一项：`d'(0) = k = 0.6`，手指走 1px 内容走 0.6px。
+从第一下起就有阻力，全程平滑，没有拐点；`a → ∞` 时 `d → L` 但永不到达，
+所以「还能继续拉，只是越来越拉不动」。
+
+**回弹**换成临界阻尼弹簧，逐帧积分：
+
+```kotlin
+val acc = -ω²·x - 2ω·x'
+v += acc * dt
+x += v * dt          // ω = 18 rad/s，约 170ms 收敛到 5%
+```
+
+用 `postOnAnimation` 自己积分，而不是 `ValueAnimator` —— 因为这里需要**带初速**的
+运动。ValueAnimator 只能给一条固定的位移-时间曲线，无论松手多快都走同一条，
+轻拉和猛拉看起来一模一样。自己积分才能把松手的 `yVelocity` 直接当初始条件喂进去：
+手快就弹得快，手慢就轻轻飘回去；临界阻尼（阻尼比 1）不振荡，不会弹过头。
+
+其余两条小改：
+
+- **中途按下**：`ACTION_DOWN` 不再把 `dispPx` 归零，而是 `raw = undisp(dispPx)`
+  反算出对应的手指位移 —— 从当前偏移接着走，不跳变。
+- **起手**：超 slop 接管时把 `(abs(moved) - slop) * dir` 补进 `raw`，
+  消掉那个 8dp 死区。
+- 顺带：拉到一半往回推过起点后，把这次手势交还给 ScrollView 继续滚（留一个 slop
+  的缓冲带防抖），不用抬手重来。
+
+`undisp` 是 `disp` 的反函数，推导一遍：
+
+```
+d/L = u/(u+1),  u = |a|·k/L   →   u = (d/L)/(1 - d/L)
+|a| = u·L/k = d / (1 - d/L) / k
+```
+
+### 107.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **402 通过 / 0 失败**（这一章只动触摸与文案，判据逻辑没碰） |
+| dex 抽查 | `互联通道传输音频` 2 处、`车机喇叭` / `两路同时开着` 均为 **0 处**（旧文案已清干净） |
+| `aapt2 dump badging` | `versionCode='109' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上要看的手感：
+
+1. 首页/设置页拉到顶再往下拖 —— 从**第一像素**起就该有阻力，不该有「先松后紧」的拐点。
+2. 快速下拉然后松手 —— 内容应该顺着手的劲儿**立刻**往回走（不是先顿一下），
+   并且拉得越狠回得越快。
+3. 回弹还没走完就再按下去 —— 内容应该**停在当前位置**接着跟手，不该跳回原位。
+4. 拉到一半往反方向推过起点 —— 应该直接开始正常滚动，不用抬手。
+5. 三页拖到顶/底，边缘**不该**出现白条或黑条，底栏磨砂要跟着一起动。
+
+---
+
+## 第 108 章 回弹改成「只观察、不碰触摸」，顺手修掉 main 线程崩溃
+
+### 108.1 两件现场反馈
+
+1. 崩溃报告（main 线程，`last stage DbgActivity.onCreate: done`）：
+
+```
+java.lang.IllegalArgumentException: invalid pointerIndex -1 for MotionEvent
+    { action=POINTER_UP(0), ... pointerCount=2 }
+    at android.view.MotionEvent.getY(MotionEvent.java:3042)
+    at android.widget.ScrollView.onTouchEvent(ScrollView.java:1006)
+    at com.taksss.carlinkmonitor.BouncyScrollView.onTouchEvent(SourceFile:381)
+```
+
+2. 「刚点到的时候会乱跳一下。整个下划体验很差，考虑整个方案换了。」
+
+### 108.2 崩溃是我们喂假事件喂出来的
+
+第 107 章那版在 `onTouchEvent` 里**接管**手势：判方向、给父类塞一个伪造的
+`ACTION_CANCEL`（`sendCancelToSuper`）、然后 `return true` 把后续事件吞掉。
+
+于是事件流变成了这样：
+
+```
+ACTION_DOWN       → 传给 super（ScrollView 记下 mActivePointerId = 0）
+ACTION_POINTER_DOWN → 被我们吞掉（super 没见过第二根手指）
+ACTION_POINTER_UP(0) → 我们没拦，落到 super.onTouchEvent
+                     → ScrollView 认为 id 0 还在，去 findPointerIndex(0)
+                     → 事件里 index 0 已经被 release，返回 -1
+                     → getY(-1) → IllegalArgumentException
+```
+
+一句话：**ScrollView 的指针状态和一个它没参与过的事件流对不上了**。
+这类 bug 没法靠「多判几个 if」补救 —— 只要还在接管事件，就有第二个、第三个
+这样的分支。所以这个方案整个不要了。
+
+### 108.3 新方案：一个事件都不拦、不伪造
+
+`dispatchTouchEvent` 只做一件事：**在 `super` 前后各读一次 `scrollY`**，然后原样
+`return super.dispatchTouchEvent(ev)`。
+
+```
+before = scrollY
+handled = super.dispatchTouchEvent(ev)     ← ScrollView 正常处理（含多指、slop、fling）
+after  = scrollY
+
+手指想要滚多少   wanted = -dy
+它实际滚了多少   moved  = after - before
+没滚到的部分     over   = wanted - moved   ← 这就是越界量
+```
+
+`over` 只在真贴边时才算数（`canScrollVertically`），其余情况 ScrollView 自己就吃干净了。
+拿到 `over` 之后只用 `translationY` 把内容补位 —— **`translationY` 是绘制属性，
+不参与触摸命中**（框架会用 `getMatrix()` 逆变换，点哪儿还是哪儿）。
+
+这一换，四个老问题一起没了：
+
+| 老问题 | 为什么没了 |
+|---|---|
+| 多指崩溃 | 事件流始终是原生的那条，`mActivePointerId` 不会被搞乱 |
+| 刚按下乱跳 | `ACTION_DOWN` 只做 `raw = undisp(translationY)`，一个像素都不改 |
+| 起手 8dp 死区 | 贴边时 `moved == 0` 就把整段 `dy` 算进拉伸，没有 slop 门槛 |
+| 反向推先瞬移 | 见下 |
+
+**反向推的顺序**（这次专门处理）：拉伸还在的时候往回拖，ScrollView 会开始正常滚动，
+但那截拉伸还没还回去。做法是「**先吃拉伸，再滚动**」：
+
+```kotlin
+if (raw > 0f && moved > 0f) {
+    val eat = minOf(raw, moved)      // 这次滚动量先拿去还拉伸
+    raw -= eat
+    scrollTo(scrollX, scrollY - eat) // 多滚的那部分退回去
+}
+```
+
+也就是内容会停在原地、拉伸一点点收掉，收完了才开始真正滚动 —— 和 iOS 的顺序一致，
+不会出现「推回去内容先瞬移一段再滚」。
+
+### 108.4 顺手加的保险
+
+`dispatchTouchEvent` 是高到不能再高的热路径，观察逻辑本身纯属装饰。整段包进
+`try/catch`：真抛了什么就 `raw = 0` + `translationY = 0`（退回没有回弹的普通
+ScrollView），日志只在前三次打 `BouncyScrollView: bounce ignored this gesture`。
+
+宁可没有回弹，也不能因为一个装饰效果把整个界面带走。
+
+### 108.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **402 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='110' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上要确认：
+
+1. **两根手指一起划过列表**（就是崩的那一下）—— 不该再弹崩溃页。
+2. 在顶部往下拖、拖到一半再推回去 —— 内容应该先停在原地把拉伸收掉，再开始滚动。
+3. 回弹还没走完就按下去 —— 停在当前位置接着跟手，不跳。
+4. 三页拖到顶/底，边缘不该出现白条或黑条。
+
+---
+
+## 第 109 章 多指触摸：不是漏发，是单点通道装不下第二根手指
+
+### 109.1 先说结论
+
+以前双指缩放完全没反应，不是忘了转发第二根手指，而是 **协议上发不出去**：
+
+```
+0x68002 DOWN   ┐
+0x68004 MOVE   ├── 负载 CarlifeTouchSinglePoint { x, y }   ← 只有两个字段
+0x68003 UP     ┘                                           没有「第几个指针」
+```
+
+无论怎么拼，单点通道只能表达**一个**触点。参考实现 `CarPToCarL` 曾经的做法是
+`if (slot != 0) return true` —— 直接把第二根吞掉，也不是偷懒。
+
+### 109.2 双指走复合动作通道
+
+`0x68001` 的负载是 `CarlifeTouchAction { action, x, y }`，`action` 就是**原始
+`MotionEvent` 动作码**，指针索引按 Android 的约定放在高字节：
+
+| 事件 | action | 值 |
+|---|---|---|
+| 第一根按下 | `ACTION_DOWN` | 0（仍走单点通道） |
+| 第二根按下 | `ACTION_POINTER_DOWN \| (1 << 8)` | 261 |
+| 移动 | `ACTION_MOVE` | 2 |
+| 第二根抬起 | `ACTION_POINTER_UP \| (1 << 8)` | 262 |
+| 最后一根抬起 | `ACTION_UP` | 1 |
+
+官方 HU SDK 的「新触摸方式」就是这么发的：
+
+```java
+// TouchListenerManager.mNewListener
+sendAction(event.getX(), event.getY(), event.getAction());
+```
+
+`event.getAction()` 对 `ACTION_POINTER_DOWN/UP` 天然带着索引位。我们比官方样例多做
+一步：**坐标取该手指自己的**（官方样例取的是 `getX()`，也就是指针 0 的位置）。
+
+### 109.3 状态机：切换点只有一个
+
+```
+只有一个手指   → 全程单点通道（一行未改：双指就算仍然不通，也不影响点击和拖动）
+第二根按下     → multiActive = true，发 POINTER_DOWN | (idx << 8)
+之后           → MOVE 每个动了的指针各一条（带它自己的坐标）
+                 抬指发 POINTER_UP | (idx << 8)
+                 最后一根抬起才发 ACTION_UP
+```
+
+三条必须守住的规矩：
+
+1. **两条通道各维护一套指针状态，混用会互相覆盖**。所以 `multiActive` 只在一个地方
+   置 true（`onPointerDown`），只在一个地方清掉（`closeMultiTouch`）。
+2. **第一根手指的状态要从单点通道继承**。它已经在引擎那边按在 `(lastPx, lastPy)`，
+   切通道时如果当成「没按着」，引擎就得凭空多出一个触点。
+3. **收尾顺序固定为「先 POINTER_UP，再 ACTION_UP」**。反了会让引擎留下一个永远
+   不放开的幽灵触点（它内部的 `eventIng` 卡在 true，之后每一次 DOWN 都被丢掉 ——
+   表现就是「点一下之后整块屏点不动」）。同一套顺序也用在两处补 UP：
+   断开连接前、以及「上一笔缺抬起又来了新 DOWN」时。
+
+还有一个细节：**MOVE 必须每个动了的指针各发一条**。协议一条消息只装得下一个坐标，
+两根手指同时动只发一条的话，引擎那边永远只有一根手指在动，缩放手势会被读成单指拖拽。
+
+### 109.4 黑边
+
+第二根手指落在黑边上时**直接忽略这一根**，整笔仍按单指处理。否则它的坐标会被
+`coerceIn` 钳到画面边缘，缩放起点一上手就是错的 —— 表现为「一碰就跳到最大」。
+
+### 109.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **411 通过 / 0 失败**（新增 9 条多指报文用例） |
+| 新增用例 | `0x68001` 号、动作码与 `MotionEvent` 一致、`withPointer(5,1)==261`、`withPointer(6,1)==262`、索引 0 不脏化（仍为 5）、261 的 varint（`0x85 0x02`）、完整 body、负数坐标钳到 0 |
+| `aapt2 dump badging` | `versionCode='111' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上按顺序看日志：
+
+```
+TOUCH multi: pointer 1 down at (x,y), this whole gesture switches to the composite
+             channel 0x68001 - single-point packets cannot express a second pointer
+TOUCH POINTER_DOWN#1 action=261 -> (x,y) event #NNN
+TOUCH MOVE#0 action=2 -> (x,y) event #NNN
+TOUCH MOVE#1 action=2 -> (x,y) event #NNN
+TOUCH multi gesture closed after N moves -> ACTION_UP, back on the single-point channel
+```
+
+若四段都有、但地图仍不缩放：说明引擎的复合动作处理不认指针索引（参考文档里
+也留了这条退路）。那时改成「整笔手势都从复合通道的 ACTION_DOWN 起始」即可 ——
+`multiActive` 的开关点只有一个，改动面很小。
+
+---
+
+## 第 110 章 多指还是不生效：中途切通道不行，得从 ACTION_DOWN 就在复合通道上
+
+### 110.1 现场日志：我们全对，对端没反应
+
+第 109 章的包在真机上抓到这样一段：
+
+```
+TOUCH DOWN -> (1208,610) ... event #264            ← 单点通道 0x68002
+TOUCH multi: pointer 1 down at (681,558), this whole gesture switches to
+             the composite channel 0x68001
+TOUCH POINTER_DOWN#1 action=261 -> (681,558)       ← 复合通道
+TOUCH MOVE#0 action=2 -> (1236,587)
+TOUCH MOVE#1 action=2 -> (655,562)                 ← 两指对向移动，确实在捏
+TOUCH POINTER_UP#1 action=262 -> (683,533)
+TOUCH UP action=1 -> (1214,534)
+TOUCH multi gesture closed after 65 moves -> ACTION_UP
+```
+
+发送侧一条不缺：指针 1 按下、两根手指各自的 MOVE、抬起、收尾，全在。画面**一点反应都没有**。
+
+参考文档里其实已经写了这条判读：
+
+> 若 1～4 都正常但地图仍不缩放：说明引擎的复合动作处理不支持指针索引，
+> 需要换策略（例如**整笔手势都从复合通道的 `ACTION_DOWN` 起始**，而不是中途切换）。
+
+我们当时选的正是「中途切换」，于是踩在这个坑上。
+
+### 110.2 为什么中途切不行
+
+复合动作通道在对端是**另一套状态机**（和单点通道并列）。它需要一次 `ACTION_DOWN`
+来「开笔」（内部会置 `eventIng` 之类的标记）。我们这一笔的 `ACTION_DOWN` 发在了
+单点通道上，复合通道里等于**从来没有按下去过**，紧接着来的 `POINTER_DOWN | 1<<8`
+就成了「还没开始就按第二根」—— 被丢弃，而且后面所有 MOVE 都被当成无主事件。
+
+这也解释了为什么日志看起来一切正常：我们该发的都发了，只是发在一条对端还没开笔的
+通道上。
+
+### 110.3 改法：整笔走复合动作
+
+```kotlin
+// ACTION_DOWN 那一刻就把通道定死，整笔不再变
+val composite = prefs?.touchMode() != Prefs.TOUCH_SINGLE
+
+if (composite) {
+    multiActive = true
+    val p = pointOf(e, 0, ...)
+    ptrPx[0] = p[0]; ptrPy[0] = p[1]      // 第一根已经「按下」，后面 MOVE#0 才对得上
+    lastPx = p[0];  lastPy = p[1]
+    sendAction(CarlifeTouch.ACTION_DOWN, p[0], p[1], "DOWN")
+} else {
+    send(CarlifeTouch.MSG_DOWN, x, y, ...)  // 老的单点通道，一个字节没动
+}
+```
+
+这也正是官方 HU SDK 的做法 —— `TouchListenerManager.mNewListener` 每一笔都从
+`ACTION_DOWN` 走 `sendAction(...)`，从来没有「先单点、后复合」这种切换。
+
+**单指也一起走复合通道**。这不是副作用，是必须的：一条通道一旦开笔就不能换，
+想让双指在第二根按下时无缝接上，第一根就得在同一套状态机里。
+
+`multiActive` 的含义也跟着变了：以前是「这笔记经切到复合通道」，现在是「这一笔在
+复合通道上」，`ACTION_DOWN` 时置位，`closeMultiTouch` 清掉。
+
+### 110.4 退路：加「触摸方式」
+
+整笔改走复合通道这件事有个前提 —— 对端的 CarLife 引擎得认 `0x68001`。官方 SDK 用它
+发所有触摸，所以理应认；但万一某台设备的引擎版本不认，**连单指点击都会失效**。
+
+所以设置页加了一档：
+
+```
+设置 → 投 屏 → 触摸方式：[多指] / [单指（兼容）]
+```
+
+- **多指**（默认）：整笔走 `0x68001`，双指能缩放。
+- **单指（兼容）**：整笔走 `0x68002/3/4`，行为和加多指之前**完全一样**。
+
+真遇上「点不动」也不至于被锁死在投屏页：投屏页按**返回键**会弹我们自己的菜单
+（重连 / 首页 / 退出）—— 那是应用内的 Dialog，不走车联触摸通道，一定能点。
+进首页 → 底栏「设置」→ 触摸方式 → 单指。
+
+日志锚点：
+
+```
+TOUCH format -> 多指 (composite channel 0x68001: the whole gesture, pinch included)
+TOUCH format -> 单指（兼容） (single-point channel 0x68002/3/4: no pointer field, so no pinch)
+```
+
+### 110.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **411 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='112' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上看两件事：
+
+1. **单指点击、拖动是否照旧**（这是这次改动最大的风险点 —— 如果单指坏了，说明这台
+   引擎不认复合通道，去设置切「单指（兼容）」）。
+2. 双指缩放是否生效。生效的话日志里第一行会变成 `TOUCH DOWN action=0`（复合通道），
+   后面照旧 `POINTER_DOWN#1 action=261` / `MOVE#0` / `MOVE#1` / `POINTER_UP#1` / `action=1`。
+
+---
+
+## 第 111 章 双指变成旋转：MOVE 不带指针索引，对端把两根手指的坐标灌进了同一个触点
+
+### 111.1 现场
+
+第 110 章的包，单指正常、双指也被认出来了，但**缩放变成了旋转**（原话：「多指是缩放而不是旋转，
+现在好像变成旋转了」）。日志里那笔手势是这样的：
+
+```
+TOUCH DOWN action=0 -> (1326,656)                 ← 手指 A
+TOUCH POINTER_DOWN#1 action=261 -> (1380,499)     ← 手指 B
+TOUCH MOVE#1 action=2 -> (1377,489)
+TOUCH MOVE#1 action=2 -> (1375,470)
+TOUCH MOVE#1 action=2 -> (1375,444)
+TOUCH MOVE#0 action=2 -> (1325,658)               ← A 基本没动
+TOUCH MOVE#1 action=2 -> (1379,423)
+```
+
+坐标全对：A 停在原点附近，B 一路往上（499 → 423），这是一次标准的捏合。
+
+### 111.2 那为什么会转
+
+看 `action` 那一列 —— 全是 `2`。`ACTION_MOVE` 里**没有指针索引**，一条消息也只装得下
+一个坐标。对端收到时只有两个选择：
+
+```
+(a) 按高字节的指针索引分配     ← 我们没给
+(b) 全部按「当前指针」（最近一次 POINTER_DOWN 的那根）处理
+```
+
+第 109/110 章发的是 (a) 的信息量、指望 (b) 的行为 —— 结果是 (b)：
+
+```
+t1: 指针 1 ← (1377,489)     B 的位置
+t2: 指针 1 ← (1375,470)     B 的位置
+t3: 指针 1 ← (1325,658)     A 的位置！指针 1 被拽到 A 那儿
+t4: 指针 1 ← (1379,423)     B 的位置，又被拽回来
+```
+
+触点 1 在 A、B 之间来回跳，而触点 0 钉在按下点不动 —— 两个触点的连线**角度**每帧剧烈变化，
+**距离**才是用户真正想改的那个量。引擎按标准多指算法算出来的就是「旋转」。
+
+### 111.3 改法：两条保险一起上
+
+```kotlin
+// 1. MOVE 带上指针索引（单指时 index 0 → 值仍是 2，单指行为一个字节没变）
+sendAction(CarlifeTouch.withPointer(CarlifeTouch.ACTION_MOVE, primary), ...)
+
+// 2. 每帧只发一根手指：最近按下、而且还按着的那一根
+var primary = 0
+for (i in 0 until n) if (ptrPx[i] >= 0) primary = i
+```
+
+两条各自对付一种对端实现：
+
+| 对端怎么分配 MOVE | 只发一根 + 带索引 |
+|---|---|
+| 按索引分配 | 正确（指针 1 连续更新） |
+| 按「当前指针」 | 正确（只灌一根，不会再被另一根的坐标打断） |
+
+为什么敢「每帧只发一根」：捏合时通常是一根基本不动、另一根移动（现场正是如此：
+A 只挪了 2px，B 走了 76px），只发动的那根完全够画出缩放。代价写清楚 ——
+两根同时平移时只有一根在走。**宁可少一点平移，也不能转起来。**
+
+顺带一个细节：手指抬起后 Android 会重排索引（原来的 index 1 变成 index 0），
+`primary` 要夹回 `0` 才不会越界，代码里那个 `if (primary >= n) primary = 0` 就是干这个的。
+
+### 111.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **414 通过 / 0 失败**（新增 3 条：单指 MOVE 索引 0 仍是 2、索引 1 是 258、带索引的 body） |
+| `aapt2 dump badging` | `versionCode='113' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：双指应该变成**缩放**（不再转），日志里 `MOVE#1 action=258`（而不是 `action=2`）。
+
+**如果双指变成完全不动**：说明这台引擎直接拒绝了带索引的 `ACTION_MOVE`（它只认
+0/1/2/5/6）。那时把 `withPointer(...)` 去掉、只保留「每帧一根」即可 —— 单点通道那套
+行为还在，改动只有一行。
+
+---
+
+## 第 112 章 两次对照把 MOVE 的写法钉死了：action 必须是 2，且每帧只发一根
+
+### 112.1 两次现场，两个相反的现象
+
+| 版本 | MOVE 怎么发 | 现场表现 |
+|---|---|---|
+| 第 110 章 | `action=2`，**两根手指各一条** | 能动能缩，但**在旋转** |
+| 第 111 章 | `action=258`（`2 | 1<<8`），**只发一根** | **完全不动**，不会放大缩小 |
+
+第 111 章是照着「MOVE 带上指针索引」这个想法改的 —— 方向对，但踩到另一件事：
+
+```
+TOUCH MOVE#1 action=258 -> (1483,437)     ← 一条都没漏，画面纹丝不动
+```
+
+对端对 `ACTION_MOVE` 的 action 是**严格匹配 0/1/2/5/6** 的，高位带索引整条丢掉。
+（而 `261` / `262` 能被接受，是因为 `POINTER_DOWN/UP` 本来就靠高位表达索引，
+对端对这两个值有单独解析。）
+
+也就是说：**索引能用于 POINTER_DOWN/UP，不能用于 MOVE**。
+
+### 112.2 那「旋转」怎么解
+
+第 110 章之所以转，是因为两根手指的 MOVE 都发、而 MOVE 里没有归属信息，对端只能
+全按「当前指针」处理 —— 两个坐标轮流灌进同一个触点，它在两根手指之间跳，角度就乱了。
+
+去掉「两根都发」这一半，问题自己就没了：
+
+```kotlin
+// action 回到 2；每帧只发「最近按下且还按着」的那一根
+sendAction(CarlifeTouch.ACTION_MOVE, p[0], p[1], "MOVE#" + primary)
+```
+
+对端不管把这条 MOVE 算在哪根手指上，那个触点的位置都是**连续的**，另一根钉在按下点
+不动 —— 两点连线长度在变、角度不变，标准多指算法算出来就是缩放。
+
+### 112.3 代价
+
+两根手指同时平移时只有一根在走（另一根停在按下点）→ 双指拖动会偏向一边。
+**这是有意的取舍：宁可少一点平移，也不能转起来。**
+
+真要补平移，只能指望对端认 MOVE 上的索引 —— 现场已经证明它不认。
+
+### 112.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **413 通过 / 0 失败**（两条用例改成「MOVE 必须是不带索引的 2」+「body 仍是 {1:2,2:x,3:y}」） |
+| `aapt2 dump badging` | `versionCode='114' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上双指应该**能缩放了**，日志里 `MOVE#1 action=2`（不再是 258）。
+
+**如果还是完全不动**：那说明 `261` 也没真正建立起第二个触点（双指只被"识别"到一次）。
+下一步试「POINTER_DOWN 用不带索引的 5」—— 让对端自己分配下一个空闲指针。
+该改的还是只有那一行。
+
+---
+
+## 第 113 章 反编译官方车机端：多指是「一条消息带两个坐标」，不是「每根手指发一条」
+
+### 113.1 前几版为什么一直不对
+
+三轮都在同一个坑里绕，回头看清了很简单：
+
+| 版本 | 做法 | 结果 |
+|---|---|---|
+| 第 109/110 章 | 两根手指各发一条 `ACTION_MOVE` | 对端只有**一个**触点在动，坐标在两根手指之间跳 → 旋转 |
+| 第 111 章 | 给 MOVE 加指针索引（258） | 对端严格匹配 0/1/2/5/6，整条丢弃 → 不动 |
+| 第 112 章 | 只发一根 | 一个触点，缩放算不出来 → 不动 |
+
+三次都在「怎么把第二根手指塞进去」上想办法，却从来没确认过**协议里到底有没有放第二个坐标的位置**。
+
+### 113.2 proto 文件直接给了答案
+
+用户提供的 `百度CarLife_v2026.01.31.1511` 车机端 APK 里，**`.proto` 源文件是跟着打进去的**：
+
+```
+apk/CarlifeTouchActionProto.proto
+apk/CarlifeTouchSinglePointProto.proto
+...
+```
+
+```proto
+message CarlifeTouchAction {
+    required int32 action   = 1;
+    required int32 x        = 2;
+    required int32 y        = 3;
+    optional int32 pointerx = 4;     // ★ 一直都在
+    optional int32 pointery = 5;     // ★ 一直都在
+}
+```
+
+一条消息里有**两组坐标**。我们从头到尾只填了 `x,y`，`pointerx,pointery` 一次都没写过 ——
+对端当然永远只有一个触点。
+
+### 113.3 反编译确认官方怎么填
+
+`classes.dex` 里构造这个报文的是 `Lh8/b.b()`（单例 `Lh8/b.a()` 持有 `Lh8/a` 配置），
+177 条指令，还原成 Java 是：
+
+```java
+CarlifeTouchAction.Builder b = CarlifeTouchAction.newBuilder();
+b.setAction(event.getAction());                          // 原值：261 / 262 / 2 / 0 / 1
+b.setX((int) (event.getX() * videoInfo.getWidth() / view.getWidth()));   // 指针 0
+b.setY((int) (event.getY() * videoInfo.getHeight() / view.getHeight()));
+if (event.getPointerCount() > 1) {                       // ★ 只有这一句是多指
+    b.setPointerx((int) (event.getX(1) * videoInfo.getWidth() / view.getWidth()));
+    b.setPointery((int) (event.getY(1) * videoInfo.getHeight() / view.getHeight()));
+}
+CarLifeMessage msg = CarLifeMessage.obtain(b.build()).payload(...).setTag(System.currentTimeMillis());
+CarLife.receiver().postMessage(msg);
+```
+
+三个要点，和我们前几版正好都对不上：
+
+1. **`action` 用 `event.getAction()` 原值** —— `POINTER_DOWN/UP` 天然带索引（261/262），
+   MOVE 是 2。所以我们第 111 章给 MOVE 加 258 是错的，第 112 章回到 2 是对的。
+2. **第二根手指塞进同一条消息** —— 不需要「每根手指各发一条」，更不需要「只发一根」。
+3. **只处理 index 0 和 index 1** —— 协议里就一组 `pointerx/pointery`，三指以上表达不了。
+
+### 113.4 改法
+
+`CarlifeTouch.actionBody()` 加了两个可选字段：
+
+```kotlin
+fun actionBody(action: Int, x: Int, y: Int, px: Int = -1, py: Int = -1): ByteArray
+// {1: action, 2: x, 3: y, 4: pointerx, 5: pointery}   px/py < 0 时不写
+```
+
+`DbgActivity` 里合成一个入口 `sendTouchAction(e, ...)`：
+
+```kotlin
+p0 = pointOf(e, 0, ...)                      // 指针 0
+if (e.pointerCount > 1) p1 = pointOf(e, 1, ...)   // 指针 1，没有就不填
+lk.sendTouch(MSG_ACTION, actionBody(e.action, p0[0], p0[1], p1x, p1y))
+```
+
+DOWN / POINTER_DOWN / MOVE / POINTER_UP / UP 五个分支全走它，`action` 直接用 `e.action`。
+之前那些 `ptrPx/ptrPy` 指针表、`primary` 选主指针、`onPointerDown/Up`、`sendMultiMove`
+全部删掉 —— 不需要了。
+
+日志也换了，一眼能看到两个触点：
+
+```
+TOUCH POINTER_DOWN action=261 p0=(1380,651) p1=(1397,455) pointers=2 event #4
+TOUCH MOVE        action=2   p0=(1380,651) p1=(1394,440) pointers=2 event #5
+TOUCH UP          action=1   p0=(1380,651)              pointers=1 event #63
+```
+
+### 113.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败**（新增 3 条：单指不带 4/5 字段、双指带 4/5 的完整 body、只填 pointerx 不写坏） |
+| `aapt2 dump badging` | `versionCode='115' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上双指应该能缩放了，日志里每条双指事件都带 `p1=(…)` 和 `pointers=2`。
+**如果缩放方向反了**（靠拢变大、远离变小），那是 `x/y` 和 `pointerx/pointery` 的角色问题，
+把两者对调即可 —— 但按官方实现，`x,y` 就是指针 0。
+
+---
+
+## 第 114 章 触底轻震 —— 回弹本来两头都有，缺的是"到头了"的反馈
+
+### 114.1 现状核对
+
+「上下滑动也加触底回弹」这句先核对了一遍：第 108 章的 `BouncyScrollView` 里，
+`blocked` 的判据是
+
+```kotlin
+val blocked = (dy > 0f && !canScrollVertically(-1)) ||   // 已经在顶，还往下拖
+              (dy < 0f && !canScrollVertically(1))       // 已经在底，还往上拖
+```
+
+两端都在，首页 / 设置页 / 关于页也都继承它。所以回弹不缺，缺的是**到达的瞬间没有反馈** ——
+手指往下拖、内容跟着走，但用户不确定"这是拉到头了"还是"刚好这一屏就这么长"。
+
+这一章补的就是这一下。
+
+### 114.2 怎么震
+
+```kotlin
+// 拉伸量过 12dp 才震：贴着边轻轻蹭一下不该响
+if (!bumped && abs(raw) >= bumpAt) {
+    bumped = true
+    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}
+```
+
+三个分寸：
+
+| 选择 | 理由 |
+|---|---|
+| `CLOCK_TICK` | 最轻的一档。`LONG_PRESS` / `VIRTUAL_KEY` 是"按键/长按"的语义，多数 ROM 上又响又长，滑到底震一下像误触 |
+| 阈值 12dp | 拉伸量要过这个值才震。不设阈值的话，手指擦过边界也会响，一屏里能响四五次 |
+| 一次手势一次 | `bumped` 在 `ACTION_DOWN` 复位。不这么做的话来回拉会一直嗡 |
+
+`performHapticFeedback` 自己会遵守系统的「触摸震动」开关，不需要我们再读 `Settings.System`。
+外面还包了一层 `try/catch`：没有振动马达、ROM 不支持 hw 反馈，都只是静默失败，
+滚动不能因为一个装饰效果受影响。
+
+### 114.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败**（这一章只动触摸反馈，判据逻辑没碰） |
+| `aapt2 dump badging` | `versionCode='116' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：三页拉到顶 / 底都会有一记轻震，**一次手势只响一次**；系统设置里关掉「触摸震动」
+就不响。如果觉得太轻或太重，改 `CLOCK_TICK` 这一处即可（`KEYBOARD_TAP` 略重，
+`TEXT_HANDLE_MOVE` 更轻）。
+
+---
+
+## 第 115 章 甩到边界也要弹一下；顺手把「触摸方式」这一档删掉
+
+### 115.1 设置页的手感为什么最差
+
+三页里只有设置页内容够长，能真正**甩**起来。而"甩"和"拖"走的是两条完全不同的路径：
+
+```
+用手指拖到边界继续拖    → BouncyScrollView 的 step() 把多出来的位移变成 translationY
+                          （看得见拉伸 → 松手弹回）
+快速甩出去撞到边界      → ScrollView 自己的 fling 在滚，撞到边界就停
+                          （overScrollMode = NEVER，越界滚动根本不会发生）
+```
+
+所以设置页快速下滑到底时：一路滑、到底硬停，一点缓冲都没有 —— 用户描述成
+「没有惯性，要持续到顶到底才有回弹」，说的就是这件事。首页/关于页内容短，一拉就到底，
+走的是第一条路径，所以感觉正常。
+
+### 115.2 补上：惯性撞边界的那一下
+
+`ScrollView` 的 fling 撞到边界那一刻，`onScrollChanged` 会收到「`scrollY` 刚好变成 0」
+或者「`scrollY` 刚好到最大值」。在这里给弹簧一个**朝外的初速**，临界阻尼就会先冲出去一小截
+再弹回来 —— 和手指拖出来的回弹是同一条曲线。
+
+```kotlin
+override fun onScrollChanged(l, t, oldl, oldt) {
+    val d = t - oldt
+    if (tracking || springing || d == 0) return     // 手指还按着 / 正在弹，别插手
+    if (t == 0 && oldt > 0) flingBounce(1f)         // 撞到顶部
+    else if (t > oldt && t > 0 && !canScrollVertically(1)) flingBounce(-1f)  // 撞到底部
+}
+
+private fun flingBounce(dir: Float) {
+    if (!bumped) { bumped = true; bump() }          // 也算"到头了"，同样轻震一次
+    val speed = lastDelta.toFloat().coerceIn(8f, 60f) * 70f
+    dispPx = 0f
+    raw = 0f
+    startSpring(dir * speed)                        // 初速 → 冲出去 → 弹回
+}
+```
+
+`lastDelta` 是上一帧 `scrollY` 变了多少。手指抬起之后没有 `MotionEvent` 可读速度了，
+只能从滚动本身倒推 —— 甩得越猛，上一帧滚得越多，弹得越远。
+
+量级：`lastDelta` 常见尾巴 8~60px，×70 ≈ 560~4200px/s；临界阻尼下最大位移
+`v/(ω·e)` ≈ 11~86px（约 3~25dp），正好"看得出来但不夸张"。
+
+两个不能碰的情况：`tracking`（手指还按着，归 `step()` 管）和 `springing`（已经在弹，
+再叠加会翻倍）。
+
+### 115.3 删掉「触摸方式」
+
+第 110 章加那一档是为了「万一引擎不认复合通道，至少能退回单点」。第 113 章反编译官方
+车机端之后，这个疑虑没有了 —— 官方自己就用 `0x68001` 发**所有**触摸（单指也走它），
+我们只是照着做。留着两档反而多一个会让人犹豫的选项，也留着一条"用户切错了以为触摸坏了"的路。
+
+删掉的东西：
+
+| 位置 | 删了什么 |
+|---|---|
+| `Prefs` | `touchMode()/setTouchMode()`、`TOUCH_MULTI/TOUCH_SINGLE`、`touchModes()/touchModeName()` |
+| `SettingsScreen` | 「触摸方式」那一行、`onTouchMode` 回调 |
+| `DbgActivity` | `pickTouchMode()/setTouchMode()`、`onRootTouch` 里的 `composite` 分支、已经没人调用的单点 `send()` |
+
+`onRootTouch` 现在只有一条路：所有动作都走 `sendTouchAction()`。
+落过盘的旧值（`touchMode` 这个 key）不再读，留在 `SharedPreferences` 里没有影响。
+
+### 115.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| dex 抽查 | `触摸方式` / `单指（兼容）` / `touchMode` 均 **0 处** |
+| `aapt2 dump badging` | `versionCode='117' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：设置页快速下滑到底、快速上推到顶，都应该有一下「冲出去再弹回」并且轻震；
+手指慢慢拖到边界的回弹不变。
+
+---
+
+## 第 116 章 惯性回弹"冲不出去"：速度取错了帧
+
+### 116.1 反馈
+
+> 「惯性回弹还是有问题，先像继续冲出去再回弹才对，现在不会像慢慢上拉那样冲上去。」
+
+第 115 章给弹簧喂的是**上一帧的滚动量**：
+
+```kotlin
+val speed = lastDelta.toFloat().coerceIn(8f, 60f) * 70f
+```
+
+这条思路本身没错（手指抬起后没有 `MotionEvent` 可读速度，只能从 `scrollY` 的变化倒推），
+但取错了帧。甩动是一条**先快后慢**的曲线，`ScrollView` 的 fling 到边界那一刻已经减速到
+最低点 —— 最后一帧常常只滚了 1~2px，被 `coerceIn(8f, …)` 抬到 8px，换算出来 560px/s，
+最大位移 560/(18·e) ≈ 11px ≈ **3dp**。肉眼根本看不见。
+
+手指慢慢拖到边界时能拉到 40dp 以上，所以对比之下就是"不会冲上去"。
+
+### 116.2 改法：追峰值，不取残速
+
+```kotlin
+val dt = now - lastScrollAt
+if (dt in 1..40) {
+    // 本帧瞬时速度，和「上次的 0.9 倍」取大 —— 峰值必须往前追
+    flingSpeed = maxOf(abs(d) * 1000f / dt, flingSpeed * 0.9f)
+} else {
+    flingSpeed = 0f          // 中间断过（手指按住 / 换手势），重新起算
+}
+```
+
+`0.9` 的衰减系数让包络在 10 帧内掉到 35%：既能跨过最后一两帧的减速，又不会把
+几秒前的旧速度一直带着。`ACTION_DOWN` 时清零点。
+
+### 116.3 同时：惯性这一下用更慢的弹簧
+
+```
+手指松手      ω = 18  → 冲出段 1/ω ≈ 55ms，整段约 170ms（利落）
+惯性撞边界    ω = 12  → 冲出段 1/ω ≈ 83ms，整段约 250ms（看得清两拍）
+```
+
+`startSpring(initialV, w)` 多收一个角频率，默认还是 `OMEGA`，只有 `flingBounce` 传
+`OMEGA_FLING`。这样手指拖出来的回弹一点没变慢，只有甩到底那一下变得"有铺垫"。
+
+幅度也重新算过（最大位移 = `v / (ω·e)`，ω=12）：
+
+| 速度 | 位移 | 场景 |
+|---|---|---|
+| 2200 px/s | 67px ≈ 19dp | 轻轻一甩 |
+| 5200 px/s | 160px ≈ 46dp | 用力甩，和手拖到边界的拉伸量级相当 |
+
+### 116.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='118' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：设置页用力甩到底，应该能看到内容**先冲出去一截（约 40dp）、停一下、再弹回**，
+并且轻震一次；轻轻甩则只弹一点。手指拖到边界的回弹节奏不变。
+
+---
+
+## 第 117 章 甩得挺快却不弹：`canScrollVertically` 差了一两像素
+
+### 117.1 反馈
+
+> 「冲出去幅度可以稍微大一点，另外，还是有出现明明上滑下滑速度还挺快，但没冲出去的情况。」
+
+幅度好办（调参数），"偶尔不弹"才是真问题。
+
+### 117.2 为什么是"偶尔"
+
+底部那条判据原来是：
+
+```kotlin
+} else if (t > oldt && t > 0 && !canScrollVertically(1)) {
+```
+
+`canScrollVertically(1)` 不是拿 `mScrollY` 和"真正能滚到的最大值"比，而是走
+`computeVerticalScrollRange()` − `computeVerticalScrollExtent()` —— 这两个值都是拼出来的
+（前者靠内容高 + padding，后者靠视口高 − padding），和 `mScrollY` 实际能到的那个值
+**差一两像素是常事**。
+
+于是就会出现：fling 明明已经停在最底了，`mScrollY` 到位，可
+`canScrollVertically(1)` 还是返回 `true` —— 那一帧不算"撞边界"，一次都不弹。
+
+顶部那条用的是 `t == 0`，`0` 是个精确值，所以顶部很少出问题，底部经常漏。这也和用户的
+描述对得上（"上滑下滑都有，但主要是往下甩"）。
+
+### 117.3 改法：贴边即算
+
+```kotlin
+val maxY = maxScrollY()                       // 内容高 + padding − 视口高
+val atTop = t <= EDGE_SLACK && oldt > EDGE_SLACK
+val atBottom = t > oldt && t > 0 &&
+        (t >= maxY - EDGE_SLACK || !canScrollVertically(1))
+```
+
+两头都改成「距边 2px 以内**或者** `canScrollVertically` 说不能再滚」，两个条件取或 ——
+`canScrollVertically` 说自己到头了、或者我们自己算的 `maxY` 说到了，任意一个成立就弹。
+`EDGE_SLACK = 2` 把那一两像素的误差吃掉。
+
+`ScrollView` 没有公开「最大滚动距离」，`maxScrollY()` 就按它的算法拼：
+内容高 + 上下 padding − 视口高（`clipToPadding = false`，padding 区也能滚上来）。
+
+### 117.4 幅度也放大了
+
+| | 之前 | 现在 |
+|---|---|---|
+| 初速区间 | 2200 ~ 5200 px/s | **2800 ~ 6800 px/s** |
+| 最大位移（ω=12） | 19 ~ 46dp | **25 ~ 60dp** |
+
+用力甩时冲出量比手指拖到边界的拉伸还猛一点，符合"惯性甩出去"的直觉。
+
+### 117.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='119' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上**连续快速甩十几次**（上和下都试），每次到底都应该冲出去一截；不该再出现
+"这次没弹"的情况。
+
+---
+
+## 第 118 章 越界回弹换成 COUI 那套参数
+
+### 118.1 COUI 给的是什么
+
+COUI 的越界回弹是 Compose 的 `OverscrollEffect`（`Modifier.overScrollVertical()` /
+`COUIOverscrollFactory`）。这个项目没有 Compose、没有 Gradle，引不进它的 API ——
+**但物理是同一套，参数可以直接抄**。
+
+文档里能拿到的两个关键值：
+
+```kotlin
+overScrollVertical(
+    scrollEasing = { distance, range -> DefaultParabolaScrollEasing(distance, range) },
+    springStiff = 280f,   // 回弹弹性系数
+    springDamp = 1f,      // 回弹阻尼系数
+)
+```
+
+`parabolaScrollEasing` 的原文（Compose 版，从 miuix/coui 同源实现里取的）：
+
+```kotlin
+fun parabolaScrollEasing(currentOffset: Float, newOffset: Float, p: Float = 25f, density: Float = 4f): Float {
+    val realP = p * density
+    val distance = abs(currentOffset + newOffset / 2)
+    val ratio = (realP / sqrt(realP * distance.coerceAtLeast(Float.MIN_VALUE)))
+                    .coerceIn(Float.MIN_VALUE, 1f)
+    val nonLinearRatio = ratio * (1 - exp(-distance / realP))
+    return if (sign(currentOffset) == sign(newOffset)) currentOffset + newOffset * nonLinearRatio
+           else currentOffset + newOffset
+}
+```
+
+注意它是**增量式**的：入参是「当前已越界多少」+「这一小段手指位移」，算的是**这一段**
+该兑现多少，而不是「总位移套一个函数」。所以曲线和拉过多少次无关，来回推也不会突变 ——
+反向时（两个入参异号）直接 1:1 跟手，先把拉伸收掉。
+
+### 118.2 落地：`disp/undisp` 换成 `ease`
+
+第 107 章那套是解析式的 iOS rubber band：`raw` 存手指位移，`disp(raw)` 映射成像素。
+COUI 是增量式的，于是干脆把 `raw` 的含义改掉：
+
+```
+之前  raw = 手指累计位移（未阻尼）    applyPull 里 disp(raw)
+现在  raw = 实际平移量（已阻尼）      applyPull 里直接用 raw
+```
+
+`disp()` / `undisp()` 两个函数删掉，换成一个 `ease(current, delta)`；`ACTION_DOWN`
+里原本的 `undisp(translationY)` 直接变成 `translationY`（本来就是像素）。
+
+`ease` 里还多了一句 `coerceIn(-maxPull, maxPull)`：COUI 的公式理论上不封顶，实际手感
+到 180dp 就硬了，加个保险（正常甩动碰不到）。
+
+### 118.3 弹簧：ω = √280 ≈ 16.73
+
+`springStiff = 280f / springDamp = 1f` 翻成我们这套方程：
+
+```
+x'' = -ω²x - 2ζωx'      stiffness = ω²,  dampingRatio ζ = damp / (2√stiffness)
+ω = √280 ≈ 16.73        ζ = 1（临界阻尼）
+```
+
+所以 `OMEGA` 从 18 改成 **16.734**。之前为了"冲出段看得见"单独给惯性用的 `OMEGA_FLING = 12`
+也删掉了 —— COUI 只有一套参数，不再分两档。
+
+ω 变大后同样的初速产生的位移变小（`v/(ω·e)`），惯性那一下的初速区间跟着从 2800~6800
+提到 **4000~9500**，保证冲出量还是 25~60dp。
+
+### 118.4 `p` 为什么用 15 而不是 25
+
+COUI 默认 `p = 25`。按它的公式在这个尺寸的屏上模拟（手指每次移动 15px 累加）：
+
+| 手指位移 | p = 25 | p = 15 |
+|---|---|---|
+| 150px | 内容动 **7dp** | 内容动 **15dp** |
+| 300px | 28dp | **41dp** |
+| 450px | 54dp | 63dp |
+
+`p = 25` 起手太黏（手指走了 43dp，内容才动 7dp），长列表拉起来像"拉不动"。
+`p = 15` 的量级和之前 iOS rubber band 基本一致，但曲线形状是 COUI 的（起手更黏、后段更硬）。
+
+这是个可调参数，想完全贴 COUI 默认手感把 `P_DP` 改回 25 即可，别处不用动。
+
+### 118.5 震动：最轻那一档
+
+```kotlin
+val kind = if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+           else HapticFeedbackConstants.CLOCK_TICK
+```
+
+`SEGMENT_FREQUENT_TICK`（API 34）是给滑动选择器那种**连续刻点**用的，是系统里最轻最短
+的一档；`CLOCK_TICK` 留作老系统兜底。比它重的 `KEYBOARD_TAP` / `VIRTUAL_KEY` 在这个场景
+会像误触。
+
+### 118.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='120' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上三页拉到顶/底：起手应该比之前更"黏"一点（COUI 的特性），拉到一定距离后明显变硬；
+松手回弹的节奏跟着 280/1.0 走（约 180ms 收敛）。震动应该是很轻的一下。
+
+---
+
+## 第 119 章 惯性回弹"先抖一下"：初速和滚动速度衔接不上
+
+### 119.1 反馈
+
+> 「惯性触底有问题，会先抖一下。还有震感还是比系统触底强很多，刚加震动那个版本是正常的。」
+
+两条，一条是我们的物理，一条是我上一章"想当然"改错了档位。
+
+### 119.2 抖的原因：第一帧位移跳变
+
+第 118 章是给弹簧喂**初速**：
+
+```kotlin
+startSpring(dir * speed)   // speed 最大 9500 px/s
+```
+
+单看没问题 —— 临界阻尼从「位移 0 + 初速 v」出发，位移曲线是连续的。问题在**它和谁的
+连续性对齐**：
+
+```
+上一帧   ScrollView 的 fling 还在滚，一帧 30~40px
+这一帧   撞到 max，fling 结束（OverScroller 是精确停在边界的，速度已经归零）
+         → 我们的弹簧从 0 位移、9500px/s 初速起步
+         → 第一帧直接跳 v·dt ≈ 152px
+```
+
+152px 对上一帧的 30px —— 画面在 16ms 内多走了 120px，看着就是"先闪一下再弹"。
+
+根子在于 **Android 的 fling 到边界时速度已经是 0**（不像 iOS 是带着速度越界），所以
+"用滚动速度当初速"这件事在这条路径上永远会有一个台阶。
+
+### 119.3 改法：两段弹簧，每段都从零速起步
+
+```
+第一段  位移 0 → target，初速 0，ω = OMEGA_OUT(22)   约 180ms，自然加速冲出去
+第二段  位移 target → 0，初速 0，ω = OMEGA(16.73)    约 180ms，弹回原位
+```
+
+位移在两段交界处是连续的（第一段停在 target，第二段从 target 出发），**不存在跳变**。
+
+实现上给弹簧加了个 `springTarget`：
+
+```kotlin
+val acc = -w * w * (dispPx - springTarget) - 2f * w * springV
+...
+if (abs(dispPx - springTarget) < 0.4f && abs(springV) < 40f) {
+    if (springTarget != 0f) {       // 冲出段跑完
+        springTarget = 0f           // 目标切回 0，接着跑第二段
+        springV = 0f
+        omega = OMEGA
+        postOnAnimation(this)
+        return
+    }
+    ...                              // 收尾
+}
+```
+
+手指松手那条路径 `springTarget` 恒为 0，行为和之前完全一样。
+
+冲出量改成按 dp 算（`20dp + 速度 × 0.006`，钳 20~60dp），速度只用来决定"冲多远"，
+不再直接当初速 —— 台阶的根源就没了。
+
+### 119.4 震动：`SEGMENT_FREQUENT_TICK` 并不是"最轻"
+
+第 118 章我把震动换成了 API 34 的 `SEGMENT_FREQUENT_TICK`，理由是"名字听起来最轻
+（滑动选择器的连续刻点）"。现场结论正好相反：
+
+> 震感还是比系统触底强很多，刚加震动那个版本是正常的。
+
+"刚加震动那个版本"就是第 114 章的 `CLOCK_TICK`。所以改回去，并在代码里写清楚这个
+坑：**不要在 API 名字上推力度，要在真机上听**。ColorOS 对这两个常量的强度映射和
+AOSP 的字面含义并不一致。
+
+### 119.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='121' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上甩到边界：应该是**平滑地冲出去、再平滑地弹回来**，中间不闪；震动回到第 114 章
+那个力度。
+
+---
+
+## 第 120 章 惯性回弹全部撤回：只留「手指拖到边界」这一条
+
+### 120.1 三轮尝试，一个问题都没解决
+
+想让"甩到边界"也像 iOS 那样冲出去再弹回（第 115~119 章），三轮都失败了：
+
+| 版本 | 做法 | 现场 |
+|---|---|---|
+| 第 115 章 | 上一帧滚动量当初速 | 幅度只有 3dp，看不出冲出去 |
+| 第 116 章 | 改取惯性速度**峰值**当初速 | 幅度够了，但第一帧位移从 30px 跳到 152px —— **先抖一下** |
+| 第 117 章 | 放宽边界判定（`canScrollVertically` 差 1~2px） | 不再偶尔漏弹 |
+| 第 118 章 | 换 COUI 的弹簧参数、加大幅度 | 抖动仍在 |
+| 第 119 章 | 两段弹簧（0→target→0，都从零速起步） | 不抖了，但**冲出去、停住、再弹回**，中间那顿一下「刹车太诡异」 |
+
+### 120.2 根子在哪
+
+**Android 的 `OverScroller` 是精确停在边界的** —— fling 结束时 `scrollY` 正好等于 max，
+那一点速度已经归零。iOS 是带着速度越界，所以它天生就有"继续冲出去"的位移。
+
+我们要"撞上去"，就必须自己造一个速度，而**上一帧的真实位移是 0** ——
+任何非零初速都会产生台阶，台阶小了看不出效果，台阶大了就是"抖"。
+
+这条路在当前这套 `ScrollView` 上走不通。
+
+### 120.3 决定：删掉
+
+用户的原话：「还是改回之前最经典的拉伸效果好了，不要回弹了，回弹问题太多。」
+
+于是整个惯性回弹全部移除：
+
+```
+删掉  onScrollChanged（撞边界检测）
+删掉  flingBounce / startBounce
+删掉  flingSpeed 速度包络、lastScrollAt
+删掉  springTarget / OMEGA_OUT（两段弹簧）
+删掉  maxScrollY / EDGE_SLACK
+```
+
+回到最简单的一版：
+
+```
+手指拖到边界继续拖  → 阻尼拉伸（iOS rubber band，d = (1 - 1/(a·0.6/L + 1))·L）
+松手               → 临界阻尼弹簧滑回去（ω = 18，约 180ms）
+甩到边界           → 直接停住，和系统列表一样
+```
+
+顺带把第 118 章换成 COUI `parabolaScrollEasing` 的阻尼也撤了 ——
+那条曲线起手太黏（`p=25` 时手指走 150px 内容才动 7dp），而且要配合"增量式"写法
+改掉整个 `raw` 语义，为了一次没成功的实验不值得留着。现在回到解析式的 iOS rubber band，
+`raw` 还是"手指累计位移"，`disp(raw)` 一步到位。
+
+### 120.4 留下来的两样东西
+
+这两条是真修好的，保留：
+
+- **触摸只观察不接管**（第 108 章）：`dispatchTouchEvent` 不拦不伪造事件，
+  多指、slop、fling 全交给 ScrollView —— 修掉了 `invalid pointerIndex -1` 崩溃和"刚点就乱跳"。
+- **触底轻震**（第 114 章）：`CLOCK_TICK`，拖到边界用劲时震一次，一次手势只响一次。
+
+### 120.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 49 kt → 126 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='122' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：拖到顶/底有拉伸、松手滑回、到头轻震；甩到底就是停住，不再有任何多余动作。
+
+---
+
+## 第 121 章 自定义回弹整份删掉，回到系统的 Stretch Overscroll
+
+### 121.1 要求
+
+> 「顶部底部的回弹跟震动通通取消，只保留最基本的拉伸回弹（Stretch Overscroll）即可。」
+
+第 120 章刚把「惯性回弹」撤掉，但**手指拖到边界**那条自定义拉伸还留着（阻尼 + 弹簧 +
+轻震）。这一章把剩下这一半也交回系统 —— 自定义回弹一行不留，震动一起删掉。
+
+### 121.2 删了什么
+
+整份 `BouncyScrollView.kt`（377 行）删除，三页改回普通 `ScrollView`：
+
+```kotlin
+internal class HomeScreen(...) : ScrollView(c) {      // 原来是 BouncyScrollView(c)
+    init {
+        background = Ui.pageBg(c)
+        isFillViewport = true
+        overScrollMode = OVER_SCROLL_ALWAYS            // 系统拉伸，就这一条
+        isVerticalScrollBarEnabled = false
+        clipToPadding = false
+        Ui.padForSystemBars(this)
+```
+
+随着这个类一起消失的：
+
+```
+越界量计算（raw / disp / undisp）
+临界阻尼弹簧（springV / springing / postOnAnimation 积分）
+触摸观察逻辑（dispatchTouchEvent 里读前后 scrollY）
+触底轻震（bump / bumpAt / bumped / performHapticFeedback）
+```
+
+`check.sh` 从 49 kt / 126 classes 回到 **48 kt / 123 classes**，dex 里
+`BouncyScrollView` / `CLOCK_TICK` / `SEGMENT_FREQUENT_TICK` / `bumpAt` 全部 **0 处**。
+
+### 121.3 为什么这次敢用系统拉伸
+
+第 97 章把三页设成 `OVER_SCROLL_NEVER`，理由是「拉伸会露一条窗口底色（浅色白条 /
+暗色黑条）」。这个前提**现在不成立了**，两层底色都在：
+
+```
+根容器 rt        → Ui.SURFACE        （buildUi 里设的）
+三页 ScrollView  → Ui.pageBg(c)      （也是 SURFACE，同一个颜色）
+```
+
+系统的 stretch effect 作用在 ScrollView 自己的渲染节点上，背景和内容一起被拉伸，
+边缘就算露出来，看到的也是同一个 `SURFACE`。**没有对比就没有条。**
+
+另外第 97 章那条白条的真正来源是「自己算页面 transform 导致的一帧位移差」，早就在
+`BackdropBox` 那一版修掉了（见第 97 章）。当时顺手关掉 overscroll 属于"多关一刀"，
+现在把这一刀还回去。
+
+### 121.4 现在的行为
+
+```
+拖到顶/底继续拖   → 整页被拉伸一点点（系统动画，卡片跟着轻微变形）
+松手             → 系统自己弹回（约 200ms）
+甩到边界         → 直接停住，没有任何多余动作
+到头             → 不震
+```
+
+关键是**没有任何我们自己写的动画参与**：拉伸量、回弹曲线、时长、阻尼全是平台行为。
+以后再觉得手感不对，能调的只有 `overScrollMode` 这一个开关，不会再出现"改了一处、
+另一处又坏"的连锁。
+
+### 121.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| dex 抽查 | `BouncyScrollView` / `CLOCK_TICK` / `SEGMENT_FREQUENT_TICK` / `bumpAt` 均 **0 处**；多指日志 `p1=(` / `pointers=` 仍在 |
+| `aapt2 dump badging` | `versionCode='123' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上：三页拖到顶/底有系统拉伸、松手自动弹回、**不震**；甩到边界直接停住；
+边缘不该出现白条或黑条（两层底色同色）。底栏磨砂的显隐与对齐不受影响。
+
+---
+
+## 第 122 章 切回来那一下的音频卡顿：我们把还在正常播放的轨掐了
+
+### 122.1 现场（用户报的是「偶现」）
+
+「APP 切到外面再回来，偶现音频卡顿。」给的日志那一段只有一次 PiP，没有真正的后台切换，
+所以卡顿没有被抓到 —— 但代码路径上是**无条件**的，只要离开超过 1.5 秒就一定会发生。
+
+`Surface` 重新挂上那一刻（第 108 章之后的写法）：
+
+```kotlin
+val gone = surfaceGoneAt
+if (gone > 0 && System.currentTimeMillis() - gone > 1500) {
+    audio?.reopen("came back after ...ms without a surface")
+}
+```
+
+`reopen()` 做的事是：
+
+```kotlin
+lock.withLock { queue.clear(); rebuild = true; arrival.signalAll() }
+// 写线程下一次循环：releaseTrack() → open() → 攒半个缓冲 → play()
+```
+
+也就是**把这个还在正常播放的 AudioTrack 当面掐断**：
+
+```
+丢掉轨内缓冲    半个缓冲 ≈ 50~100ms
+清空队列        最多 96 块 ≈ 2 秒还没写出去的内容，直接跳过
+重建 + 预热     再来 46ms 才出声
+```
+
+听感就是「切回来音乐卡一下、还跳了一小段」。而这一切是**没有必要的** —— 后台期间
+我们一直在写、播放头一直在走，那条轨本来就好的。
+
+### 122.2 改法：先看证据再动手
+
+新增 `headTick()`（每次循环读一次 `playbackHeadPosition`，前进就刷新时间戳），
+以及 `onSurfaceBack()`：
+
+```kotlin
+val alive = track != null && started && lastHeadAliveAt != 0L &&
+            now - lastHeadAliveAt <= HEAD_ALIVE_MS      // 1500ms
+
+if (alive) {
+    resetHealthWindow(now)
+    reassertOutput(now)          // 重钉扬声器 + setVolume(1f)，无间隙
+    return                       // ★ 一个字节都不动
+}
+reopen(...)                      // 它本来就没声：重建是唯一的办法
+```
+
+两条分支对应两种真实情况：
+
+| 后台期间发生了什么 | 播放头 | 处理 |
+|---|---|---|
+| 对端一直在送，我们一直在放 | 一直在走 | **不动**，只把路由/音量重钉一遍 |
+| 对端关了音频模块（`0x10026` 里 `3=0`） | 停了 | `reopen` + 已有的 `0x18028` 让对端重开 |
+
+`reassertOutput()` 是本来给「通话后路由跑偏」写的，正好合用：它只写
+`setVolume(1f)` 和 `setPreferredDevice(扬声器)`，没有任何间隙。后台切回来最常见的
+残留问题（路由跑到听筒/一条没有输出的通路，播放头照样走但听不见）由它兜住，
+不用为此拆轨。
+
+`HEAD_ALIVE_MS = 1500`：正常轨一秒走一秒的帧，后台期间就算对端停流，缓冲里那点
+也撑不到 1.5 秒 —— 阈值宽松但不会误判「死了」。
+
+### 122.3 顺手：音频线程提到 AUDIO 优先级
+
+音频线程原来跑在默认优先级（0），和解码器、UI、链路读线程一起排队。而「切回前台」
+恰好是解码器最忙的一刻（日志里成串的 `Playback speed 1.30x ... catching up`）。
+抢不到 CPU 就写不动，声卡欠载 —— 这也是「偶现」的一部分：只有那一下赶上重负载才响。
+
+```kotlin
+Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)   // -16
+```
+
+这条线程的全部工作就是按时把 PCM 交给声卡，给高优先级没有副作用。
+
+### 122.4 另外两处文案
+
+1. **设置页**「互联通道音频提示」下面那行小字删掉（`sub = null`）。
+2. **提示弹窗**按用户要求重排：第一句就是动作，最后一句才补「走车机蓝牙一定要关」。
+
+```
+建议在车机端设置里关闭「互联通道传输音频」。
+
+CarLife 把音频传到这里再解码播放，多一次编码和传输，音质会比手机直接播放差一档；
+关掉之后声音由手机自己输出，投屏画面不受影响。
+
+如果想让声音走车机蓝牙，这一项一定要关。
+```
+
+### 122.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| dex 抽查 | `Back in the foreground (` / `the output had stopped (head ` 各 1 处；旧小字「走车机蓝牙时请关掉互联通道传输音频」**0 处**；新文案两段各 1 处 |
+| `aapt2 dump badging` | `versionCode='124' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上切出去 30 秒再回来，日志应该是这一行（而不是 `Re-opening the audio output`）：
+
+```
+I/AUD: Back in the foreground (came back after 31204ms without a surface): the output is
+       still running (its head moved 40ms ago), so the AudioTrack is left alone ...
+```
+
+只有在后台期间播放头真的停了，才会看到 `the output had stopped (head idle for …ms)`。
+
+---
+
+## 第 123 章 音频处理整份删掉：本应用只搬画面，不碰声音
+
+### 123.1 要求
+
+> 「去掉所有音频处理代码，去掉设置页中的互联通道音频提示，改成强制提醒，也就是说用户一定要关掉
+> 互联通道传输音频，不然就没声音，没有不再提醒的选项。车联小屏不处理任何音频数据，只检查是否有
+> 音频数据到达。同步去掉调试页面音频相关内容，整个项目的音频处理相关部分都去掉。」
+
+一句话：**这个应用不该有音频**。前面几轮一直在修音频（通话静默、后台重开、看门狗重建、
+混音限幅……），修的都是自己造出来的问题 —— 而只要 CarLife 那边开着「互联通道传输音频」，
+声音本来就会被搬到这条链路上，再在应用里放一遍只会更难听、更容易坏。
+
+### 123.2 删掉的东西
+
+六个文件整份删除，共 **3 825 行**：
+
+| 文件 | 行数 | 原职责 |
+|---|---|---|
+| `CarlifeAudio.kt` | 1 783 | MEDIA 通道 PCM → AudioTrack（通话静默、看门狗、路由钉桩、焦点） |
+| `NavMix.kt` | 292 | 导航播报在应用层混进音乐那条流 |
+| `NavAudio.kt` | 226 | TTS 通道 → 独立播报轨 |
+| `PcmProbe.kt` | 158 | PCM 统计（静音 / 正常 / 密文判定） |
+| `Resample.kt` | 148 | 播报重采样（16k 单声道 → 48k 双声道） |
+| `TtsStat.kt` | 218 | TTS 载荷取证（定长/变长、帧头） |
+
+`DbgActivity` 里连带清掉的：
+
+```
+autoWarnTunnelAudio 以外的全部音频入口：onMedia/onTts 的解码与解密、sniffPcm（明文/密文投票）、
+MEDIA/TTS 的一整套状态字段（pcmMode / pcmFrames / ttsBlocks / ttsStat / navMuted …）、
+投屏页调试栏的「测音」「要焦点」「播报:开」三个按钮、HUD 里的音频与播报两块、
+telemetry() 里的 TTS 通道诊断、resetStream() 里的音频复位、surfaceCreated 里的
+audio.onSurfaceBack()
+```
+
+`CarlifePlusLink` 里的 `askMdModulesOn()`（回前台补 `0x18028` 让对端重开音频模块）也删了 ——
+它存在的唯一理由是「我们要继续放音频」，现在反而**不该**把音频模块要回来：留着它只会让
+对端持续往这条通道送没人播的 PCM。
+
+`Prefs` 的 `hideAudioHint()` / `setHideAudioHint()`、设置页的「互联通道音频提示」整行、
+`SettingsScreen.Actions.onAudioHint` 一并删除。
+
+规模：`check.sh` **48 kt → 123 classes** 变成 **42 kt → 111 classes**；
+包体从 1 385 789 B 降到 **1 365 309 B**。
+
+### 123.3 留下的只有一个计数器
+
+```kotlin
+/** MEDIA 通道收到的音频字节数。不解码、不重采样、不混音、不播放，连内容都不看。 */
+@Volatile private var mediaAudioBytes = 0L
+@Volatile private var ttsAudioBytes = 0L
+
+private fun onMedia(f: CarlifeFrame) {
+    mediaAudioBytes += f.body.size          // 就这一行
+}
+```
+
+判据从 `audio.bytesIn()` 换成 `mediaAudioBytes`，阈值仍是 64KB（16kHz 单声道 16bit ≈ 32KB/s，
+「连续来了两秒」才算数，一声提示音不会误触）。
+
+### 123.4 提醒改成强制的
+
+没有「不再提醒」，只有「知道了」；而且**每一轮连接都会重新判**（`resetStream` 里
+`saidAudioWarn = false`）—— 不提醒等于让用户一直没声音：
+
+```
+标题  请关闭互联通道传输音频
+正文  车机的音频正在通过 CarLife 传过来，而本应用只投屏画面、不处理任何音频，
+      所以现在是没有声音的。
+
+      请到车机端设置里关闭「互联通道传输音频」，声音就会回到车机自己输出。
+
+      如果想让声音走车机蓝牙，这一项一定要关。
+按钮  知道了
+```
+
+### 123.5 测试也一起瘦身
+
+`SelfTest` 里删掉 11 个纯音频用例（音频参数解析、PCM 体检 ×5、TTS 取证、重采样、
+混音 ×3）与 `[9] [13] [19] [20] [21] [22] [23]` 七个分节：
+**416 通过 → 333 通过 / 0 失败**。`build-test.sh` 的 `LOGIC` 数组同步去掉那五个类。
+
+### 123.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 42 kt → **111 classes**，OK |
+| `build-test.sh` | **333 通过 / 0 失败** |
+| dex 抽查 | `CarlifeAudio` / `NavMix` / `PcmProbe` / `TtsStat` / `测音` / `要焦点` / `播报:开` / `互联通道音频提示` 全部 **0 处**；`请关闭互联通道传输音频` 1 处 |
+| `aapt2 dump badging` | `versionCode='125' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,365,309 字节） |
+
+> dex 里还能搜到 `AudioTrack` 字样 —— 那是 **media3/ExoPlayer 自带的音频渲染器类名**，
+> 我们只是用它解视频。没有实例化、没有 `setAudioAttributes`，也不会去写声卡。
+
+真机上要确认的就一件事：**投屏画面正常、声音完全由车机/手机自己出**。
+第一次检测到互联通道在搬音频时会弹一次「请关闭互联通道传输音频」，关掉那一项之后
+应该不再弹（因为不再有音频到达）。
+
+---
+
+## 第 124 章 提醒文案、手动连接那一闪、两行设置搬家
+
+### 124.1 提醒文案：路径要能照着走
+
+```
+车机的音频正在通过 CarLife 传过来，而本应用只投屏画面、不处理任何音频，所以现在是没有声音的。
+
+请到设置里找到「声音与小布助手」，关闭「互联通道传输音频」，然后重新连接。
+```
+
+上一版写的是「到车机端设置里关闭」，用户看到的是手机上的应用，不知道「车机端设置」在哪一层。
+现在直接给路径：**设置 →「声音与小布助手」→「互联通道传输音频」**，并补上「然后重新连接」——
+关掉之后这条通道本来就没数据了，但重连一次能让状态干净。
+
+原来最后那句「如果想让声音走车机蓝牙，这一项一定要关」删掉了：那一句是「顺便提醒」，
+和这条提示的主旨（你现在没声音）不是一件事，混在一起只会让人抓不住重点。
+
+### 124.2 手动连接点「开始连接」，首页闪一下
+
+`resetStream()` 的结尾原来是无条件把解码器重新挂上去：
+
+```kotlin
+// 解码器刚被停掉，Surface 还在 —— 必须重新挂上去，否则画面永远停住
+if (sv != null && s != null && s.isValid) { startDecoder(sv.holder) }
+```
+
+问题在于**首页也能走到这里**（点「开始连接」→ `startConnect()` → `resetStream()`）。
+首页的投屏层是 `GONE`，但那块 `SurfaceView` 的 `holder.surface` 仍然是 valid 的 ——
+于是 ExoPlayer / MediaCodec 被接到一块「父容器不可见」的 Surface 上，框架照样给它分一块
+缓冲区，而 SurfaceView 是**把窗口挖个洞贴上去**的，那一瞬间首页就会闪一下。
+
+手动连接最容易看到：这条路上不会立刻跳到 Car+ 界面把这一下盖住（OPLUS 模式 500ms 后就把
+车机端叫到前台了）。改法是加一道门：
+
+```kotlin
+if (page == PAGE_CAST) { …startDecoder(sv.holder)… }
+```
+
+投屏页本来就有 `surfaceCreated` / `ensureCastVideo()` 负责起解码器 —— 那里才是该起的地方。
+`rebuildSurface()` 里早就有同样的注释（「首页/设置页的投屏层是 GONE，在那里重建 Surface
+没有意义」），这次只是把同一条规矩补到 resetStream。
+
+### 124.3 两行设置搬家
+
+```
+首页 屏 幕：投屏画面 / 手机屏幕 / 屏幕方向      ← 屏幕方向挪进来
+设置 投 屏：连接模式 / 解码方式 / 画面适配 / 画中画   ← 画面适配挪进来
+```
+
+首页原来有一组「投 屏」，只剩「屏幕方向」和「画面适配」两行。把它们分开的判断很简单：
+**屏幕方向决定「向对端报哪个方向的宽高」，和分辨率是同一件事**，所以跟「投屏画面 / 手机屏幕」
+放一组；**画面适配是「画面怎么摆进这块屏」**，属于本机呈现细节，和解码方式同类，放设置页。
+于是首页那一组整组撤掉，一行空卡片也不留。
+
+接线跟着搬：`HomeScreen.Actions.onPickFit` 删掉，`SettingsScreen.Actions` 新增
+`onPickFit`，`DbgActivity` 两个匿名对象各改一处，`pickFit()` 本体没动。
+
+### 124.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 42 kt → 111 classes，OK |
+| `build-test.sh` | **333 通过 / 0 失败** |
+| dex 抽查 | `声音与小布助手` / `然后重新连接` 各 1 处；旧末句「如果想让声音走车机蓝牙，这一项一定要关。」**0 处** |
+| `aapt2 dump badging` | `versionCode='126' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,365,309 字节） |
+
+真机上三件事：① 手动连接点「开始连接」，首页不该再闪；② 首页「屏 幕」是三行，
+设置页「投 屏」是四行，两处都能正常弹候选；③ 音频提示的文案能照着走到那个开关。
+
+---
+
+## 第 125 章 音频回来了，但只给局域网用；本机自连仍然强制关
+
+### 125.1 为什么要恢复
+
+> 「还是恢复音频处理代码，在局域网内其他设备连接时需要用到。相应调试模式代码也恢复。
+> 但本机自己连自己的话还是强制切换。」
+
+前两章把音频整份删掉了，理由是「本机自连时音频本来就在这台机器里，再解一遍纯属多余」。
+这个理由只在**本机自连**时成立。换成局域网（手动连接另一台开着车联的手机）就反过来了：
+声音从对端过来，这台机器不发声 —— 不在这里解码播放，就真的没有声音。
+
+所以不是「恢复 / 不恢复」，而是**按连的是谁分流**。
+
+### 125.2 判据用实际地址，不看设置里的模式
+
+```kotlin
+/** 当前连上的对端是不是本机自己（回环地址）。一条都没连上时按本机处理。 */
+fun peerIsLocal(): Boolean   // CarlifePlusLink
+
+private fun audioPlayback(): Boolean = link?.peerIsLocal() == false   // DbgActivity
+```
+
+不看 `Prefs.connMode()` 的原因：手动连接在「对端还没起来」时会先扫回环，那时候也是
+**本机自连**，同样不该放音频。模式说的是「怎么找」，地址才是「连到了谁」。
+
+两个入口各加一句：
+
+```kotlin
+private fun onMedia(f: CarlifeFrame) {
+    if (!audioPlayback()) { mediaAudioBytes += f.body.size; return }   // 本机自连：只计数
+    …原来的解码 + feed…
+}
+
+private fun onTts(f: CarlifeFrame) {
+    if (!audioPlayback()) { ttsAudioBytes += body.size; return }
+    …原来的播报…
+}
+```
+
+本机自连时 `AudioTrack` 根本不会被建起来 —— 写线程是「有 PCM 才建轨」，而我们一块都不喂。
+
+### 125.3 强制提醒（只在本机自连时弹）
+
+```
+标题  请关闭互联通道传输音频
+正文  车机的音频正在通过 CarLife 传过来，而本应用只投屏画面、不处理任何音频，
+      所以现在是没有声音的。
+
+      请到设置里找到「声音与小布助手」，关闭「互联通道传输音频」，然后重新连接。
+按钮  知道了                       ← 只有一个，没有「不再提醒」
+```
+
+`resetStream()` 里把 `saidAudioWarn` / `mediaAudioBytes` / `ttsAudioBytes` 一起清零 ——
+**每轮连接重新判**，不提醒等于让用户一直没声音。局域网对端则直接跳过这条提醒
+（那边音频是我们自己放的，没什么要说的）。
+
+### 125.4 恢复的代码与「补回来的几块」
+
+六个文件从版本库回到工作区（`CarlifeAudio` 1112 行 / `NavMix` 360 / `TtsStat` 246 /
+`NavAudio` 224 / `PcmProbe` 181 / `Resample` 89），调试界面（测音 / 要焦点 / 播报开关、
+HUD 的音频与播报两块、`telemetry()` 的 TTS 诊断）随 `DbgActivity` 一起恢复；
+`CarlifePlusLink.askMdModulesOn()`（回前台补 `0x18028` 让对端重开音频模块）也补回来了 ——
+局域网连接时它是「切后台回来没声音」的解药。
+
+版本库里的音频类停在更早的一版，缺了后来那几轮真机修出来的东西，这次一并补上：
+
+| 补回来的 | 作用 |
+|---|---|
+| `modeTick()` 每 120ms 轮询 `AudioManager.mode` | 通话边沿不能挂在 3 秒一次的体检上（挂断后哑 1.5~3 秒的真凶） |
+| `CALL_GHOST_MS=1200` | 通知音 / 语音提示 / 切回前台都会短暂报 `IN_CALL`，先按住再决定，别一看见就拆轨 |
+| `enterCall` / `leaveCall` + `CALL_SETTLE_MS=400` | 进通话立刻还轨，挂断静默 400ms 再建新轨（早建会继承通话那份 43% 的策略） |
+| `outputHealthTick()` | 2 秒窗口、分母用墙钟：声卡只按 <70% 消费就重建，通话后再放宽等待重试 |
+| `headBase` / `headTick` / `onSurfaceBack()` | 播放头跨轨单调；切回前台先看播放头还在不在走，活着就只重钉设备不拆轨 |
+| `setThreadPriority(THREAD_PRIORITY_AUDIO)` | 切回前台解码器追时间轴那一下最容易饿死音频线程 |
+
+### 125.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **123 classes**，OK |
+| `build-test.sh` | **416 通过 / 0 失败**（音频用例随自测一起恢复） |
+| dex 抽查 | `测音` 3 处、`Call flicker` / `Back in the foreground` / `请关闭互联通道传输音频` / `声音与小布助手` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='127' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上分两种情况：
+
+1. **本机自连**（OPPO、一加、真我）—— 声音仍由车机/手机自己出；互联通道在搬音频时弹
+   「请关闭互联通道传输音频」，关掉后不再弹。
+2. **局域网连另一台设备**（手动连接）—— 声音由本应用解码播放；日志里会出现
+   `AudioTrack opened: …`，`audioPlayback()` 分支走的是解码路径。切后台再回来应看到
+   `Back in the foreground (…): the output is still running…`。
+
+---
+
+## 第 126 章 音频卡顿与花屏：两个都是「抖动缓冲太浅」同一种病
+
+### 126.1 现场
+
+设备 OPPO OPD2409 / Android 16，debug=on，Media3，声明 3392×2400、对端实发 1920×1358。
+日志里两条独立的时间线，但根子是同一件事。
+
+**音频**（`/AUD`）：
+
+```
+13:28:04  ... blocks 14422 ... dropped 278
+13:28:09  ... blocks 14662 ... dropped 278
+13:29:05  ... underruns 1                    ← 声卡在这之前空了一下
+13:29:09  W The output cannot keep up with real time
+          (it only consumed 67% of real time, dropped 52 queued blocks): rebuilding the AudioTrack
+13:29:22  W The output cannot keep up with real time
+          (it fell behind, dropped 48 queued blocks): rebuilding the AudioTrack
+```
+
+读法：
+
+| 现象 | 含义 |
+|---|---|
+| `dropped` 每 10 秒涨 48~52 块（一块 ≈ 21ms → **一次丢掉约 1 秒**） | 队列顶满，`queue.pollFirst()` 把最旧的整段扔掉 |
+| `underruns 1` | 声卡缓冲被吃空过一次 |
+| 13 秒内两次 `rebuilding the AudioTrack` | 每次重建 = 一次可听见的空白 + 跳过一段 |
+
+**视频**（`/M3`）：
+
+```
+dropped 115 → 151 → 169 → 176        每 20 秒涨约 25 帧，一直在丢
+IDR #95 … #118                        间隔 3.2~4.8 秒
+Playback speed 1.16x ~ 1.33x          长期在追
+cut 41519ms over 30 stalls → 50033ms over 45 stalls
+```
+
+### 126.2 音频：两个缓冲都太浅，加一个误判
+
+```
+队列：96 块 ≈ 2.0 秒   （CarlifeAudio.MAX_QUEUE）
+声卡：2 × minBuffer ≈ 120ms
+```
+
+Wi-Fi 一次突发就灌进来 50 多块，2 秒的队列立刻顶满 → 丢最旧 → **一次丢一秒**，
+听感就是「隔一会儿卡一下」。声卡那 120ms 更浅，写线程被调度打断一下（系统正在解
+1920×1358 的视频）就欠载 —— 日志里那次 `underruns 1` 紧接着就是「只走了 67%」。
+
+更要命的是看门狗把「丢块」当成了故障证据：
+
+```kotlin
+if (!slow && dDrop < HEALTH_DROP_BLOCKS) return      // 丢 ≥8 块也触发重建
+```
+
+丢块是**我们自己的缓冲策略**，它不说明这条轨坏了。于是每次 Wi-Fi 突发 → 丢 48 块 →
+看门狗重建一次 → 又一次空白。13:29:22 那条日志里 `it fell behind` 其实是瞎写的：
+播放头一直跟着实时走，只是我们丢了自己的块。
+
+**改法**
+
+```
+MAX_QUEUE    96 → 144     （2 秒 → 3 秒，吸收更大的突发）
+声卡缓冲     2×min → 3×min（120ms → 约 180ms，吸收写线程的瞬时停顿）
+看门狗      去掉「丢块」触发；且要**连续两个窗口**播放头都跟不上才重建
+             （单个窗口偶尔慢一下很正常，误判一次就是一次听得见的空白）
+```
+
+### 126.3 视频花屏：丢一帧 P 帧，花到下一张 IDR
+
+```
+staging 上限：STAGING_READY = 8 帧 ≈ 270ms @30fps
+SampleQueue ：MAX_BACKLOG  = 3 帧
+```
+
+`dropped` 一直涨，说明一直在丢。而这张流是**P 帧链**：丢一帧，后面所有帧的参考都错了，
+硬件解码器会把错的地方画成花块 —— **直到下一张 IDR**，也就是最长 4 秒。
+
+所以「花屏」不是解码器坏了，是我们自己把参考帧丢了。丢的原因是缓冲只有 270ms，
+对端一突发就溢出。
+
+**改法**
+
+```
+STAGING_READY  8 → 30    （≈1 秒的抖动缓冲）
+MAX_BACKLOG    3 → 8     （≈266ms 的队列）
+```
+
+要说明一点：`STAGING_READY` **不是延迟**。pump 只往 SampleQueue 搬到 `MAX_BACKLOG` 为止，
+staging 里多出来的部分只是「还没轮到搬」，它唯一的作用是吸收突发。真正抬高延迟的是
+`MAX_BACKLOG`（3 → 8 帧，约 +166ms）；但花屏的代价远大于这点延迟，而且
+SpeedTrim 会把积压吃掉（它就是为此存在的）。
+
+### 126.4 新增：调试模式下的「本机音频」开关
+
+需求是「打开调试模式的话，也允许本地设备通过车联小屏出声」。
+
+投屏页调试栏加了一颗按钮 `本机音频:关 / 本机音频:开`（默认关），存 `Prefs.localAudio()`：
+
+```kotlin
+private fun audioPlayback(): Boolean =
+    prefs?.localAudio() == true || link?.peerIsLocal() == false
+```
+
+打开之后本机自连也走解码播放，那条「请关闭互联通道传输音频」的强制提醒随之不再弹
+（它判的就是 `audioPlayback()`）。日志锚点：
+
+```
+W/DBG: Local audio playback forced ON (debug): this device's own CarLife audio will be decoded
+       and played here, and the tunnel-audio reminder is suppressed
+```
+
+### 126.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| dex 抽查 | `本机音频` 4 处、`localAudio` / `waiting for one more window` / `Local audio playback forced ON` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='128' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上要看的：
+
+1. `AUD` 行里的 `dropped` 应该**不再持续增长**（突发时偶尔涨一点是正常的）；不该再出现
+   `rebuilding the AudioTrack`（除非通话之后）。
+2. `M3` 行里的 `dropped` 增长速度应明显变慢；花屏出现的频次和持续时间跟着下降。
+3. 调试栏点「本机音频:开」后再连本机，`AUD` 会打出 `AudioTrack opened: …` 并且真的出声。
+
+---
+
+## 第 127 章 默认解码换回本地；日志默认一直记
+
+### 127.1 花屏跟解码方式无关，那就选跟手的那个
+
+上一章的日志把花屏的产地钉死了：**我们自己丢了一帧 P 帧**，参考链断到下一张 IDR
+（3.2~4.8 秒）。换解码引擎不在这条因果链上 —— 本地解码和 media3 都会丢、都会花，
+差别只是丢的时机。
+
+当初把默认换成 media3，理由是「它有时间轴和渲染器排队，对残帧温和」。而 media3 的代价
+在日志里是明摆着的：
+
+```
+Playback speed 1.16x ~ 1.33x        长期在追
+cut 41519ms over 30 stalls → 50033ms over 45 stalls
+```
+
+它永远在「追上实时」的路上 —— 操作起来就是慢半拍。本地解码是解完立刻
+`releaseOutputBuffer` 上屏：没有队列、没有追赶、没有抹平。
+
+```kotlin
+fun decoder(): Int =
+    if (sp.getInt("decoder", DECODER_LOCAL) == DECODER_M3) DECODER_M3 else DECODER_LOCAL
+```
+
+media3 留在设置里（`本地解码 / Media3解码`），给「画面更顺、能容忍一点延迟」的场景。
+**已经手工存过 media3 的那台设备不受影响**（存的键还在，仍按用户的选择走）。
+
+### 127.2 日志：默认一直记，界面按需开
+
+> 「如果日志开销不大的话，就算不打开调试模式，默认也打开日志记录，可运行日志界面关闭。」
+
+开销确实不大，所以默认打开：
+
+```
+落盘   后台线程、每秒批量刷一次（不在 socket 读线程上做 I/O）
+体积   单文件 1MB 上限，一次连接一个文件，磁盘上最多留 5 个
+内存   定长环形缓冲 + 落盘队列限 400 行
+```
+
+改动就三处：
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `AppLog.record` | `false` | **`true`** |
+| `DbgApp.onCreate` | `setRecord(Prefs.debugOf(this))` | `setRecord(true)` |
+| `DbgActivity.setDebugMode` | 跟着开关改闸门 | **不再动闸门** |
+
+调试开关从此只决定「界面上显示多少东西」（HUD / 投屏页调试栏 / 那条胶囊提示），
+记录本身一直在跑。运行日志面板照旧从「设置 → 运行日志」或投屏页调试栏打开、关掉
+只是把面板收起来，不影响记录 —— 也正是这样才敢让用户平时不开调试。
+
+好处很直接：**「平时不记录、出问题才想开」这条最容易丢现场的路被堵掉了。**
+用户第二天来一句「昨天卡了一下」，日志还在磁盘上，导出就能看。
+
+### 127.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='129' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,385,789 字节） |
+
+真机上要看的：
+
+1. 调试模式**关着**的时候连着用一会儿，再打开「设置 → 运行日志」——里面应该有刚才的记录
+   （改之前是空的）。
+2. 日志行里 `decoder=` 默认应该是 `本地解码`；设置页「解码方式」也显示本地解码。
+3. 投屏页操作的手感应该比上一版跟手（没有 media3 那层追赶）。
+
+---
+
+## 第 128 章 声音慢两三秒：队列不能只靠「堆满再丢」
+
+### 128.1 现场
+
+14:09~14:11 的日志里，音频只剩两种行：
+
+```
+AUD: ... blocks 14422 ... dropped 278 ... underruns 1
+AUD: ... blocks 14662 ... dropped 300 ...       ← 10 秒涨 22 块
+播放头 head 一直在走，没有 rebuild
+```
+
+`underruns` 不再涨了（第 126 章的缓冲加深起了作用，卡顿频次下来了），但用户的主诉
+换成了**延迟**：「声音延迟很大」。这两个数字其实是同一件事的两面：
+
+| 现象 | 含义 |
+|---|---|
+| `dropped` 以 2~3 块/秒稳定上涨 | 队列**长期顶在上限**，因为 `push` 只在溢出时丢最旧 |
+| 队列上限 144 块 × 21ms | **≈ 2.9 秒延迟**，用户听到的就是这个 |
+
+对端送音频的速率比这条 44.1k 的轨快约 5%（它按自己那套时钟推流）。差出来的部分以前
+只有一个去处：堆到队列上限、被 `pollFirst()` 丢掉一块。于是队列永远满、延迟永远等于
+队列上限，还每隔一会儿「咔」一下。
+
+**把队列做小是错的**：Wi-Fi 一突发还是溢出，卡顿立刻回来。真正的解法是让它**自己排出去**。
+
+### 128.2 自适应排水：多出来的用一点点变速播掉
+
+```kotlin
+private fun tuneTempo(now: Long) {
+    val ms = queuedMs()
+    if (ms > LATENCY_HARD_MS) { …硬丢到目标… ; return }        // 兜底
+    val want = when {
+        ms > TARGET_MS + 500 -> 1.10f
+        ms > TARGET_MS + 250 -> 1.06f
+        ms > TARGET_MS + 100 -> 1.03f
+        ms < TARGET_MS - 20  -> 1.00f
+        else -> tempo                                            // 回差，别在阈值上反复切
+    }
+    tk.playbackParams = PlaybackParams().setSpeed(want)          // Sonic，不变调
+}
+```
+
+三点说明：
+
+1. **走 `AudioTrack.setPlaybackParams`**（Sonic 时间伸缩，**不变调**）。3%~10% 的加速
+   人耳基本听不出，但它每秒能多吃掉 3%~10% 的输入 —— 对端快的那 5% 正好被吃掉，
+   延迟会从 2.9 秒慢慢滑回 200ms 附近然后停住，不再堆积。
+2. **只在「队列深了」时加速，浅了回原速**，目标附近留 20ms 回差。所以正常状态下
+   它就是 1.00x，音高、节奏都不受影响。
+3. **有个兜底**：超过 `LATENCY_HARD_MS = 2500` 就硬丢回目标。因为个别 ROM 不支持
+   变速（`tempoBroken` 置位后不再尝试），那时候至少不能让延迟无限涨。
+
+队列深度要能算成时间，所以加了 `queuedBytes` 记账（入队加、出队减、丢块减、`queue.clear()`
+清零），`queuedMs() = queuedBytes / (rate × bytesPerFrame)`。
+
+### 128.3 顺手把声卡缓冲调回来
+
+第 126 章为了让「写线程被打断一下」不欠载，把设备缓冲从 2×min 提到 3×min。那是
+**实打实的 120ms 延迟**，再加上队列目标深度就变成「明显慢半拍」。现在队列那边有自适应
+排水兜着，欠载余量交回给队列：
+
+```
+设备缓冲   3 × min (≈360ms) → 2 × min (≈240ms)
+目标深度   —                → 200ms
+```
+
+总延迟从「360 + 2900」压到「240 + 200 ≈ 440ms」，这才是能对上口型的水准。
+
+### 128.4 日志面板：停止记录
+
+> 「日志记录页面没有停止记录的按钮。」
+
+第 127 章把记录改成默认常开后，面板上就没有闸了。加一颗按钮（`panelButton`，
+标题随状态在「停止记录 / 开始记录」之间切换）：
+
+```kotlin
+AppLog.setRecord(!AppLog.recording())
+(v as Button).text = if (AppLog.recording()) "停止记录" else "开始记录"
+```
+
+`AppLog.recording()` 是新加的一行 getter。**注意它和调试开关无关**：这颗按钮只控制
+记录闸门，调试开关仍然只管界面显示多少东西。每次打开面板都会按当前状态重设一次文字
+（在 `showLog()` 里），所以关掉再打开不会显示错。
+
+### 128.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **416 通过 / 0 失败** |
+| dex 抽查 | `停止记录` / `开始记录` 各 2 处、`Playback tempo ` / `Queued audio was ` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='130' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机要看的：
+
+1. **延迟应该明显变小**：连上后第一分钟可能还有一点（队列在排），之后稳定在 400ms 上下。
+   `AUD` 行会出现 `Playback tempo 1.0x -> 1.03x (queued 3xx ms …)`，几分钟后可能回落到 1.0x。
+2. `dropped` 应该**基本不涨**了；涨也只在对端突发时涨一点。
+3. 日志面板那颗按钮点一下变成「开始记录」、面板停止增长；再点回来继续记。
+
+---
+
+## 第 129 章 播报卡顿：三条独立的毛病叠在一起
+
+### 129.1 现场
+
+17:29~17:30 的日志里，播报（TTS → 混进主轨）这一段是这样的：
+
+```
+17:30:14.584  Navigation audio format 16000Hz 1ch 16bit -> resampled to 48000x2 and mixed
+17:30:17.894  TTS block could not be decrypted but its level does not look like ciphertext
+              (rms 12195): playing it as plaintext PCM instead of leaving a gap
+17:30:24.377  W TTS block looks encrypted and cannot be decrypted (1040B, rms 18471), dropped
+17:30:24.431  W … rms 18263, dropped
+17:30:24.446  W … rms 18431, dropped
+   …（连续 8 块，共 256ms）
+17:30:24.684  Nav probe: … dropped 0B | mixed 733KB
+```
+
+再往上看一行很关键：
+
+```
+17:29:26.792  AudioTrack opened: 44100Hz 2ch 16bit
+```
+
+主轨是 **44100Hz**，而播报统一搬成 **48000Hz** 再混进去。
+
+### 129.2 三个毛病，各解释一段听感
+
+| # | 毛病 | 听感 |
+|---|---|---|
+| 1 | `rms >= 16000` 就当密文丢掉 | 一次丢 8 块 = **256ms 静音**，句子中间「断一下」 |
+| 2 | 主轨在播报期间还在变速（`tempo 1.06~1.10x`） | 播报被多消费 6~10%，队列见底 → **句子被挖出一道道洞** |
+| 3 | 48000→44100 每块各自重采样，相位每块归零 | 每秒四十几次、每次最多一个采样（22µs）的跳变 → **细碎沙沙 + 一顿一顿** |
+
+**第 1 条**最冤：那 8 块的 rms 是 18471 → 18263 → 18431 → 17946 → 17934 → 17598 → 17105 → 16256，
+**一路跟着语音包络往下走** —— 这是人声，不是密文。真密文的 rms 稳定在 18918 附近（均匀分布的标准差），
+不会跟着句子起伏。
+
+**第 2 条**是第 128 章引入变速排水时没想到的：播报是混在音乐那条轨里的，
+而播报数据由对端**按实时**送来（16k 单声道每 32ms 一块）。主轨用 1.1 倍速往外写，
+播报就被多消费 10%，几秒内队列见底 —— 每见底一次就是一次「取不到数据」的空洞。
+
+**第 3 条**只有在主轨 ≠ 48000 时才出现，而这台设备恰好是 44100。
+
+### 129.3 改法
+
+**① 判据换成「相不相关」**（`PcmProbe.noiseLike`）：
+
+```
+人声 / 音乐   相邻样本几乎连续   E|s[n]-s[n-1]| / rms ≈ 0.1 ~ 0.4
+白噪声 / 密文 相邻样本互不相关   ≈ 1.1
+```
+
+阈值 0.9。很响的播报块（rms 18471）过了这个判据 → **照播**；真密文仍是噪声 → 丢掉。
+日志变成 `TTS block is uncorrelated noise (…)` 和 `… but it is not noise (adjacent samples are still correlated; rms …)`。
+
+**② 播报期间主轨一格都不许变速**（`NavMix.speaking()` + `CarlifeAudio.tuneTempo`）：
+
+```kotlin
+if (navMix?.speaking() == true) {
+    if (tempo != 1f) { tk.playbackParams = PlaybackParams().setSpeed(1f); tempo = 1f }
+    return
+}
+```
+
+`speaking()` = `queued > 0 || level > 0.001`，把句间停顿也算进去（那时音乐还在让路）。
+音乐那点延迟晚几秒再追不吃亏；播报被吃掉 10% 就是听得见的洞。
+
+**③ 重采样带相位延续**（`NavMix.pull`）：
+
+```
+之前  每块：Resample.convert(块, 48000 → 44100)    相位每块从 0 开始
+现在  每块：按 rsPos + j*step 插值，块尾把小数位留给下一块
+```
+
+只有「数据不够这一块」的情况（播报刚起头、或被对端断了一下）才退回从 0 相位重来 ——
+那一段本来就听不出连续性。
+
+### 129.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **424 通过 / 0 失败**（新增 8 条：`noiseLike` 六条、44.1k 混音两条） |
+| 新增用例 | 很响的正弦不算噪声（且 rms 确实 >16000，旧判据会丢它）/ 随机字节判成噪声 / 全 0 不算 / 太短保守判否 / 空指针不抛 / 44.1k 主轨每块都混进去 / 队列不被越吃越多 |
+| `aapt2 dump badging` | `versionCode='131' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：播报应该**连续的、一句说完**，不再一顿一顿；`AUD` 行里出现
+`Playback tempo 1.0x -> 1.0x` 这种情况不会再有，而是 `… -> 1.0x: a navigation prompt is being mixed`；
+`Nav probe` 里的 `dropped` 应该基本不涨。
+
+---
+
+## 第 130 章 播报还是卡：病根是「一空就把音乐放开」+ 队列贴着 0 起播
+
+### 130.1 上一版的对照实验结论
+
+第 129 章改了三处（噪声判据、播报期禁变速、重采样相位）。这一版日志把三处的效果分得很清楚：
+
+```
+17:48:18.751  AudioTrack opened: 48000Hz 2ch        ← 这次主轨就是 48k，相位那条没参与
+17:48:31.833  Nav probe: 1 blocks … pending 0B      ← 起播时队列是空的
+17:48:34.463  TTS block is uncorrelated noise (rms 18853)   ← 新判据生效，但丢的确实是密文
+17:48:36.838  Nav probe: … pending 30720B | mixed 190KB
+17:48:43.915  Nav probe: … pending 0B  | mixed 190KB   ← 5 秒里 mixed 一点没涨
+```
+
+两条结论：
+
+1. **噪声判据是对的**：被判掉的那些块 `rms 18853 / 18196 / 18503…` 且高度不相关，确实是解不开的密文。
+   但它们只是每句 6 块左右，解释不了「一直卡」。
+2. **主轨 48k、也没有变速**，所以第 129 章的另外两条这次都没参与 —— 病在别处。
+
+### 130.2 病根：队列贴着 0，一空就把让路放开
+
+对端按 **32ms 一块**送播报（`interval about 32ms`），而我们**来一块就播**：队列深度常年是 0。
+主轨一块只有 20ms，所以「这块取完、下一块还没到」是每一块的常态。
+
+而 `mixInto` 开头是这样的：
+
+```kotlin
+if (queued <= 0) {
+    return release(dst, dstRate, dstCh, frame)   // ← 队列一空就把音乐放回去
+}
+```
+
+`release()` 按 `RELEASE_MS = 250ms` 把让路收回去。于是每一块播报的间隙里：
+
+```
+音乐 0.30 倍（让路） → 间隙里 release 掉一截 → 下一块再花 6ms 淡回来 → 又让路 …
+```
+
+幅度每几十毫秒起伏一次，这就是「播报一顿一顿」。**它是老毛病**，第 129 章那三条只是没治到它。
+
+### 130.3 改法两条
+
+**① 短暂没数据 ≠ 播报结束**（`NavMix.mixInto`）
+
+```kotlin
+if (queued <= 0) {
+    if (level <= 0) return 0
+    silentFrames += dstFrames
+    if (silentFrames > holdFrames(dstRate)) return release(...)   // 真的 600ms 没数据才放
+    applyGain(dst, 0, dstFrames, frame, dstCh, level)             // 否则保持让路
+    return 0
+}
+```
+
+和「句间停顿」共用一条路：连续 `HOLD_MS = 600ms` 没有新数据才算说完。
+
+**② 起播前先攒 64ms**（`NavMix.setPrefillMs`）
+
+```kotlin
+if (level <= 0 && queued < prefillBytes) return 0
+```
+
+对端送得和播得一样快（32ms/32ms），贴 0 起播就注定每块都见底。攒两块的余量再开口，
+这点余量在稳态里会一直留着，挡掉网络抖动。代价是播报晚 64ms 出声。
+
+> 这两条合起来的意思：**让路要稳、起播要有余量**。播报本身是「实时送来的一段流」，
+> 我们按块取用，缓冲和迟滞就是它唯一的减震器。
+
+### 130.4 顺带修掉的一个回归
+
+第 129 章的噪声判据写成了 `PcmProbe.noiseLike(body, …)` —— 判的是**信封**（密文），
+而不是准备播出去的 `data`。解密成功时 body 仍是密文，「是不是噪声」必然为真，
+那些响度稍高的正常播报块就会被成批误杀。改成 `noiseLike(data, data.size)`。
+
+### 130.5 通话挂断后音乐卡顿（用户同批反馈）
+
+> 「通话挂断之后音乐又开始卡顿了，去掉音频处理前的版本明明已经修好了。」
+
+通话那套逻辑（`modeTick` 120ms、`CALL_GHOST_MS`、400ms 静默、看门狗）都在。真正的差异在
+**设备缓冲**：第 128 章为降延迟把它从 3×min 退回 2×min —— 而当初改 3×min 正是为了
+「写线程被打断一下」的欠载。刚重建的轨（挂断后那条）恰恰是最容易被卡住的时刻。
+
+三处改动：
+
+| 改动 | 作用 |
+|---|---|
+| 通话结束后 15 秒内新建的轨，缓冲按 `3×min` | 那一段写线程最忙（重建 + 解码追时间轴），先给它余量 |
+| 新建的轨 3 秒内不参与变速排水（`tempoFreezeUntil`） | 预热期动 `setPlaybackParams` 等于在 Sonic 还没跑起来时重配一次，听感就是「一顿一顿」 |
+| 真观测到 `getUnderrunCount()` 增长 → `bufMul` 永久提到 3 | 见过就加深，不靠猜；日志 `The device ran dry N time(s): raising the output buffer…` |
+
+### 130.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 123 classes，OK |
+| `build-test.sh` | **428 通过 / 0 失败**（新增 4 条：短空保持让路、超过 HOLD 才放、起播前只到一块不开口、攒够才开口） |
+| dex 抽查 | `raising the output buffer` / `is uncorrelated noise` / `a navigation prompt is being mixed` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='132' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：
+
+1. 播报应该**一句说完**，不再一顿一顿；`Nav probe` 里 `pending` 不该再见到底部反复归零。
+2. 通话挂断后音乐应该直接连续播放；日志里若出现 `The device ran dry …`，说明这台设备确实偶发欠载，
+   缓冲会在下一条轨自动加深（之后不该再出现）。
+
+---
+
+## 第 131 章 三个真问题：播报音质、一闪而过的通话、换格式时被切掉的播报
+
+### 131.1 现场（这一份日志同时含 44.1k 与 48k）
+
+```
+18:06:14.560  AudioTrack opened: 44100Hz 2ch, buffer 42432B (min 21216B)   ← 2×min
+18:07:01.476  Playback tempo 1.0x -> 1.03x (queued 301ms)
+18:07:02.276  W The device ran dry 1 time(s): raising the output buffer to 3x …
+18:07:06.044  Nav probe: … pending 9748B | dropped 13KB | mixed 3.7MB
+18:08:20.094  Nav probe: … pending 73728B | dropped 109KB                    ← 队列顶满，切掉 0.57s 播报
+18:08:20.489  Audio format 48000Hz 2ch
+18:08:20.559  AudioTrack opened: 48000Hz 2ch, buffer 69192B (min 23064B)     ← 3×min，上一章的加深生效了
+18:09:01.579  I Output looks slow in this window (the head advanced only 61% of real time)
+18:09:01.717  I Call flicker (1361ms, now NORMAL): the output was left alone
+```
+
+三条线，正好对上用户的三个主诉。
+
+### 131.2 播报音质差：每 32ms 把时间轴掰正一次
+
+用户的原话很关键：**「APP 里面把导航媒体统一调节后导航声音正常，分开后由车联小屏处理音质就差很多。」**
+也就是说 16k 的播报源本身是有救的，是我们的处理把它做坏了。
+
+`NavAudio.feed()` 里是这么转的：
+
+```kotlin
+Resample.convert(pcm, rate, channels, 48000, 2)      // 每块各转各的
+```
+
+播报按 32ms 一块送来，每块都从**相位 0** 开始插值。3 倍升采样下每块的最后一个输入帧
+和下一块的第一个输入帧之间，时间轴被「掰正」一次 —— 每秒 31 次，每次差不超过一个采样
+（16k 下 62µs）。**周期性**的相位跳变听起来就是一层细碎的沙沙 + 发闷，不是噪声也不是破音，
+很难描述，用户就说「音质差很多」。
+
+改法：新增 `Resample.Stream` —— **有状态的**流式重采样。
+
+```
+内部保留：交织的输入样本缓冲 + 小数读位置 pos + 最后 3 帧历史
+每次 convert：把新块接在缓冲后面，从 pos 继续往后取，取完把已消费的裁掉、pos 扣掉对应整数
+插值：Catmull-Rom 三次（用前后各一个采样定斜率）
+```
+
+线性插值在 3 倍升采样时高频掉得厉害、还会留下镜像；Catmull-Rom 便宜得多又明显好一档。
+自测直接把「分块转」和「一次性转」对比：**帧数一致、逐点最大差 0** —— 说明分块已经和
+「整段一次转完」等价。
+
+### 131.3 通话「一闪而过」之后音乐卡：策略不解除
+
+日志里没有真正的通话，只有一段 1361ms 的 `Call flicker`。用户说的「挂断后卡顿」就是它：
+
+```
+18:09:01.579  Output looks slow in this window (the head advanced only 61% of real time)
+18:09:01.717  Call flicker (1361ms, now NORMAL): the output was left alone
+```
+
+系统的通话策略把这条媒体流按住（**只按 61% 的速率放**），而「闪一下又回 NORMAL」**不会**
+把那个策略解掉 —— 这正是 `CALL_GHOST_MS` 那个「别一看见就拆轨」的设计带来的副作用：
+我们没拆轨，于是这条被按住的轨就一直慢下去，队列越积越多，最后只能丢块（卡顿）。
+
+改法：记下 `lastCallModeAt`（**抖动也算**），只要最近 15 秒里系统说过「在通话」，
+看门狗看到播放头跟不上就**立刻重建**，不再等第二个窗口、也不看冷却时间：
+
+```kotlin
+val postCall = lastCallModeAt != 0L && now - lastCallModeAt < 15000
+if (!postCall && ++slowWindows < 2) { …再等一个窗口… }
+if (!postCall && now - lastHealthRebuildAt < HEALTH_COOLDOWN_MS) return
+```
+
+「等第二个窗口」这条去抖是为「写线程偶尔被打断」准备的，而通话策略是**持续**的按住，
+等下去只会多卡 2 秒。
+
+### 131.4 换格式时把播报整段切掉
+
+```
+18:08:20.094  Nav probe: … pending 73728B | dropped 109KB
+```
+
+`pending 73728B` 正好顶在 `CAP_BYTES`（400ms）上。主轨从 44.1k 换成 48k 那一下混音停了
+一秒左右，播报还在按 32ms 一块进来，400ms 的容量立刻爆掉，**丢掉最旧的 109KB ≈ 0.57 秒播报**。
+
+队列上限抬到 **1200ms**。瞬时停顿能兜住；真要是长时间不混音，丢的也是整整一大段，
+不会像 400ms 那样「每满一次就切掉一截」。
+
+### 131.5 关于「车联小屏混合后再播报」
+
+本来就是这个结构：播报解出来后在应用层混进主轨（避免系统多一条流引起的路由/音量策略问题）。
+真正的问题不在「谁来混」，而在**混之前那次重采样**——见 131.2。修好之后，
+播报走的是「16k 源 → 连续相位 Catmull-Rom 升到 48k → 与音乐 duck 混音」，
+音质应该和手机自己混的接近了。
+
+### 131.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**（新增 `Resample$Stream`） |
+| `build-test.sh` | **432 通过 / 0 失败**（新增 4 条：分块与一次性帧数一致、×3、波形逐点一致、跨块无台阶） |
+| dex 抽查 | `Resample$Stream` 被 R8 改名属正常；`Call flicker` 仍在 |
+| `aapt2 dump badging` | `versionCode='133' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上要听的：
+
+1. 播报的**音质**：不该再有那层沙沙/发闷；和手机自己混的差距应该很小了。
+2. 通话一闪而过之后，音乐应在 2~3 秒内恢复连续（日志会出现
+   `Post-call output still cannot keep up … building the AudioTrack again`）。
+3. 主轨换格式那一下，播报不该出现「少了一整句」。
+
+---
+
+## 第 132 章 组件不肯收尾就由我们收；秒挂断的通话把流按住了
+
+### 132.1 「组件未正确断开，之后连不上」——能处理，但只能到这一步
+
+现场（18:51 那次）：
+
+```
+18:51:53.987  Connecting CarLife+ -> 127.0.0.1 (round 1)
+18:51:55.392  Nothing listens on 7240 yet: Car+ has not started its CarLife service …
+18:51:58.900  Round 1: nothing answers on the CarLife ports (attempt 8) — opening Car+
+18:52:00.303  CMD port not up yet, still waiting (attempt 10)
+18:52:04.359  Nothing listens on 7240 yet …
+```
+
+也就是：上一轮我们半关、等对端 EOF，它不回（`peer EOF 0/7`），于是它自己认为「还连着」，
+不再重新监听那七个端口。之后无论怎么重连都等不到人。
+
+**这属于谁的责任**：会话收尾一半是我们的（半关 + 等 EOF 那套我们做完了），另一半是
+组件的 —— 端口是它 bind 的、状态机是它的来收。我们改不动它的代码，但**可以把它杀掉**：
+`ActivityManager.killBackgroundProcesses("com.oplus.ocar")` 是**普通权限**
+（`KILL_BACKGROUND_PROCESSES`），只能杀后台进程 —— 调用时它正好在后台。杀完下一轮
+`launch()` 拉起的就是一个干净进程，会重新走「建七通道」。
+
+三处接上：
+
+| 位置 | 触发 | 动作 |
+|---|---|---|
+| `CarlifePlusLink.disconnect()` | 半关之后 `EOF < half` | 记一条 warn，然后强杀 |
+| `DbgActivity.onNeedCarPlus()` | 第 25 次还没人监听（约 20 秒） | 强杀，再拉起 |
+| `CarPlusLauncher.attach()` | 应用启动 | 存一份 application context（强杀不需要界面） |
+
+这是应用能对别的 App 做的极限；再往下要 root。**如果强杀之后它还起不来**，那就只能是
+组件自身坏了（或者用户在 Car+ 里手动点过「断开」需要重新进界面），日志里会有
+`Killed the Car+ background process (…)` 一行可以确认到底有没有执行。
+
+### 132.2 秒挂断之后卡顿：通话策略不随 NORMAL 解除
+
+18:53:57 那次通话只持续了 1.8 秒：
+
+```
+18:53:57.513 W Audio mode changed: IN_CALL
+18:53:57.636 W Audio mode changed: NORMAL
+18:53:57.765 I Call flicker (1865ms, now NORMAL): the output was left alone
+18:53:59.630 W Post-call output still cannot keep up (it only consumed 37% of real time, dropped 124 blocks)
+18:54:01.647 W Post-call output still cannot keep up (it only consumed 25% of real time)
+18:54:03.850 W The output cannot keep up (it only consumed 1% of real time): rebuilding
+```
+
+「久一点挂断就正常」是因为长通话走 `enterCall`/`leaveCall` 那条路，**轨被重建了**；
+而秒挂断落在 `CALL_GHOST_MS` 窗口里，我们只打了个 `Call flicker`、轨留着 ——
+那条轨已经被系统按到 37%/25%/1%，留着就是一直卡。
+
+四处改：
+
+1. **通话可能还在进行时不重建**（`callPendingAt != 0` 直接返回）—— 幽灵窗口里输出变慢是
+   正常的，重建等于白拆一条，只会多一次空白。
+2. **通话擦过的窗口用 1 秒观察窗**（正常是 2 秒）：策略是持续的按住，早点看出来。
+3. **重建梯度拉长**：`400 → 2400 → 4400ms`，最多 4 次。系统的策略要过几秒才解除，
+   连着重建只会多几次空白。
+4. **抖动时先把路由和音量重钉一遍**（`reassertOutput`）：通话那一小会儿系统可能已经把
+   这条流挪到听筒或一条没有输出的通路上 —— 播放头照走、没人听得见。这一步没有间隙，
+   能救的情况就不用拆轨。
+
+### 132.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 124 classes，OK |
+| `build-test.sh` | **432 通过 / 0 失败**（`CarPlusLauncher` 加进自测编译清单 —— 链路里调它了） |
+| 权限 | 清单里多了 `KILL_BACKGROUND_PROCESSES`（普通权限，安装即授予） |
+| `aapt2 dump badging` | `versionCode='134' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上：
+
+1. 「退出 / 断开」之后立刻再连：应该能自己起来（日志里 `Killed the Car+ background process`）。
+2. 打一下秒挂断（响一声就挂）：音乐应在 1~3 秒内恢复连续，日志会看到
+   `Post-call output still cannot keep up … going quiet for 2400ms`。
+
+---
+
+## 第 133 章 通话期间写线程被 write() 卡死 —— 那套 120ms 轮询根本没跑
+
+### 133.1 现场
+
+19:29 那次通话，日志把因果摆得很直：
+
+```
+19:29:07.357  Audio mode changed: IN_CALL
+19:29:07.357  Audio mode says in call: holding the output for 1200ms before tearing it down
+19:29:08.523  Audio health: … | mode IN_CALL | nav mixed 332KB        ← 写线程还在跑
+19:29:09.638  Audio mode changed: NORMAL
+19:29:10.094  Call flicker (2954ms, now NORMAL)                        ← 2.9 秒了还没 enterCall！
+19:29:10.194  W Queued audio was 3072ms behind the picture: dropped 135 blocks
+19:29:12.444  W Post-call output still cannot keep up (33%) … attempt 2 of 4
+19:29:14.869  W Post-call output still cannot keep up (1%)  … attempt 3 of 4
+```
+
+两处矛盾一眼可见：
+
+1. **明明按住 1200ms 就该 `enterCall` 拆轨，实际等了 2954ms 还在 `Call flicker`。**
+2. **通话这 2.9 秒里队列堆到 3072ms 上限**，于是挂断瞬间丢掉 135 块 = 近 3 秒的旧音频。
+
+### 133.2 原因：`write()` 阻塞，`modeTick` 一次都没跑到
+
+`modeTick()` 挂在音频写线程的主循环里。而通话期间**系统会把这条媒体流暂停**：
+`AudioTrack.write()` 是阻塞模式，缓冲填满之后它就一直卡在那儿不动 —— 主循环整段停住，
+`modeTick` 自然一次也没跑到。
+
+于是这一整套保护全部失效：
+
+```
+setCallPendingAt ← 最后一次成功轮询（07.357）
+… write() 卡住 2.9 秒，中间没有任何 modeTick …
+mode 回到 NORMAL → 循环恢复 → 只看到「已经恢复」，于是判定成 flicker
+```
+
+同一段时间里 `feed()`（链路线程）还在按实时把 PCM 塞进队列 —— 没人取，3 秒就顶到上限。
+挂断后一口气丢掉 135 块，用户听到的是「卡一下 + 跳了一大段」。
+
+### 133.3 改法：观察放到独立线程，收拾留给写线程
+
+**① 独立观察线程**（`cldbg-callwatch`，`MODE_POLL_MS = 120ms`）：
+
+```kotlin
+while (running) {
+    if (isCallMode(am.mode)) callSeenAt = System.currentTimeMillis()
+    Thread.sleep(MODE_POLL_MS)
+}
+```
+
+它**只记时间戳**、不碰轨道、不碰队列 —— 和声卡无关，所以永远不会被 `write()` 卡住。
+
+**② 通话期间不入队**（`feed()`）：
+
+```kotlin
+if (callNowFresh(now)) { bytesIn += …; lastPcmAt = now; callSkipped++; return }
+```
+
+`callNowFresh` = 观察线程在 400ms 内看到过通话。这样队列在通话期间保持空的，
+挂断时没有可丢的东西。
+
+**③ 写线程解阻塞后自己收拾**：
+
+```kotlin
+if (callSeenAt != 0L && now - callSeenAt < 6000 && queuedMs() > 1200) {
+    abandonForCall(now, "the queue had grown to …ms")
+}
+```
+
+`abandonForCall()` = 清队列 + 还轨 + 静默 400ms + 重建。**与其排掉几秒旧音频，
+不如换一条干净的轨** —— 旧音频本来就已经过期了。
+
+写线程里的 `modeTick` 保留（它能跑到的时候还是它做主），两者关系是：
+观察线程保证「知不知道」，写线程保证「动不了手时也别把状态弄坏」。
+
+### 133.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 124 classes，OK |
+| `build-test.sh` | **432 通过 / 0 失败**（这一章只动通话/入队时序，判据没碰） |
+| dex 抽查 | `while the writer was blocked` / `cldbg-callwatch` / `draining that backlog` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='135' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上打完电话挂断，日志应该是这两行之一（而不是 `dropped 135 blocks`）：
+
+```
+W/AUD: A call came and went while the writer was blocked (the queue had grown to …ms):
+       dropped N queued blocks and handed the AudioTrack back, staying silent for 400ms …
+```
+
+之后如果输出真被按住，还是会有 `Post-call output still cannot keep up … attempt 2 of 4`，
+但**队列里不再积累 3 秒的旧音频**，所以即使重建也只是「空一下」，不会「跳一大段」。
+
+---
+
+## 第 134 章 挂断后十几秒没声音：静默期形同虚设 + 轨被系统暂停后没人再 play()
+
+### 134.1 现场
+
+20:11 那次，通话只有 600ms，之后是**二十秒的无声**：
+
+```
+20:11:09.457  A call came and went while the writer was blocked (the queue had grown to 2048ms):
+              dropped 96 queued blocks … staying silent for 400ms before opening a fresh one
+20:11:09.541  AudioTrack opened: 48000Hz …                     ← 声明「静默 400ms」，31ms 后就建了
+20:11:10.351  Pre-filled 22KB (~120ms) before starting
+20:11:10.275  Audio health: … | device 454656 frames | **stopped** | system thinks music is playing no
+20:11:10.457  Post-call … consumed 15% … going quiet for 2400ms        → 31ms 后又是一条新轨
+20:11:12.869  Post-call … consumed 0%  … going quiet for 4400ms        → 立即又建
+20:11:17.300  Post-call … consumed 0%  … going quiet for 6400ms        → 立即又建
+20:11:23.706  The output cannot keep up (0%) … rebuilding
+20:11:28.725  Audio health: … device 694656 frames | **playing**      ← 终于有声了
+```
+
+用户的原话最准：**「媒体正常播放，但没有声音，很长一段媒体错过了。」** 播放头一直冻在
+454656 / 462336，`playState = stopped` —— 数据在写、轨没在播。
+
+### 134.2 两个错叠在一起
+
+**① 静默期没有生效。** `leaveCall`/`abandonForCall` 说「安静 400/2400/4400ms 再建轨」，
+但主循环里**建轨那一步排在静默判断之前**：
+
+```
+if (needBuild && pcm != null) { releaseTrack(); open() }     ← 先建
+val nowLoop = …
+if (inCall || settle || …) { continue }                       ← 后判断静默
+```
+
+队列里还有一块 PCM，所以每轮都「立刻重建」。日志里三次 `going quiet for Nms` 之后
+31ms 就出现新的 `AudioTrack opened` 就是证据。结果是**在系统还没松手的那段时间里连着建了
+三条轨**，每条都被按到 0%，然后我们判它坏、再建，一路空转。
+
+**② 轨被系统暂停之后没人再 `play()`。** 通话期间系统会把这条媒体流暂停。我们自己
+`play()` 过一次之后就假定它一直在播 —— 但 `playState` 已经变回 `stopped`，
+而 `write()` 照样返回成功（写进缓冲而已），所以从数据侧完全看不出问题。
+真正的信号只有两个：`playState` 和播放头。
+
+### 134.3 改法
+
+**① 建轨挪到静默期之后**：
+
+```kotlin
+modeTick(now); headTick(now)
+if (inCall || callNowFresh(now) || now < settleUntil) { skip; continue }   // 先等
+…abandon 检查…
+if (needBuild && pcm != null) { rebuild = false; releaseTrack(); open() }  // 再建
+```
+
+静默期这才真的存在：系统松手之前一条轨都不建，也就不会白拆三条。
+
+**② 轨没在播就补一次 `play()`**（`outputHealthTick`）：
+
+```kotlin
+if (tk != null && started && tk.playState != AudioTrack.PLAYSTATE_PLAYING) {
+    tk.play()          // 对已经播着的轨是空操作，对停住的轨就是救它一把
+}
+```
+
+日志锚点（只打一次）：
+
+```
+W/AUD: The AudioTrack was not playing any more (state 1) although we are writing to it:
+       asked it to play again - after a call the system pauses our stream and nothing else
+       un-pauses it
+```
+
+**③ 重建梯度改成等系统松手**：`400 → 5400 → 10400 → 15400ms`（`CALL_SETTLE_STEP = 5000`）。
+现场是**14 秒**之后系统才松手，之前每 2~4 秒重建一次等于白折腾，还多几次空白。
+
+### 134.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → 124 classes，OK |
+| `build-test.sh` | **432 通过 / 0 失败** |
+| dex 抽查 | `was not playing any more` / `asked it to play again` 各 1 处 |
+| `aapt2 dump badging` | `versionCode='136' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机上挂断电话后：`Audio health` 里应该在几秒内出现 `playing`，并且能看到
+`device N frames` 持续增长。如果出现 `was not playing any more … asked it to play again`
+而声音随之上来，就说明抓到的正是「系统把流暂停了、没人恢复」这一条。
+
+---
+
+## 第 135 章 不是「挂断后没声音」，是「切后台回来空转了 18 秒」——递增静默把自己喂成了死循环
+
+### 135.1 现场：同一份日志里，真通话没问题，切后台却塌了
+
+V136 装上去之后用户回「还是不行」，附 20:38~20:40 的日志。先把它拆成两段看：
+
+```
+（A）切后台再回来，根本没有电话
+20:38:18.532  Surface is gone: decoder shut down
+20:38:19.485  Cast page has no valid Surface after 9764ms, rebuilding it (#1)
+20:38:19.637  Audio mode changed: IN_CALL
+20:38:19.987  Audio mode changed: NORMAL
+20:38:20.083  Call flicker (1322ms, now NORMAL): the output was left alone
+20:38:20.158  Playback tempo 1.0x -> 1.1x (queued 1109ms)
+20:38:20.791  The device ran dry 1 time(s): raising the output buffer to 3x ...
+20:38:20.791  Post-call output still cannot keep up (it only consumed 62% of real time):
+              going quiet for 5400ms and building the AudioTrack again (attempt 2 of 4)
+20:38:26.314  AudioTrack opened ... | Pre-filled 33KB (~180ms)
+20:38:26.315  Post-call output still cannot keep up (it only consumed 1% of real time):
+              going quiet for 10400ms ... (attempt 3 of 4)
+20:38:36.717  Output looks slow in this window (the head advanced only 0%)
+20:38:41.757  Audio health: ... playing | device 553984 frames ... ← 到这儿才恢复
+
+（B）真的打了一通电话
+20:39:54.711  IN_CALL → 20:39:55.091 Call started（丢 71 块、还轨）
+20:39:57.305  Call ended: staying silent for 400ms
+20:39:57.586  新轨建好 → 20:39:58 起 playing、device frames 持续增长 ← 3 秒恢复，正常
+```
+
+**上一版要修的那条（真通话挂断后十几秒没声音）其实已经好了**：(B) 里 `playState` 补 `play()`、
+静默期之后再建轨都生效了。用户说「还是不行」指的是 (A)：切到别的 APP 再回来，
+声音要等 **18 秒**才回来，中间两段纯静默 5.4 秒 + 10.4 秒。
+
+### 135.2 四个错叠成一条链
+
+**① 一闪而过的 IN_CALL 被当成「真通话之后」整整 15 秒。**
+`modeTick` 的 flicker 分支明明写了「轨留着、只重钉路由」，却顺手把 `lastCallModeAt = now`；
+而健康检查的 `postCall` 判据就是 `now - lastCallModeAt < 15000`。
+于是 1322ms 的闪烁把这个设备塞进了「通话后特殊待遇」：1 秒窗口、不等第二个窗口、允许递增静默。
+更险的是 `CALL_GHOST_MS = 1200`，这次只差 122ms 就会直接 `enterCall()` 把整条轨拆掉。
+
+**② 播放头采样窗口跨过了「拆轨 + 静默 + 建轨」，必然算出 0%。**
+`headFrames()` 靠 `headBase` 做成单调递增：旧轨走过 N 帧，`releaseTrack()` 把 N 累加进基数，
+新轨从 0 开始 —— 所以**换轨那一刻 `dHead` 恒等于 0**。
+而写线程在静默期里是 `continue`，`outputHealthTick()` 那几行根本没跑到，`healthAt` 停在静默之前。
+静默一结束、轨刚建好，第一个 tick 面对的就是一个 5.4 秒长、横跨两条轨的窗口：
+
+```
+dHead ≈ 0, winSec ≈ 5.4  →  headSec = 0  →  "consumed 1%"
+```
+
+这个窗口测的不是任何一条轨，它测的是我们自己的静默期。
+
+**③ 递增静默把假阳性变成自我实现的死循环。**
+`CALL_SETTLE_MS + CALL_SETTLE_STEP * attempt`（第 134 章为「等系统松手」加的）：
+第一次 5400ms → 测出 1% → 第二次 10400ms → 测出 0% → 还要 15400ms。
+越跟不上就静默越久，静默越久测出来的百分比越低。**「跟不上」是静默本身造出来的。**
+上一章那条「14 秒后系统才松手」的经验只在真通话里成立；被 flicker 借走之后，
+它变成「一次误判 = 十几秒没声音」。
+
+**④ 欠载窗口被当成「轨被系统按住」。**
+20:38:20.791 同一秒里既有 `The device ran dry 1 time(s)` 又有 `consumed 62%`。
+切回来要重建 Surface、重建解码器，写线程被抢 CPU 喂慢了 → 声卡吃空 → 播放头自然走不满。
+**欠载恰恰证明系统没在压这条流**；拿它当「轨坏了」去拆，等于扔掉一条还在正常工作的轨。
+
+### 135.3 改法（全在 `CarlifeAudio.kt`）
+
+| # | 改动 | 理由 |
+|---|---|---|
+| 1 | 新增 `trackGen`，`open()` / `releaseTrack()` 各 +1；`resetHealthWindow()` 记 `healthGen`，窗口跨轨就整段作废 | ② |
+| 2 | 静默期 `continue` 之前补 `resetHealthWindow(nowLoop)`；新轨预热期（`tempoFreezeUntil`）内不判健康 | ② |
+| 3 | 删掉 `CALL_SETTLE_STEP`：重试只等固定 400ms **立刻重建**，`CALL_SETTLE_RETRIES` 3→2，试够就留着轨、只打一条节流日志 | ③ |
+| 4 | 新增 `postCallAt`，**只由 `leaveCall()` / `abandonForCall()` 写**；健康窗口的 `postCall`、建轨的 3× 缓冲、`feed` 后的队列兜底全改看它，不再看 `lastCallModeAt` | ① |
+| 5 | 窗口里 `underrunCount` 涨过（`dUnder > 0`）就不判「慢」，只留一条 INFO；`CALL_GHOST_MS` 1200→1800ms | ④ / ① |
+
+关键代码：
+
+```kotlin
+// 采样窗口属于哪条轨？跨过换轨就作废
+if (healthGen != trackGen) { resetHealthWindow(now); return }
+...
+if (dUnder > 0) {
+    slowWindows = 0
+    AppLog.i("AUD", "This window looks slow but the device ran dry ... the track is fine")
+    return          // 我们没喂上，不是轨被按住
+}
+...
+// 通话后重试：等 400ms 就重建，绝不递增静默
+settleUntil = now + CALL_SETTLE_MS
+```
+
+一条设计原则记在这儿：**任何「越不行就等越久」的退避，都不能用在实时输出的恢复路径上** ——
+等待本身会被看门狗当成故障证据，于是指数级地把自己喂下去。实时链路宁可带病播，也不能静音等。
+
+### 135.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**，OK |
+| `build-test.sh` | **432 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='137' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机复现「切到别的 APP、停两三秒、切回来」，日志里应该**只剩**一行
+`Call flicker (...ms): the output was left alone`，加上可能的
+`This window looks slow but the device ran dry ... the track is fine`；
+**不该再出现** `Post-call output still cannot keep up`、`going quiet for 5400/10400ms`。
+如果还有 `Audio health` 连续多个窗口 `stopped`，下一步就是「检测到 stopped 直接重建轨、不再走健康窗口」。
+
+---
+
+## 第 136 章 帧率提示要等 21 秒；首页分辨率改完还显示「上次」
+
+### 136.1 「弹窗太慢了，体验很奇怪」
+
+V137 的判据是第 104 章定下的：预热 1.2 秒 + **观测满 20 秒** + 攒够 10 个「画面在动」的采样点，
+三者齐了才允许下结论。真卡的时候，用户得先滑**二十多秒**才等到提示 ——
+那时他早就滑完了，甚至已经切走了，弹窗和刚才那次卡顿对不上号，看着莫名其妙。
+
+放宽到 20 秒是为压误报（4 秒窗口里随手划两下就够证据，60 帧档起步那几拍会被判低）。
+但那是**用时间换准确**，方向选错了：真正该利用的是「**起步低只是开头一两拍，它会自己爬上去**」。
+
+### 136.2 改法：连续低才留证据，一冲高就清零
+
+新增 `FpsHint.quickVerdict(negotiated, lowSamples, lowActive)`：
+
+```
+   某个采样 > 30 帧        → 这条流能跑 60 帧档：lowSamples / lowActive 双双清零
+   否则                    → lowSamples++（其中画面在动的还算 lowActive 一个）
+   lowSamples ≥ 5 且 lowActive ≥ 4  → 立刻出结论（约 7 秒）
+   快判说「还早 / 动得不够」        → 退回 decision() 的 20 秒 + 10 个动画面（兜底）
+```
+
+为什么「连续」比「看够 20 秒」更准：
+
+| 情形 | 20 秒窗口 | 连续 5 秒 |
+|---|---|---|
+| 60 帧档起步低一两拍，随后冲上 55 | 靠 20 秒里那一处高帧率救回来 | 第 3 秒就清零，同样不报 |
+| 60 帧档对着静止画面（VFR 0~3 帧） | 靠 activeSamples 挡住 | 靠 `lowActive` 挡住（5 个里要 4 个在动） |
+| 真的只有 25 帧 | 21 秒后才说话 | **7 秒** |
+
+保留 20 秒那条路是有用的：它兜住「动一秒停一秒」——那种画面永远攒不出连续窗口，
+但用户确实每次滑动都在卡。两条路并行，快的那条先出结论，慢的那条只在快判攒不出来时生效。
+
+配套把预热期 `FPS_WARMUP_MS` 从 1.2 秒抬到 2 秒：判据改成「连续 5 秒」之后，起步那几拍
+不再由 20 秒的长窗口去吸收，只能靠预热先避开 —— 多等 0.8 秒（总共约 7 秒出声）换掉一次误报。
+
+日志里现在会标明这条提示是哪条路判出来的，下次有人问「为什么弹这么早」，一行就有答案：
+
+```
+I/DBG: Frame-rate hint: negotiated 30 fps (measured peak 28 fps over 6 active samples,
+       tier 30, quick scan: 5 samples in a row below 60 fps, 4 of them moving) - low, ...
+```
+
+### 136.3 首页「投屏画面」：改完档立刻显示，而不是「上次」
+
+同一个页面上，上面是「投屏画面」这个选择项，下面是它的结果行。原来的行为是：
+**没连上时**结果行固定读 `Prefs.lastCastW/H`（上一次实测的尺寸），还带「上次」后缀。
+于是用户把档从「缩放分辨率」改成「屏幕分辨率」，只要没连上，结果行一动不动 ——
+看上去就是「改了没生效」。
+
+现在结果行分三种状态：
+
+```
+   正在投     → 实测尺寸（SPS 报的，最可信）
+   已协商     → 约 W×H（0x10008 协商值）
+   没连上     → 按当前档位 + 当前屏幕 + 方向算出来的尺寸 + 「下次」
+```
+
+「没连上」这一档问 `plannedCastSize()`：优先取 `CarlifePlusLink.encodeSize()`
+（它已经把「随车联设置」那一档的对端档位算进去了，和真正写进 `0x18007` 的值必定一致），
+链路还没建起来时按设置自己算一遍，算法与 `requestedSize()` 逐字一致。
+
+三处补 `updateHomeRes()`：改尺寸档（前两项 / 随车联设置）、改屏幕方向（原来那次刷新
+发生在 `syncEncodeSize()` **之前**，两行里的尺寸还是旧方向的）。
+
+### 136.4 两处回退（V139）：不要「下次」后缀，20/30 帧合成一条提醒
+
+**① 「下次」后缀去掉。** 上一版把没连接时的那一行写成 `1920×880 · 2.18:1 · 下次`，
+本意是说明「这是将要用的大小」，但这一行要回答的只是「多大」—— 多两个字反而要多读一遍，
+而且「没连着」这个状态对每个用户都一样，后缀没有信息量。现在三种状态都只报尺寸：
+
+```
+   正在投 → 1920×880 · 2.18:1
+   已协商 → 约 1920×880 · 2.18:1
+   没连上 → 1920×880 · 2.18:1      ← 按档位算出来的，改档立刻变
+```
+
+**② 20 帧档和 30 帧档共用一条提醒。** 原来标题是 `"投屏只有 $shown 帧"`，
+20 帧档弹「投屏只有 20 帧」、30 帧档弹「投屏只有 30 帧」—— 说的是同一件事
+（这条流没到 60），却变成两个看起来不同的弹窗，用户记住的是「有两种提示」。
+现在标题固定为 **「投屏帧率偏低」**，具体多少帧放到正文第一句（`现在是 20 帧，滑动会发涩。`）。
+
+`ADVISE_30`（协商 60 但跑不到 30，劝**调回** 30）仍然是独立的一条 —— 那一句的动作方向
+和这条相反，混在一起必然有人照着做反（第 103 章的定案）。
+
+### 136.5 首页「屏 幕」组只留一行（V141）
+
+那张卡原来是两行：「投屏画面」（可点，改尺寸档）+「手机屏幕」（本机屏多大）。第二行删掉：
+
+- **本机屏尺寸是常量**，永远不变 —— 它不承载任何「刚刚发生了什么」的信息；
+- **同一个数字已经在选项里**：点开「投屏画面」，「屏幕分辨率（1264×2780）」就写着它；
+- 两行并排还容易被读成「投屏现在这么大 / 手机屏那么大」的对比，实际上一行是**将要报的**、
+  一行是**硬件尺寸**，比不到一起去。
+
+删完之后这一组是「投屏画面 / 屏幕方向」两行一个分割线，语义反而更清楚：都是「这块画面怎么投」。
+
+同时**这一行不再显示比例**：
+
+```
+   以前  1920×880 · 2.18:1
+   现在  1920×880
+```
+
+这一个值的宽度就那么点，`1920×880 · 2.18:1` 在窄屏上会被挤成两段；而比例是个心算得出来的
+派生值（`1920/880≈2.18`），要看的话点开选项，三个候选里都写着完整尺寸。全站这一行现在只有
+两种形态：`1920×880`（当前/将要用的）和 `约 1920×880`（协商值）。连极早期那个「拿不到屏幕、
+退回上次实测值」的兜底也去掉了 `· 上次` 后缀 —— 后缀本来就是在解释「这个数从哪来」，
+而这一行只需要回答「多大」。
+
+### 136.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**，OK |
+| `build-test.sh` | **438 通过 / 0 失败**（新增 6 条快判断言，含「快判窗口必须显著短于 20 秒」） |
+| dex 抽查 | `投屏画面` 就位；`手机屏幕` / `· 上次` / `· 下次` / `投屏只有 ` 全部归零 |
+| `aapt2 dump badging` | `versionCode='141' versionName='0.2.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.2.0.apk`（1,389,885 字节） |
+
+真机验收：连上后滑动五六秒，帧率低的话**七八秒内**就该弹出来（原来是二十多秒），
+标题固定是「投屏帧率偏低」；首页「屏 幕」组只剩「投屏画面 / 屏幕方向」两行，
+「投屏画面」的值只写 `1920×880` 这样的尺寸、不带比例和后缀，改档当场变。
