@@ -63,8 +63,11 @@ internal class TtsStat {
         if (len > maxLen) {
             maxLen = len
         }
-        if (lenHist.containsKey(len)) {
-            lenHist[len] = lenHist[len]!! + 1
+        // 一次取值再判断：`containsKey` + `get` 是两次查找，而且第二次为了过类型检查
+        // 还得写 `!!`。
+        val seen = lenHist[len]
+        if (seen != null) {
+            lenHist[len] = seen + 1
         } else if (lenHist.size < MAX_LEN_KINDS) {
             lenHist[len] = 1
         } else {

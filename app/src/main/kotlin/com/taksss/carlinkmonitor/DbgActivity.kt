@@ -1060,7 +1060,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 自动拉起 Car+ 被切后台打断了（这一轮一直没拉过）→ 回到前台补一次。
         // carPlusOpened 保证「从 Car+ 空手回来」不会又被弹进去，不会来回跳。
         if (linkWanted && !carPlusOpened && page == PAGE_HOME
-            && link != null && link!!.connectedCount() == 0
+            && link?.connectedCount() == 0
         ) {
             ui.postDelayed({ openCarPlusIfIdle() }, CAR_PLUS_DELAY_MS)
         }
@@ -3099,7 +3099,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             // 这期间 Surface 已经重建、播放器也换了新会话：计数从 0 重新算，
             // 拿旧基线比只会误判一次「没出画」，再白折腾一遍。
-            if (useM3 && m3 != null && m3!!.startedAt() != session0) {
+            val engine = m3
+            if (useM3 && engine != null && engine.startedAt() != session0) {
                 return@postDelayed
             }
             if (renderedTotal() > r0) {
@@ -3133,14 +3134,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             it.awaitKeyframe()
         }
         val sv = surfaceView
-        val ready = sv != null && surfaceReady && sv.holder.surface.isValid
-        if (!ready) {
+        // 把「有没有可用的输出面」并进 if 条件：这样通过之后的 `sv` 是智能转换过的
+        // 非空类型，不需要再 `sv!!.holder`。
+        if (sv == null || !surfaceReady || !sv.holder.surface.isValid) {
             // 没有可用的输出面：换一块新的 SurfaceView，surfaceCreated 会自己起解码器
             rebuildSurface(why)
             return
         }
         showCurtain()
-        startDecoder(sv!!.holder, false)
+        startDecoder(sv.holder, false)
         watchFirstFrame(why)
     }
 
@@ -3695,7 +3697,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         val sv = surfaceView
-        val ready = surfaceReady && sv != null && sv.holder.surface.isValid
+        // holder 取成 val：`ready` 是个 Boolean，编译器没法从它反推 sv 非空，
+        // 于是原来在下面写成 `sv!!.holder`。用局部 val 之后这个 `!!` 就不需要了。
+        val holder = sv?.holder
+        val ready = surfaceReady && holder != null && holder.surface.isValid
         val running = if (useM3) (m3?.isRunning() == true) else (decoder?.isRunning() == true)
         val now = System.currentTimeMillis()
         if (ensureSince == 0L) {
@@ -3708,9 +3713,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         + (now - ensureSince) + "ms, rebuilding it (#" + ensureRebuilds + ")")
                 rebuildSurface("surface-not-ready")
             }
-        } else if (!running) {
+        } else if (!running && holder != null) {
             AppLog.w(TAG, "Surface is ready but " + engineName() + " is not running, starting it now")
-            startDecoder(sv!!.holder, true)
+            startDecoder(holder, true)
             watchFirstFrame("ensure-decoder")
         }
         if (now - ensureSince < 10000) {
@@ -5413,8 +5418,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /** 日志浮层是否正盖在页面上（盖着时返回是「关它」，不是「退出去」）。 */
-    private fun logPanelOpen(): Boolean =
-        logPanel != null && logPanel!!.visibility == View.VISIBLE
+    private fun logPanelOpen(): Boolean = logPanel?.visibility == View.VISIBLE
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
@@ -5434,7 +5438,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         // 每次打开都从头算一遍这段头：崩溃报告是「这一次打开」才有的，缓存住反而会
         // 在清空之后又冒出来。不传前缀时也补上 —— 否则从「日志」按钮重新打开就没了。
-        logHead = if (prefix0.isNullOrEmpty()) crashHeader() else prefix0!!
+        // `isNullOrEmpty()` 带 contract（返回 false 就蕴含非空），else 分支里不需要 `!!`。
+        logHead = if (prefix0.isNullOrEmpty()) crashHeader() else prefix0
         // 打开的一律回到「本次连接」：默认视图是它，用户上一次点成「全部」不该被记住
         logFull = false
         lastLogText = null
@@ -6333,8 +6338,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             // media3 的兜底：帧一直在往里推，却三秒没有新帧上屏 —— 与其让用户对着定住的
             // 画面猜，不如直接退回本地解码（本地那条链路自己会重启、会换 Surface）。
-            if (useM3 && m3 != null && m3!!.isRunning()) {
-                val m = m3!!
+            // m3 取成局部 val：它随时可能被别的路径置空，判空和用之间隔着一个会话
+            // 比较，两次读成员变量不是同一个东西。
+            val m = m3
+            if (useM3 && m != null && m.isRunning()) {
                 val session = m.startedAt()
                 val mr = m.rendered()
                 val mp = m.pushed()
@@ -6352,7 +6359,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     m3PushedSeen = mp
                     m3StuckSince = now
                 } else if (mp > 0 && now - m3StuckSince > 3000
-                    && !(avc != null && avc!!.awaitingKey())
+                    && avc?.awaitingKey() != true
                 ) {
                     // mp == 0 说明还卡在「等关键帧」的闸门前：那不是 m3 的错，
                     // 闸门还关着同理 —— 里面的 P 帧根本没到 m3 手上。
@@ -6389,8 +6396,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     .append(if (videoKnown) "" + videoW + "x" + videoH else "未知")
                     .append("　块 ").append(chunkSeen)
                     .append("　帧 ").append(a?.units() ?: 0)
-                if (decoder != null) {
-                    val d = decoder!!
+                // 取成 val 再判空：`decoder` 是成员 var，`if (decoder != null)` 之后
+                // 它仍可能被换掉，所以原来要写 `decoder!!`。
+                val d = decoder
+                if (d != null) {
                     sb.append('\n').append("解码 ").append(rendered)
                         .append("　丢 ").append(d.dropped())
                         .append("　").append(fps).append("fps")

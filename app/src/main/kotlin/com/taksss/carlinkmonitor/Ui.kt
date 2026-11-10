@@ -744,19 +744,23 @@ internal object Ui {
         r.title = label(c, title, 16f, TEXT, true)
         left.addView(r.title)
         if (!sub.isNullOrEmpty()) {
-            r.sub = label(c, sub, SP_BODY_MEDIUM - 1f, DIM, false)
-            r.sub!!.setLineSpacing(dp(c, 2f).toFloat(), 1f)
+            // 造好、摆好再挂到 Row 上：`r.sub` 是 `TextView?`，先赋值再 `r.sub!!`
+            // 等于让类型系统为「刚赋过值」这件事开一次口子。
+            val subView = label(c, sub, SP_BODY_MEDIUM - 1f, DIM, false)
+            subView.setLineSpacing(dp(c, 2f).toFloat(), 1f)
+            r.sub = subView
             val slp = LinearLayout.LayoutParams(WRAP, WRAP)
             slp.topMargin = dp(c, 2f)
-            left.addView(r.sub, slp)
+            left.addView(subView, slp)
         }
         row.addView(left, LinearLayout.LayoutParams(0, WRAP, 1f))
 
         if (value != null) {
             // 行值用正文色（不再加粗）：Coui 里「值」比标题轻一档
-            r.value = label(c, value, 14f, DIM, false)
-            r.value!!.gravity = Gravity.END
-            row.addView(r.value, LinearLayout.LayoutParams(WRAP, WRAP))
+            val valueView = label(c, value, 14f, DIM, false)
+            valueView.gravity = Gravity.END
+            r.value = valueView
+            row.addView(valueView, LinearLayout.LayoutParams(WRAP, WRAP))
         } else {
             r.value = label(c, "", 14f, DIM, false)
         }
@@ -811,11 +815,14 @@ internal object Ui {
         r.title = label(c, title, 16f, TEXT, true)
         left.addView(r.title)
         if (!sub.isNullOrEmpty()) {
-            r.sub = label(c, sub, SP_BODY_MEDIUM - 1f, DIM, false)
-            r.sub!!.setLineSpacing(dp(c, 2f).toFloat(), 1f)
+            // 造好、摆好再挂到 Row 上：`r.sub` 是 `TextView?`，先赋值再 `r.sub!!`
+            // 等于让类型系统为「刚赋过值」这件事开一次口子。
+            val subView = label(c, sub, SP_BODY_MEDIUM - 1f, DIM, false)
+            subView.setLineSpacing(dp(c, 2f).toFloat(), 1f)
+            r.sub = subView
             val slp = LinearLayout.LayoutParams(WRAP, WRAP)
             slp.topMargin = dp(c, 2f)
-            left.addView(r.sub, slp)
+            left.addView(subView, slp)
         }
         row.addView(left, LinearLayout.LayoutParams(0, WRAP, 1f))
 

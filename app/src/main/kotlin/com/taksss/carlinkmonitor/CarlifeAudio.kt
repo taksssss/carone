@@ -1394,8 +1394,12 @@ internal class CarlifeAudio(ctx: Context?) {
                     // LOSS_TRANSIENT / CAN_DUCK：短暂的，系统会自动把焦点还回来，不用管。
                 }
             }
+            // 上面 if 里建好的监听器取出来用：`focusListener` 是成员 var，
+            // 直接 `focusListener!!` 是在赌「刚才那行一定执行过」—— 用局部变量
+            // 把这个前提变成类型系统能看见的东西。
+            val listener = focusListener ?: return
             val r = m.requestAudioFocus(
-                focusListener!!, AudioManager.STREAM_MUSIC,
+                listener, AudioManager.STREAM_MUSIC,
                 AudioManager.AUDIOFOCUS_GAIN
             )
             focusHeld = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -1537,7 +1541,9 @@ internal class CarlifeAudio(ctx: Context?) {
                     }
                 }
                 var off = 0
-                val buf = pcm!!
+                // 前面每一条路径都保证了 pcm 非空（`pcm == null` 且没有播报数据时已 continue），
+                // 但那是以后的推理，不是类型。写成 `?: continue` 让编译器也认这件事。
+                val buf = pcm ?: continue
                 while (off < buf.size && running) {
                     // WRITE_BLOCKING：写满为止。这里在专属线程里，阻塞是设计意图。
                     val n = t.write(buf, off, buf.size - off, AudioTrack.WRITE_BLOCKING)
