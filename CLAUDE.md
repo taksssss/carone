@@ -45,8 +45,33 @@
 | `FpsHint.kt` | 帧率提示判据（纯逻辑，自测覆盖） |
 | `Prefs.kt` / `AppLog.kt` | 偏好存储（setter 一律 `commit()`）/ 落盘日志 |
 
-## 硬约束（每一条都对应一次事故）
+## 刻意不用 Android 主流栈（别改）
 
+这份工程是手搓的：没有 Gradle、没有 androidx、没有 Compose、没有 Hilt / Room / DataStore。
+看到「现代 Android 架构」建议时先读这一节，每一条的不采用都有具体理由：
+
+| 常见建议 | 这里为什么不 |
+|---|---|
+| Gradle + AGP | 构建链是三个 shell 脚本，一台开发机上十秒出包；引入 Gradle 要拉 GB 级依赖，而本工程只有一个 module |
+| Jetpack Compose | 界面是 5 个自定义 View（Home / Settings / About / Pager / Frosted），全部手写绘制。上 Compose 要 androidx + 编译器插件，「零依赖」这条就破了，而这个项目最值钱的就是可预测性 |
+| ViewModel + StateFlow | 只有一个 Activity，状态就是它的字段；后台最多十来个固定循环，裸 Thread + 显式锁比协程栈更直观（也没有 coroutines 依赖） |
+| Hilt / Koin | 依赖关系是线性的单例，手工 new 更好读 |
+| Room / DataStore | 没有数据库，只有 SharedPreferences；DataStore 要 androidx + 协程 |
+| `stringResource` / 资源表 | 没有 R 类（资源走 `resources.getIdentifier`），且这是单语言单人工具 —— 文案直接写在代码里，靠注释交代语境 |
+| `SharedPreferences.apply()` | 本工程**一律 `commit()`**：早期用 apply 丢过一次设置项，宁可同步写这几十字节 |
+
+## Kotlin 风格约定
+
+- **不用 `!!`**。成员变量判空后仍然可空，取成局部 `val` 再用（`val v = x ?: return`）。
+  这是本项目唯一的强制风格项，`grep '!!'` 应当只在注释里出现。
+- 后台线程与长生命周期回调里**必须兜住 `Throwable`**：未捕获异常会杀掉整个进程。
+  空 catch 必须写一行注释说明「为什么可以忽略」，`catch (ignored: Throwable)` 的命名就是这个意思。
+- 线程必须命名（`cldbg-*`），调线程优先级进 `setThreadPriority`。看日志时靠名字定位。
+- 公开函数与类写 KDoc，但**写「为什么」不写「是什么」** —— 代码已经说了它做什么，
+  注释要留下的是「为什么不是另一种做法」，这一仓库的注释密度就是这么来的。
+- 字符串拼接的 `+` 留在行尾（见下）。
+
+## 硬约束（每一条都对应一次事故）
 - **本应用永远是车机侧**，连出去；不要再写「bind 7240 等对端连入」（两边互等、60 秒零帧）。
 - **Car+ 不会自己开端口**，界面上一律叫「车机端」，日志里可以留 `Car+`。
 - 触摸：整笔从 `ACTION_DOWN` 起就走复合通道；多指是**一条消息带两个坐标**（字段 4/5）；
