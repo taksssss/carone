@@ -10,7 +10,7 @@ import android.content.SharedPreferences
  * 尤其是**方向**、**解码方式**与**调试模式** —— 每次打开都要重设一遍，
  * 那这个设置就等于没有。
  *
- * 默认值刻意选得安静：自动连接**关**（一打开就连会让人以为应用失控，而且连上之后
+ * 默认值刻意选得安静：打开应用即连接**关**（一打开就连会让人以为应用失控，而且连上之后
  * 返回键会弹菜单、退出要多按一次），调试模式关闭（正式用不该看见 HUD 和那排按钮），
  * 方向**横屏**（车机屏基本都是横的），解码用本地（延迟最低、链路最短），
  * 分辨率提示开启（第一次该说清楚）。
@@ -34,25 +34,32 @@ internal class Prefs(c: Context) {
     }
 
     /**
-     * 连接模式：**自动连接 / 手动连接**，默认自动连接。
+     * 连接方式：**OPPO、一加、真我 / 手动连接**，默认第一档。
      *
-     * 自动连接是 Car+ 在这一侧的标准路径 —— 把 CarlifeActivity 叫起来，它在
-     * `127.0.0.1` 上开好七条端口，我们再连上去（本机回环，不涉及网络）。
+     * 第一档（[MODE_OPLUS]）是这几家的标准路径：它们的系统里都装着 OPPO 的「Car+ 车联」
+     * （`com.oplus.ocar`，realme UI 底子是 ColorOS，所以同样有）。把 CarlifeActivity 叫起来，
+     * 它在 `127.0.0.1` 上开好七条端口，我们再连上去（本机回环，不涉及网络）。
      *
-     * 手动连接走的是另一条路：本机不碰 Car+（`com.oplus.ocar` 只属于 ColorOS / 一加），
-     * 而是作为车机侧去连**开着的车联网端口** —— 那可能是另一品牌的手机 / 平板，也可能是
-     * 本机自己（用户自己打开车联、选「百度CarLife+ 无线连接」）。CarLife 的端口是分角色的
-     * （手机侧 7240/8240/…，车机侧 7200/8200/…），手机侧监听、车机侧连接 —— 所以这一档
-     * 要做的是「找到对端地址并连过去」，而不是自己守着端口等。地址靠本机回环、网关与
-     * 网段扫描自动确定，见 [LanPeers]。
+     * **界面为什么按品牌写、不叫「自动连接」**：这一档能不能用，只取决于本机有没有
+     * `com.oplus.ocar`。叫「自动连接」听起来像「什么手机都行」，连不上时用户分不清是自己
+     * 机型不对还是别处出了问题；写成品牌名，一眼就知道适用范围，也给以后加别的品牌留下位置
+     * （加一档 = 加一个常量 + [connMode] 白名单放行 + [connModeName] 补分支 +
+     * 下拉框数组加一项；链路那边只关心「是不是手动」，见 `CarlifePlusLink.setPeerMode`）。
+     *
+     * 手动连接走的是另一条路：本机不碰 Car+，而是作为车机侧去连**开着的车联网端口** ——
+     * 那可能是别的品牌的手机 / 平板，也可能是本机自己（用户自己打开车联、
+     * 选「百度CarLife+ 无线连接」）。CarLife 的端口是分角色的（手机侧 7240/8240/…，
+     * 车机侧 7200/8200/…），手机侧监听、车机侧连接 —— 所以这一档要做的是「找到对端地址
+     * 并连过去」，而不是自己守着端口等。地址靠本机回环、网关与网段扫描自动确定，见 [LanPeers]。
      */
-    fun connMode(): Int {
-        val v = sp.getInt("connMode", MODE_AUTO)
-        return if (v == MODE_PEER) MODE_PEER else MODE_AUTO
+    fun connMode(): Int = when (val v = sp.getInt("connMode", MODE_OPLUS)) {
+        MODE_PEER -> MODE_PEER
+        // 未知值（降级安装、以后删掉的档位）一律回到默认档，不要停在「什么都不匹配」上
+        else -> MODE_OPLUS
     }
 
     fun setConnMode(v: Int) {
-        sp.edit().putInt("connMode", if (v == MODE_PEER) MODE_PEER else MODE_AUTO).commit()
+        sp.edit().putInt("connMode", if (v == MODE_PEER) MODE_PEER else MODE_OPLUS).commit()
     }
 
     /**
@@ -92,23 +99,24 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("debug", v).commit()
     }
 
+    /**
+     * 本机自连时也由本应用放音频（**调试用**，默认关）。
+     *
+     * 正常情况下本机自连不碰音频：音频本来就在同一台机器里，再解一遍既多余又会和车机
+     * 自己的输出打架。这条只给调试模式下的「我想验证一下音频链路」用 ——
+     * 打开后本机自连也走解码播放，那条强制提醒随之不再弹。
+     */
+    fun localAudio(): Boolean = sp.getBoolean("localAudio", false)
+
+    fun setLocalAudio(v: Boolean) {
+        sp.edit().putBoolean("localAudio", v).commit()
+    }
+
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)
 
     fun setHideResHint(v: Boolean) {
         sp.edit().putBoolean("hideResHint", v).commit()
-    }
-
-    /**
-     * 「音频正走互联通道」这条提示被关掉了。
-     *
-     * 和分辨率提示分开存：两件事关不关完全是两回事，共用一个键的话
-     * 关掉一个会把另一个也一起关掉。
-     */
-    fun hideAudioHint(): Boolean = sp.getBoolean("hideAudioHint", false)
-
-    fun setHideAudioHint(v: Boolean) {
-        sp.edit().putBoolean("hideAudioHint", v).commit()
     }
 
     /**
@@ -152,8 +160,15 @@ internal class Prefs(c: Context) {
     /**
      * 解码方式：**默认本地 MediaCodec**。
      *
-     * 本地解码是这条链路的基准线：没有播放器时间轴、没有渲染器排队，解完立刻上屏，
-     * 延迟最低。media3 更顺滑（自带时间轴与丢帧/追赶策略），代价是多一层排队。
+     * 曾经为了「少花屏」把默认换成 media3，理由是它有时间轴、有渲染器排队、对残帧温和。
+     * 后来按真机日志对过一轮：**花屏的产地是「我们自己丢了一帧 P 帧」**（见第 126 章），
+     * 换引擎根本不在那条因果链上 —— 两边都会丢、都会花，只是丢的时机不同。
+     *
+     * 而 media3 的代价是实打实的：多一层时间轴与渲染器排队，日志里长期是
+     * `Playback speed 1.2x` 在追、`cut … over … stalls` 在抹平，操作起来永远差半拍。
+     * 本地解码是解完立刻 `releaseOutputBuffer` 上屏，没有队列、没有追赶 —— 跟手。
+     *
+     * 所以默认换回本地；media3 留在设置里，给「画面更顺、能容忍一点延迟」的场景。
      */
     fun decoder(): Int =
         if (sp.getInt("decoder", DECODER_LOCAL) == DECODER_M3) DECODER_M3 else DECODER_LOCAL
@@ -273,7 +288,7 @@ internal class Prefs(c: Context) {
         /** 投屏方向：强制竖屏。 */
         const val ORIENT_PORTRAIT = 2
 
-        /** 解码方式：本地 MediaCodec（默认）。 */
+        /** 解码方式：本地 MediaCodec（默认，最跟手）。 */
         const val DECODER_LOCAL = 0
 
         /** 解码方式：media3 / ExoPlayer。 */
@@ -294,10 +309,15 @@ internal class Prefs(c: Context) {
         /** 主题：强制暗色。 */
         const val THEME_DARK = 2
 
-        /** 连接模式：自动连接（拉起 Car+ 并连本机端口，默认）。 */
-        const val MODE_AUTO = 0
+        /**
+         * 连接方式：OPPO / 一加 / 真我（拉起这三个品牌系统自带的 Car+ 车联，再连本机端口）。
+         *
+         * 值是**下拉框下标**，也是落盘的取值 —— 加新品牌时往后排，不要改动已有数字，
+         * 否则用户存下来的选择会指向另一档。
+         */
+        const val MODE_OPLUS = 0
 
-        /** 连接模式：手动连接（不碰 Car+，主动去连开着的车联：本机自己或另一台设备）。 */
+        /** 连接方式：手动连接（不碰 Car+，主动去连开着的车联：本机自己或另一台设备）。 */
         const val MODE_PEER = 1
 
         /**
@@ -356,8 +376,34 @@ internal class Prefs(c: Context) {
             else -> "跟随系统"
         }
 
-        /** 设置页那一行和下拉框共用这一个名字，改一处就得一起改。 */
+        /**
+         * 下拉框的**档位顺序**，同时也是落盘取值。
+         *
+         * 界面只认这一个数组：名字来自 [connModeName]，切换时按下标换成值。
+         * 以后加小米 / vivo，只在这里排一项、在 [connModeName] 补一个分支就行，
+         * 不必再回 DbgActivity 里对齐「下标 → 常量」那条 if。
+         */
         @JvmStatic
-        fun connModeName(v: Int): String = if (v == MODE_PEER) "手动连接" else "自动连接"
+        fun connModes(): IntArray = intArrayOf(MODE_OPLUS, MODE_PEER)
+
+        /**
+         * 设置页那一行、下拉框、各类提示**共用这一个名字**，改一处就全改。
+         *
+         * 第一档写品牌名（「OPPO、一加、真我」）而不是「自动连接」：这三个品牌的系统里都有
+         * OPPO 的 Car+ 车联（`com.oplus.ocar`），这一档就是拉它；别的品牌要走「手动连接」。
+         * 以后接小米 / vivo，这里加一个分支、下拉框加一项即可。
+         */
+        @JvmStatic
+        fun connModeName(v: Int): String = when (v) {
+            MODE_PEER -> "手动连接"
+            else -> "OPPO、一加、真我"
+        }
+
+        /**
+         * 日志里的短标识。**不要用 [connModeName]**：界面文案会随品牌调整（还会加新档），
+         * 日志锚点要能一直 grep 到同一串英文。`oplus` = 这三家的 Car+ 通路，`manual` = 手动。
+         */
+        @JvmStatic
+        fun connModeTag(v: Int): String = if (v == MODE_PEER) "manual" else "oplus"
     }
 }

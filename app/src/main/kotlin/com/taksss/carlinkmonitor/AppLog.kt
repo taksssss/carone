@@ -10,8 +10,13 @@ import java.util.TimeZone
 /**
  * 统一日志：控制台 + 界面 + 内存环形缓冲（便于导出排障）。
  *
- * 「记录」默认是关的：只在调试模式打开时才进缓冲/落盘/界面（见 [record]），
- * logcat 那行永远在。崩溃报告由 [Crash] 独立落盘，不受这道闸影响。
+ * 「记录」**默认是开的**：缓冲、落盘、界面推送一直在跑（见 [record]），与调试开关无关。
+ * 调试开关只决定「界面上显示多少东西」（HUD / 调试栏 / 那条胶囊提示），不影响记录本身 ——
+ * 用户在没开调试的时候遇上问题，日志照样在手，导出就能看。
+ *
+ * 开销很小：写盘在后台线程、每秒批量刷一次，单个文件上限 1MB、一次连接一个文件、
+ * 磁盘上最多留 5 个；缓冲是内存里定长的环形队列。logcat 那行永远在。
+ * 崩溃报告由 [Crash] 独立落盘，不受这道闸影响。
  */
 object AppLog {
 
@@ -99,13 +104,22 @@ object AppLog {
      * [DbgActivity.boot] 拿到 Prefs 后校准一次、[DbgActivity.setDebugMode] 开关切换时同步。
      */
     @Volatile
-    private var record: Boolean = false
+    private var record: Boolean = true
 
-    /** 开/关日志记录（缓冲 + 落盘 + 界面推送）。logcat 不受影响。 */
+    /**
+     * 开/关日志记录（缓冲 + 落盘 + 界面推送）。logcat 不受影响。
+     *
+     * 正常情况下**没人会关它**：默认就是开的，调试开关也不再改这里。
+     * 留着这个开关是给「真的需要彻底静音」的场合兜底。
+     */
     @JvmStatic
     fun setRecord(on: Boolean) {
         record = on
     }
+
+    /** 现在是不是在记录（日志面板上那颗按钮据此显示「停止记录 / 开始记录」）。 */
+    @JvmStatic
+    fun recording(): Boolean = record
 
     /** 落盘文件上限：超过就整个重开，只留最近的（够看现场就行，不占空间）。 */
     private const val SINK_MAX_BYTES = 1024L * 1024L
@@ -450,8 +464,8 @@ object AppLog {
             "W" -> Log.w(TAG, line)
             else -> Log.i(TAG, line)
         }
-        // 非调试模式只留 logcat 一行。缓冲、落盘、界面推送全部跳过 ——
-        // 日志面板这时候就是空的，落盘文件也不长，直到调试模式被打开。
+        // 闸门默认是开的：缓冲、落盘、界面推送一直跑（调试开关不管这里）。
+        // 只有显式 [setRecord](false) 才会退化成「只留 logcat 一行」。
         if (!record) return
         synchronized(LOCK) {
             BUFFER.add(line)

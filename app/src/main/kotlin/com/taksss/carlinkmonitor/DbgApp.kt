@@ -20,13 +20,12 @@ class DbgApp : Application() {
         super.onCreate()
         Crash.stage(this, "Application.onCreate")
         Crash.install(this)
-        // 日志记录跟着调试开关走。Application 是进程内最早能读偏好的时机，
-        // 先按偏好把闸设上；Activity 拿到 Prefs 后还会校准一次（两边读同一个文件/键）。
-        // 读不到就当没开 —— 默认「平时不记录」。
-        //
-        // 文件名走 Prefs.debugOf()，不在这里硬编码：硬编码过，改一处漏一处的话，
-        // 这里读到的永远是默认值，进程重启后调试模式就像「自己关了」。
-        AppLog.setRecord(Prefs.debugOf(this))
+        // 给「强杀车联组件」那条自救路径一个上下文（见 CarPlusLauncher.killBackground）
+        CarPlusLauncher.attach(this)
+        // 日志**默认就记录**，和调试开关无关：用户在没开调试的时候撞上问题，
+        // 日志也得在手上（导出就是现场）。调试开关只管界面上显示多少东西。
+        // 开销：后台线程每秒批量刷一次、单文件 1MB 上限、最多 5 个文件。
+        AppLog.setRecord(true)
         AppLog.i(
             "APP", "Process started " + Ver.STAMP +
                 " | " + Build.MANUFACTURER + " " + Build.MODEL +
