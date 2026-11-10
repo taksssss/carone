@@ -30,6 +30,49 @@ object CarPlusLauncher {
      */
     const val PKG_CARLIFE_OPPO = "com.baidu.carlife.oppo"
 
+    /** 应用上下文：给「强杀组件」这种没有界面也能做的事用（见 [killBackground]）。 */
+    @Volatile
+    private var appCtx: Context? = null
+
+    @JvmStatic
+    fun attach(ctx: Context) {
+        appCtx = ctx.applicationContext
+    }
+
+    /**
+     * 把 Car+ 的后台进程**强杀掉**。
+     *
+     * 什么时候需要它：现场反复出现「车联组件没把上一轮会话收干净」—— 我们这边半关、
+     * 等它 EOF，它不回（日志 `peer EOF 0/7`），于是它自己认为「还连着」，就不再监听
+     * 那七个端口。之后无论怎么重连都是 `Nothing listens on 7240 yet`，只能手动去
+     * 应用管理里强停 Car+。
+     *
+     * `killBackgroundProcesses` 是普通权限（`KILL_BACKGROUND_PROCESSES`），
+     * 只能杀**后台**进程 —— 正好：我们调用时它在后台。杀完再拉起，它就是个干净的进程，
+     * 会重新走「建七通道」那条路。这是应用能对别的 App 做的极限，再往下要 root。
+     *
+     * @return 有没有真的发出请求（不保证系统执行）
+     */
+    @JvmStatic
+    fun killBackground(reason: String): Boolean {
+        val ctx = appCtx ?: return false
+        return try {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            if (am == null) {
+                false
+            } else {
+                am.killBackgroundProcesses(PKG_CAR_PLUS)
+                AppLog.w("Car+", "Killed the Car+ background process (" + reason + "): it kept the "
+                        + "previous session open and would not listen again until restarted")
+                true
+            }
+        } catch (e: Throwable) {
+            AppLog.w("Car+", "Could not kill Car+ (" + reason + "): " + e.javaClass.simpleName
+                    + " / " + e.message)
+            false
+        }
+    }
+
     @JvmStatic
     fun hasCarPlus(ctx: Context): Boolean = try {
         ctx.packageManager.getActivityInfo(

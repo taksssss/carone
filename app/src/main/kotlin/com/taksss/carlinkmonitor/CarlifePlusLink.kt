@@ -176,8 +176,8 @@ class CarlifePlusLink {
      * 守着自己的端口等是白等 —— 那头永远不会有人来敲。
      *
      * 「那一头」既可能是另一台设备，**也可能是本机自己**：Car+ 和我们在同一台手机上时，
-     * 手动连接（用户自己点的那一下）照样要能连它 —— 自动连接与本档的区别只是「谁来
-     * 触发」，不是「连谁」。见 [findPeer] 与 [PeerPick]。
+     * 手动连接（用户自己点的那一下）照样要能连它 —— 与「OPPO、一加、真我」那一档的区别
+     * 只是「谁来触发」，不是「连谁」。见 [findPeer] 与 [PeerPick]。
      */
     @Volatile
     private var peerMode = false
@@ -244,6 +244,14 @@ class CarlifePlusLink {
      */
     @Volatile
     private var mdVersion: String? = null
+
+    /**
+     * 上一次 `0x10026` 里「对端说没开」的模块号（空 = 对端认为都开着）。
+     *
+     * 手机端在我们切到后台时会把音频模块关掉（真机 `0x10026 = [3=0]`，随后 MEDIA 通道
+     * 再也没有 PCM），回到前台它不会自己重开 —— 见 [askMdModulesOn]。
+     */
+    private var mdOffIds: List<Int> = emptyList()
 
     /** 是否收到过手机证明（0x10049），供 MD 阶段看门狗判断。 */
     @Volatile
@@ -334,7 +342,7 @@ class CarlifePlusLink {
      * 用户选的投屏画面尺寸档（[EncodeSize.SIZE_UNSET] = 没选过，按对端推断）。
      *
      * 存的是「用户的选择」而不是「当前生效的档」—— 后者要结合对端算，见 [sizeMode]。
-     * 这样用户切回自动连接时不用做任何事，「本机就协商」自动回来。
+     * 这样用户切回 Car+ 那一档时不用做任何事，「本机就协商」自动回来。
      */
     @Volatile
     private var sizePref = EncodeSize.SIZE_UNSET
@@ -683,10 +691,31 @@ class CarlifePlusLink {
     }
 
     /**
-     * 压住 / 放开 0x18009。
+     * 把「对端说没开」的模块要回来（`0x18028`），只在**回到前台**时调一次。
      *
-     * @param hold true = 先不 ACK（画面还没就绪）；false = 立刻补上 ACK
+     * 现场证据：切到后台 2 秒后对端发来 `0x10026`（音频模块 `3=0`），随后 MEDIA 通道
+     * 整整 100 多秒没有一块 PCM。参考实现收到 status=0 就回一张全 1 的表；我们补上，
+     * 但**不在后台补**（后台保持安静），只等 Surface 重新挂上那一刻发一次，发完清空。
      */
+    fun askMdModulesOn(reason: String) {
+        if (!handshakeDone) {
+            return
+        }
+        val off = mdOffIds
+        if (off.isEmpty()) {
+            return
+        }
+        mdOffIds = emptyList()
+        try {
+            reply(
+                MSG_MODULE_CONTROL, Pb.moduleControl(off),
+                "module control: turn on " + off + " (" + reason + ")"
+            )
+        } catch (t: Throwable) {
+            AppLog.w("CMD", "0x18028 failed (" + reason + "): " + t.message)
+        }
+    }
+
     fun setHoldVideoAck(hold: Boolean) {
         holdVideoAck = hold
         if (!hold) {
@@ -708,6 +737,27 @@ class CarlifePlusLink {
     fun isRunning(): Boolean = running
 
     fun connectedCount(): Int = sockets.size
+
+    /**
+     * 当前连上的对端是不是**本机自己**（回环地址）。
+     *
+     * 只有「连的是另一台设备」时音频才需要由我们解码播放 —— 声音从对端过来，这台机器
+     * 不发声，不放就没声音。本机自连（Car+ 在 127.0.0.1 上）**不处理任何音频**：
+     * 那条路上音频本来就在同一台机器里，再解一遍纯属多此一举，还会和车机自己的输出打架。
+     *
+     * 一条都没连上时按「本机」处理（保守：宁可不放，也不要在半连接状态抢声卡）。
+     */
+    fun peerIsLocal(): Boolean {
+        for (s in sockets.values) {
+            try {
+                if (!s.isClosed) {
+                    return s.inetAddress.isLoopbackAddress
+                }
+            } catch (ignored: Throwable) {
+            }
+        }
+        return true
+    }
 
     fun videoBytes(): Long = videoBytes.get()
 
@@ -1190,6 +1240,8 @@ class CarlifePlusLink {
                 // 握手刚结束那一刻到，被 `!handshakeDone` 挡在了外面）。
                 val plain = cmdPlain(f.body)
                 val mods = parseMdModules(plain)
+                // 记下来：回到前台时要把这些模块要回来（见 [askMdModulesOn]）
+                mdOffIds = mods.filter { it[1] == 0 }.map { it[0] }
                 AppLog.w("CMD", "0x10026 = MD channel state: " + describeMdChannels(plain)
                         + " (decrypted from " + f.body.size + "B"
                         + (if (mods.isEmpty()) ", 一个模块都没解出来" else "") + ")"
@@ -1872,8 +1924,10 @@ class CarlifePlusLink {
                 + (System.currentTimeMillis() - t0) + "ms")
         if (half > 0 && eof < half) {
             AppLog.w("CarLife+", "The peer did not close after the half-close (EOF " + eof + "/"
-                    + half + "): the CarLife component may still think the session is alive. "
-                    + "Tap DISCONNECT in Car+ and reconnect")
+                    + half + "): the CarLife component still thinks the session is alive")
+            // 它不会自己收 —— 现场后果是「之后永远连不上」（端口不再监听）。
+            // 唯一的自救是把它的后台进程杀掉，让它下次被拉起时走一遍干净的初始化。
+            CarPlusLauncher.killBackground("the peer kept " + (half - eof) + " channels open")
         }
         notifyState("已断开", 0, CHANNEL_COUNT)
     }
