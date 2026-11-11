@@ -2,6 +2,9 @@ package com.taksss.carlinkmonitor
 
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 极简 protobuf 编码器（只够 CMD 通道用）。
@@ -350,6 +353,32 @@ object Pb {
                 .append(Character.forDigit(b.toInt() and 0xf, 16))
         }
         return sb.toString()
+    }
+
+    /**
+     * 同一条 `0x18048` 的另一种 randomValue —— **真 CarLife 认的是这个**。
+     *
+     * 官方车机端 SDK 的 `ConnectionEstablishHandler.sendAuthRequest` 里写的是：
+     * ```
+     *   connectTime = 格式化(now, "yyyy-MM-dd-HH-mm-ss")
+     *   randomValue = "2.0;" + connectTime
+     * ```
+     * 也就是 `2.0;2026-11-11-17-14-25`（23 字符，整包 25 字节），而不是
+     * [newMdVersion] 那串 32 位 hex。
+     *
+     * 差别不只是长度：手机端拿到这个串之后要算出 `AuthenticationStep2.2 mdInfoAuthen`
+     * —— 它把 `brand + model + sdk + connectTime` 拼起来当成授权信息，其中的时间
+     * 就是从 randomValue 里解出来的。给一串 hex，它解析不出时间，授权结果就是
+     * `0x1004b {1:0}`（`CarlifeAuthenResult{authenResult=false}`），十几秒后断开
+     * 并提示「车机版本未经 CarLife 授权」。
+     *
+     * Car+（`com.oplus.ocar`）那条链路接受 38 字节的 hex 版本，所以两种都留着，
+     * 由调用方按连接模式挑。
+     */
+    @JvmStatic
+    fun newAuthRandom(now: Long = System.currentTimeMillis()): String {
+        val f = SimpleDateFormat("yyyy-MM-dd-HH-mm-ss", Locale.US)
+        return "2.0;" + f.format(Date(now))
     }
 
     /**

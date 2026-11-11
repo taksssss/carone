@@ -1220,15 +1220,24 @@ class CarlifePlusLink {
                 Unit
 
             RX_ELIGIBILITY -> {
-                // 通知类，但 body 值得看：它是加密的短 protobuf（资格/权限位）。
-                // 解密后能确认手机那边到底放开了什么 —— 之前一直当二进制丢掉。
+                // `CarlifeAuthenResult { required bool authenResult = 1 }`：
+                // **1 = 授权通过，0 = 手机端拒绝**（界面上那句「车机版本未经 CarLife
+                // 授权，即将断开连接」就是它触发的，随后对端关掉全部通道）。
                 //
-                // 现在按字段铺开打：一句「车机版本未经 CarLife 授权，即将断开连接」
-                // 只可能由这一包的某一位决定（或者由我们上报的 0x18003 身份决定），
-                // 光看 hex 分不出来是哪一位。见 Pb.dump 的注释。
+                // 决定它的输入只有两样：0x18048 的 randomValue（手机端要从里面解出
+                // 连接时间，拼成 brand+model+sdk+时间 的授权信息），以及 0x18003 里
+                // 的 brand / model / sdk。两者都在握手的前半段 —— 所以顺序错了，
+                // 这里就永远是 0。
                 val elig = cmdPlain(f.body)
-                AppLog.i("CMD", "0x1004b eligibility = " + Pb.dump(elig)
-                        + "  raw(" + f.body.size + "B)=" + hex(elig, 0, 64))
+                val dumped = Pb.dump(elig)
+                val passed = dumped.contains("1:1")
+                AppLog.i("CMD", "0x1004b authenResult = " + (if (passed) "PASSED" else "REFUSED")
+                        + " " + dumped + "  raw(" + f.body.size + "B)=" + hex(elig, 0, 64))
+                if (!passed) {
+                    AppLog.w("CMD", "The phone refused this device (authenResult=false): "
+                            + "check that 0x18003 went out before 0x18048 and that the "
+                            + "randomValue carries a parseable connect time")
+                }
             }
 
             0x10026 -> {
@@ -1259,14 +1268,27 @@ class CarlifePlusLink {
             }
 
             RX_MD_INFO -> {
-                // 必须回 38B 的 "2.0;<32hex>"。空包会让对端拿不到 nonce，
-                // 于是不发 0x10049，改发 0x10026（通道 status=0）然后干等到超时。
-                val v = Pb.newMdVersion()
+                // 收到 MD_INFO 之后的顺序，照官方车机端 SDK 的 handleMDInfo：
+                // ```
+                //   MD_INFO(0x10004) → 0x18003 车机元信息 → 0x18048 授权请求
+                // ```
+                // 两条必须是这个先后 —— 手机端算授权信息时要读 brand / model / sdk，
+                // 读不到就只能按空值算。
+                //
+                // 以前我们把 0x18003 留在 0x10049（手机证明）之后才发，那一版是照着
+                // Car+ 0.8.4 的日志排的：那条链路上对端不校验，先后无所谓；换成真
+                // CarLife 就露出来了 —— 授权信息算不出来，回 `0x1004b {1:0}`。
+                if (peerMode) {
+                    sendDeviceInfo()
+                }
+                // randomValue 的两种写法见 [Pb.newAuthRandom]：真 CarLife 解析的是
+                // `2.0;<yyyy-MM-dd-HH-mm-ss>` 里的时间，Car+ 接受 32 位 hex。
+                val v = if (peerMode) Pb.newAuthRandom() else Pb.newMdVersion()
                 mdVersion = v
                 val ack = Pb.mdInfoAck(v)
-                reply(MSG_MD_INFO_ACK, ack, "md_info ack (nonce=$v)")
-                if (ack.size != 38) {
-                    AppLog.w("CMD", "0x18048 is " + ack.size + "B but the reference run sends 38B"
+                reply(MSG_MD_INFO_ACK, ack, "auth request randomValue=" + v + " (" + ack.size + "B)")
+                if (!peerMode && ack.size != 38) {
+                    AppLog.w("CMD", "0x18048 is " + ack.size + "B but Car+ expects 38B"
                             + " - the peer may reject it")
                 }
                 armProofWatchdog()
@@ -1277,17 +1299,11 @@ class CarlifePlusLink {
                 // 0.8.4 在这一步验签手机证明，然后三条连着回，最后才是 0x18052
                 AppLog.i("CMD", "Peer proof: " + describeProof(f.body) + ", nonce=" + mdVersion)
                 reply(MSG_PROOF_RESULT, Pb.boolField(1, true), "proof result = PASSED")
-                // 0x18003 的四个字符串字段，参考实现（cpc 的 k4$f.c()）填的是
-                // 「平台 / 厂商 / 机型 / SDK」—— 也就是四个都可能是「设备名」的候选。
-                // 百度组件到底读哪一个渲染成车机名称，从它自己的 smali 里看不出来
-                // （整个包被混淆成 a.smali、a0.smali…），所以这里**四个都填车联小屏**：
-                // 读哪个都对，总不会再显示成「百度CarLife+」那个默认值。
-                // 对端只校验非空且 ≤1024 字节（见 Pb.receiverInfo），中文没有风险。
-                val info = Pb.deviceInfo(
-                    RECEIVER_PLATFORM, RECEIVER_VENDOR, RECEIVER_NAME,
-                    RECEIVER_SDK, android.os.Build.VERSION.SDK_INT, RECEIVER_CARLIFE_VERSION
-                )
-                reply(MSG_RECEIVER_INFO, info, "device info " + Pb.dump(info))
+                // Car+ 这条链路在证明之后才要 0x18003；对端模式已经在上一步发过了，
+                // 这里不再重发（同一份设备信息发两遍没有任何意义）。
+                if (!peerMode) {
+                    sendDeviceInfo()
+                }
                 reply(
                     MSG_CHANNEL_INFO,
                     Pb.channelInfo(RECEIVER_ID, UUID.randomUUID().toString(), 1, "127.0.0.1"),
@@ -1489,6 +1505,23 @@ class CarlifePlusLink {
     }
 
     /** 发一条 CMD 应答，并按当前是否已启用加密决定是否 AES 包一层。 */
+    /**
+     * 发 `0x18003` —— 车机自身的元信息（`CarlifeDeviceInfo`）。
+     *
+     * 字段表来自官方车机端 SDK 附带的 `CarlifeDeviceInfoProto.proto`，
+     * 这里只填手机端算授权 / 显示设备名会用到的那几个。
+     *
+     * field 14（机型）在百度组件的「已连接设备」里显示成车机名，保持中文；
+     * 其余按语义填（平台 / 厂商 / SDK / CarLife 版本）。
+     */
+    private fun sendDeviceInfo() {
+        val info = Pb.deviceInfo(
+            RECEIVER_PLATFORM, RECEIVER_VENDOR, RECEIVER_NAME,
+            RECEIVER_SDK, android.os.Build.VERSION.SDK_INT, RECEIVER_CARLIFE_VERSION
+        )
+        reply(MSG_RECEIVER_INFO, info, "device info " + Pb.dump(info))
+    }
+
     private fun reply(msgId: Int, body: ByteArray, what: String) {
         var payload = body
         val enc = encrypted && aesKey != null

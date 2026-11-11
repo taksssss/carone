@@ -333,10 +333,20 @@ public final class SelfTest {
 
     private static void testMdInfoAck() {
         String v = Pb.newMdVersion();
-        check("nonce 形如 2.0;<32hex>（" + v + "）",
+        check("Car+ 的 nonce 形如 2.0;<32hex>（" + v + "）",
                 v.matches("2\\.0;[0-9a-f]{32}"));
-        check("0x18048 整包必须是 38B（实测值，空包会让对端卡住）",
+        check("Car+ 的 0x18048 整包必须是 38B",
                 Pb.mdInfoAck(v).length == 38);
+
+        // 真 CarLife 要的是「连接时间」，不是随机串：手机端从里面解出时间拼成
+        // brand + model + sdk + 时间当成授权信息。
+        String a = Pb.newAuthRandom(0L);
+        check("对端模式的 randomValue 是 2.0;<yyyy-MM-dd-HH-mm-ss>（" + a + "）",
+                a.matches("2\\.0;\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}"));
+        check("对端模式的 randomValue 长度 23（" + a.length() + "）", a.length() == 23);
+        check("对端模式的 0x18048 整包是 25B", Pb.mdInfoAck(a).length == 25);
+        check("两种 randomValue 不能混用（hex 版解析不出时间）",
+                !Pb.newAuthRandom(0L).matches("2\\.0;[0-9a-f]{32}"));
     }
 
     private static void testCapability() {
