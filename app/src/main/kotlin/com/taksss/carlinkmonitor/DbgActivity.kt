@@ -897,8 +897,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         val want: Int
-        if (page != PAGE_CAST || p == null) {
+        if (page != PAGE_CAST || p == null || p.browserMode()) {
             // 首页/设置页：竖屏（正反都接受，别逼用户把手机转到「正」方向）
+            // 浏览器模式下的投屏页：那块画面上只剩一张状态卡（画面送去车机浏览器了），
+            // 没有要横过来的内容 —— 这时候用户是在自己手机上看地址，竖屏才对。
             want = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {
             // 投屏页：只看设置里的方向档，没有第三分支。所谓「自动」要等画面宽高才决定
@@ -3201,8 +3203,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 判据取**实际连上的那条 socket 的地址**，不看设置里的模式 —— 手动连接也可能连到
      * 本机自己（对端没开时先扫回环），那时同样不该放。
      */
+    /**
+     * 音频要不要在本机解码播放。
+     *
+     * 三个来源，任意一个成立就播：
+     * - 调试栏强制开的「本机音频」（排查用）
+     * - 对端在另一台设备上（局域网/热点连接，音频只能由我们出声）
+     * - **浏览器模式**：画面送到车机浏览器去了，声音没有别的去处 —— 车机浏览器
+     *   那点 WebAudio 撑不起这条路，所以固定在本机播
+     */
     private fun audioPlayback(): Boolean =
-        prefs?.localAudio() == true || link?.peerIsLocal() == false
+        prefs?.localAudio() == true
+                || prefs?.browserMode() == true
+                || link?.peerIsLocal() == false
 
     /**
      * 车机音频被搬进互联通道时的**强制提醒** —— 没有「不再提醒」，每轮连接都会重新判。
@@ -3871,15 +3884,34 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 用本机在局域网里的地址（不是 127.0.0.1）：浏览器跑在另一台设备上，
      * 回环地址对它没有意义。手动模式下本机就是车机侧，所以这个地址正是车机该访问的。
      */
-    private fun browserUrl(): String {
-        val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
-        val ip = LanPeers.localV4().firstOrNull { !it.isLoopbackAddress }?.hostAddress
-        return if (ip.isNullOrEmpty()) {
-            "http://本机地址:$port"
-        } else {
-            "http://" + ip + ":" + port
+    /**
+     * 车机浏览器该访问的主机部分。
+     *
+     * 三种形态地址不一样，给错就打不开：
+     * ```
+     *   单机（车联也在这台手机上）→ 127.0.0.1
+     *   开着热点（车机连我们的热点）→ AP 那块地址，如 192.168.43.1
+     *   同一个局域网           → 本机 wlan 地址，如 192.168.1.23
+     * ```
+     * 判据顺序不能反：热点开着时 wlan 往往还连着上级路由，两个地址都在，
+     * 先取局域网地址就会给错。
+     */
+    private fun browserHost(): String {
+        if (link?.peerIsLocal() == true) {
+            return "127.0.0.1"
         }
+        val ap = LanPeers.hotspotV4()
+        if (ap != null) {
+            return ap.hostAddress ?: "127.0.0.1"
+        }
+        val lan = LanPeers.localV4().firstOrNull { !it.isLoopbackAddress }
+        return lan?.hostAddress ?: "127.0.0.1"
     }
+
+    /** 车机浏览器要打开的地址。 */
+    private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
+
+    private fun browserPort(): Int = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
 
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
     private fun pickOutputMode(anchor: View) {
@@ -4082,6 +4114,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 t.text = "浏览器 " + w.clientCount() + " 个连接 · " +
                         (pump?.fpsNow() ?: 0) + " fps · " +
                         (pump?.frames() ?: 0) + " 帧已推送"
+            }
+            // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
+            // 否则用户照着旧地址打不开，还以为是服务挂了
+            val u = browserUrlText
+            if (u != null) {
+                val now = browserUrl()
+                if (u.text.toString() != now) {
+                    u.text = now
+                    AppLog.i("WEB", "Browser address -> " + now)
+                }
             }
             ui.postDelayed(this, 1000)
         }

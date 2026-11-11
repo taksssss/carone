@@ -47,6 +47,16 @@ internal object Rtc {
                 return factory != null
             }
             inited = true
+            // 先确认 JNI 生成器的几个类在。它们和 webrtc 的 jar 打在一起，但没有
+            // 任何代码直接引用，R8 很容易当成无用注解删掉 —— 那种情况下
+            // PeerConnectionFactory.initialize() 走 JNI 时找不到类，进程直接
+            // SIGABRT（不可捕获），表现是「一打开就闪退」。用 Class.forName 先探一次，
+            // 就能把它变成一条能看懂的日志。
+            if (!probe("org.jni_zero.JniZero") || !probe("org.jni_zero.JniZeroJni")) {
+                lastError = "org.jni_zero was stripped by R8 (check proguard-rules.pro)"
+                AppLog.w("RTC", "WebRTC unusable: " + lastError)
+                return false
+            }
             try {
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions
@@ -79,8 +89,14 @@ internal object Rtc {
         return factory != null
     }
 
-    fun factory(): PeerConnectionFactory? = factory
+    private fun probe(name: String): Boolean = try {
+        Class.forName(name)
+        true
+    } catch (t: Throwable) {
+        false
+    }
 
+    fun factory(): PeerConnectionFactory? = factory
     fun eglContext(): EglBase.Context? = egl?.eglBaseContext
 
     /** 退出浏览器模式时留着不释放：重建一次要一两秒，而模式开关是随手切的。 */

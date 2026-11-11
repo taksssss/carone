@@ -127,6 +127,12 @@
 #   之后，两边就对不上了，症状是「initialize 成功、一建 PeerConnection 就崩」，
 #   而且崩溃栈里全是 a.b.c，非常难查。所以整包 keep。
 -keep class org.webrtc.** { *; }
+# org.jni_zero 是 WebRTC 的 JNI 生成器运行时。它**和 webrtc 的 jar 打在一起**，
+# 但本工程没有任何代码直接引用它，R8 就当成无用注解整包删了 —— 表现是
+# ClassNotFoundException: org.jni_zero.JniZero，一启动就闪退（V151 的事故）。
+# 注解可以删，但 JniZero 本身是带静态初始化的类，必须留。
+-keep class org.jni_zero.** { *; }
+-dontwarn org.jni_zero.**
 # 硬件编码器工厂会通过 Class.forName 找厂商的编码器实现
 -keep class org.webrtc.audio.** { *; }
 -dontwarn org.webrtc.**

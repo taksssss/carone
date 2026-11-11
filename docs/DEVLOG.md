@@ -13536,3 +13536,87 @@ I/WEB: Browser touch UP   at (0,0)      of 1920x880     ← 手指跳到左上�
 → `VideoTrack` → `PeerConnection`；信令复用现有的 HTTP 服务（POST offer，
 返回 answer），ICE 只靠 host candidate（同一局域网，不需要 STUN/TURN）；
 页面 `RTCPeerConnection` 建立失败时退回 MJPEG。
+
+---
+
+## 第 142 章 一开就闪退：R8 把 jni_zero 当注解删了
+
+### 142.1 现场
+
+```
+F .carlinkmonitor: Pending exception java.lang.ClassNotFoundException: org.jni_zero.JniZero
+F libc          : Fatal signal 6 (SIGABRT) ... in tid 5883 (.carlinkmonitor)
+F DEBUG         : Abort message: 'JNI DETECTED ERROR IN APPLICATION: java_class == null'
+```
+
+**不是 Java 异常，是 abort。** `org.webrtc` 的类在 `PeerConnectionFactory.initialize()`
+里通过 JNI 去拿 `org.jni_zero.JniZero` 的 class，拿不到就把进程 abort 掉 ——
+`try/catch` 兜不住，所以看到的是「一打开就闪退」，日志里连一行应用日志都没有。
+
+### 142.2 为什么会被删
+
+`org.jni_zero` 的 22 个类**本来就打在 webrtc 的 classes.jar 里**，但本工程没有任何
+代码直接引用它们（它们只被 webrtc 的 JNI 层按名字用），R8 静态分析判为不可达 ——
+大部分还是注解，整包删掉。「编译通过、安装成功、启动即死」正是这一类错误的典型表象。
+
+第 141 章只写了 `-keep class org.webrtc.** { *; }`，漏了它的兄弟包：
+
+```
+-keep class org.jni_zero.** { *; }
+```
+
+### 142.3 顺手加一道前置检查
+
+JNI abort 不可捕获，意味着「R8 删错东西」这种事故永远只能靠装到手机上才发现。
+所以在 `Rtc.ensure()` 里先用 `Class.forName` 探一下这两个类：
+
+```kotlin
+if (!probe("org.jni_zero.JniZero") || !probe("org.jni_zero.JniZeroJni")) {
+    lastError = "org.jni_zero was stripped by R8 (check proguard-rules.pro)"
+    return false
+}
+```
+
+这样下次同样的错误会变成一行日志 + 浏览器模式自动退回 MJPEG，而不是闪退。
+
+### 142.4 同一轮里的三处行为调整
+
+**① 浏览器模式下处理音频。** 画面送去车机浏览器了，声音没有别的去处（车机浏览器
+那点 WebAudio 撑不起这条路）。`audioPlayback()` 加一条：
+
+```kotlin
+prefs?.localAudio() == true || prefs?.browserMode() == true || link?.peerIsLocal() == false
+```
+
+顺带也消掉了「本机自连 + 浏览器模式」时那条强制提醒 —— 既然真的在本机播了，
+就不该再叫用户去关「互联通道传输音频」。
+
+**② 浏览器模式下首页/投屏页保持竖屏。** 投屏页这时候只剩一张状态卡，没有要横过来的
+内容，而用户正在自己手机上看地址。`applyOrientation()` 的判据加 `p.browserMode()`。
+
+**③ 访问地址按网络形态给。** 以前一律给 wlan 地址，热点场景下是错的
+（热点开着时 wlan 往往还连着上级路由，两个地址都在）：
+
+```
+单机（车联也在这台手机上）  → 127.0.0.1
+开着热点（车机连我们的热点）→ AP 那块地址，如 192.168.43.1
+同一局域网                 → 本机 wlan 地址，如 192.168.1.23
+```
+
+`LanPeers.hotspotV4()`：先按接口名找（`ap0` / `wlan1` / `swlan0` / `softap0`，各家叫法不一），
+名字都不像再退回 `192.168.43.x` 网段。判据顺序不能反 —— 先取局域网地址就会给错。
+状态卡上的地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映，否则用户照着
+旧地址打不开还以为服务挂了。
+
+### 142.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **132 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| dex | `org/jni_zero/JniZero`、`JniZeroJni` 均在（上一版是 0） |
+| `aapt2 dump badging` | `versionCode='153' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机验收：装上直接启动不应再闪退；开一次浏览器模式，日志里应是
+`I/RTC: WebRTC ready`。之后才是第 142 章之后要做的真正 RTC 链路。
