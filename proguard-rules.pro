@@ -119,3 +119,17 @@
 -dontwarn org.jetbrains.annotations.**
 -dontwarn kotlin.annotations.jvm.**
 -dontwarn androidx.media3.**
+
+# ------------------------------------------------------------ ⑤ WebRTC（浏览器模式）
+# org.webrtc 的 Java 层和 native 层是**互相按名字找对方**的：
+#   native 回调 Java 靠 `Java_org_webrtc_...` 的 JNI 命名，Java 调 native 靠
+#   `@CalledByNative` / `@NativeClassQualifiedName` 注解。R8 把类名改成 a/b/c
+#   之后，两边就对不上了，症状是「initialize 成功、一建 PeerConnection 就崩」，
+#   而且崩溃栈里全是 a.b.c，非常难查。所以整包 keep。
+-keep class org.webrtc.** { *; }
+# 硬件编码器工厂会通过 Class.forName 找厂商的编码器实现
+-keep class org.webrtc.audio.** { *; }
+-dontwarn org.webrtc.**
+# WebRTC 的 jar 里带 androidx.annotation 的注解引用（编译期罢了，运行时不读）。
+# 本工程刻意不引 androidx，所以这里的缺类只告警不报错。
+-dontwarn androidx.annotation.**

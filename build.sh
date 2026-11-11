@@ -56,8 +56,8 @@ VMINOR=3
 #
 # 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
 # 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
-VBASE=150
-VCODE=150
+VBASE=151
+VCODE=151
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -228,6 +228,19 @@ if [ ! -f "$KS" ]; then
     -keystore "$KS" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
     -storepass "$KS_PASS" -keypass "$KS_PASS" \
     -dname "CN=CarLifeDbg, OU=dev, O=ocar, L=NA, ST=NA, C=CN" >/dev/null 2>&1
+fi
+
+# 原生库：WebRTC 的 libjingle_peerconnection_so.so。
+# aapt2 link 只处理 res/manifest，不认 lib/ —— 这一步得自己把 .so 塞进 zip。
+# 用 jar 而不是 zip：Windows 上 git-bash 未必带 zip，JDK 一定有。
+# 路径必须是 lib/<abi>/xxx.so，打包器只认这个位置。
+if [ -d "$ROOT/libs/jni/lib" ]; then
+  echo "    + 原生库"
+  "$JDK_WIN/bin/jar.exe" uf "$ROOT_WIN/build/unsigned.apk" -C "$ROOT_WIN/libs/jni" lib || {
+    echo "    !! 塞 .so 失败，包会缺 native 库（浏览器模式起不来）" >&2
+  }
+else
+  echo "    !! libs/jni/lib 不存在：跑一次 fetch-deps.sh，否则浏览器模式起不来" >&2
 fi
 
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"

@@ -319,9 +319,11 @@ class WebBridge(
 <script>
 (function(){
   var w=document.getElementById('wrap'), v=document.getElementById('v'), tip=document.getElementById('tip');
-  var down=false, lastT=0;
+  var down=false, lastT=0, lx=0, ly=0;
   function send(a,x,y){ new Image().src='/touch?a='+a+'&x='+x.toFixed(4)+'&y='+y.toFixed(4)+'&t='+Date.now(); }
+  // 拿不到坐标就返回 null：touchend 没有 clientX，老浏览器 pointer 事件也未必有
   function pos(e){
+    if(!e || e.clientX===undefined || e.clientY===undefined) return null;
     var r=v.getBoundingClientRect(), cw=r.width, ch=r.height;
     var iw=v.naturalWidth||16, ih=v.naturalHeight||9;
     // object-fit:contain 的黑边不算画面
@@ -331,13 +333,15 @@ class WebBridge(
     if(cx<0)cx=0; if(cx>1)cx=1; if(cy<0)cy=0; if(cy>1)cy=1;
     return [cx,cy];
   }
-  function onDown(e){ e.preventDefault(); down=true; var p=pos(e); send(0,p[0],p[1]); }
+  function onDown(e){ e.preventDefault(); down=true; var p=pos(e); if(!p) return; lx=p[0]; ly=p[1]; send(0,lx,ly); }
   function onMove(e){
     if(!down) return; e.preventDefault();
     var now=Date.now(); if(now-lastT<50) return; lastT=now;
-    var p=pos(e); send(2,p[0],p[1]);
+    var p=pos(e); if(!p) return; lx=p[0]; ly=p[1]; send(2,lx,ly);
   }
-  function onUp(e){ if(!down) return; down=false; e.preventDefault(); var p=pos(e); send(1,p[0],p[1]); }
+  // 抬起**一律用最后一次已知坐标**：touchend/pointercancel 常常没有坐标，
+  // 以前那样算出来是 NaN，服务端 toInt() 变成 0，手指就跳到左上角再松开
+  function onUp(e){ if(!down) return; down=false; if(e&&e.preventDefault) e.preventDefault(); send(1,lx,ly); }
   if(window.PointerEvent){
     w.addEventListener('pointerdown',onDown,false);
     w.addEventListener('pointermove',onMove,false);

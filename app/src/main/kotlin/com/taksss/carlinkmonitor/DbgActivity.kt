@@ -3921,6 +3921,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun startBrowser() {
+        // WebRTC 单例先建起来：它的成败决定浏览器页面走 WebRTC 还是退回 MJPEG，
+        // 所以要在页面被打开之前就知道结果（页面靠 /state 读）。
+        val rtcOk = Rtc.ensure(this)
+        AppLog.i("WEB", "Browser mode: WebRTC " + (if (rtcOk) "ready" else "unavailable ("
+                + (Rtc.lastError ?: "unknown") + "), falling back to MJPEG"))
         var w = web
         if (w == null) {
             val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
@@ -3979,6 +3984,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 浏览器里的触摸 → 车联触摸消息。坐标按画面尺寸换算，和本机投屏页同一套编码。 */
     private fun sendBrowserTouch(action: Int, x: Float, y: Float) {
         val lk = link ?: return
+        // 页面那边已经把坐标夹到 0..1；这里再挡一道 NaN —— 老浏览器在某些事件上
+        // 拿不到 clientX，算出来是 NaN，toInt() 会变成 0，手指就跳到左上角
+        if (x.isNaN() || y.isNaN()) {
+            return
+        }
         val pic = pictureSize()
         if (pic[0] <= 0 || pic[1] <= 0) {
             return
