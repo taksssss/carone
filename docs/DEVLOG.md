@@ -13459,3 +13459,80 @@ GET /touch?a=0|1|2&x=0.51&y=0.42      0=按下 1=抬起 2=移动
 
 真机验收：首页把「输出方式」改成浏览器 → 弹窗给出地址 → 车机浏览器打开它，
 应能看到画面并点得动；投屏页状态卡上的「fps / 帧已推送」会一直涨。
+
+---
+
+## 第 141 章 上 WebRTC 之前，先把 aar 塞进没有 Gradle 的构建链
+
+### 141.1 为什么必须换掉 MJPEG
+
+第 140 章那条路的开销是固定的两道：`PixelCopy` 把像素从 GPU 拷到 CPU，再
+`Bitmap.compress(JPEG)` 压一遍。1920×880 下每帧这两步就要几十毫秒，10fps 是它的
+天花板 —— 调参数只会让画质/带宽变差，不会让帧率变高。
+
+WebRTC 把这两道全省了：解码器的输出可以直接进 `SurfaceTexture`（OES 纹理），
+WebRTC 拿着纹理喂**硬件** H.264 编码器，全程不出 GPU。
+
+### 141.2 难点不在 WebRTC，在「没有 Gradle」
+
+```
+libs/raw/webrtc-150.7871.04.aar   49MB（四个 ABI + classes.jar + res）
+  ├─ classes.jar                → libs/jar/webrtc-150.jar     （编译期 classpath）
+  └─ jni/arm64-v8a/*.so  12MB   → libs/jni/lib/arm64-v8a/     （打进 APK）
+```
+
+三处都要动，缺一处就是「能编译、装上去跑不起来」：
+
+**① classpath** —— `libs/jar/*.jar` 本来就被 `check.sh`/`build.sh` 通配进去了，
+丢进去即可。
+
+**② 打进 APK** —— `aapt2 link` 只吃 res 和 manifest，**不认 `lib/`**。所以 link
+之后要用 `jar uf` 把 `lib/` 追加进 zip。用 `jar` 不用 `zip`：Windows 上 git-bash
+未必带 zip，而 JDK 一定有（构建本来就依赖 JDK）。
+
+**③ keep 规则** —— `org.webrtc` 的 Java 层和 native 层是**按名字互找**的：
+native 侧靠 `Java_org_webrtc_...` 的 JNI 命名，Java 侧靠 `@CalledByNative` 注解。
+R8 把类改名成 a/b/c 之后两边对不上，症状极具迷惑性 ——
+`initialize()` 成功，一 `createPeerConnectionFactory()` 就崩，崩溃栈全是 a.b.c。
+所以 `-keep class org.webrtc.** { *; }`。
+
+### 141.3 两件要先验证的事
+
+**16KB 页**：targetSdk 36 在 Android 15+ 上拒绝加载按 4KB 对齐的 .so。用
+`llvm-readelf -l` 看 LOAD 段的 `align` —— 这份是 `0x4000`，合格。
+
+**签名**：`jar uf` 改的是 unsigned.apk（签名之前），签名步骤在最后，所以输出仍是
+`bc748e46…`，可覆盖安装。包从 1.4MB 变成 7.4MB（12MB 的 .so 压完约 6MB）。
+
+### 141.4 顺手修掉日志暴露的触摸 bug
+
+19:11 那份日志里有一串：
+
+```
+I/WEB: Browser touch DOWN at (1254,595) of 1920x880
+I/WEB: Browser touch UP   at (0,0)      of 1920x880     ← 手指跳到左上角再松开
+```
+
+`touchend` 事件没有 `clientX`，页面里 `pos()` 算出 NaN，`toFixed(4)` 出来是
+`"NaN"`，服务端 `toFloatOrNull()` 本该丢掉，但 `coerceIn(0f,1f)` 对 NaN 是恒等，
+最后 `(NaN * 1920).toInt()` = **0**。表现就是每次抬起前画面里多一次「划到左上角」。
+
+改法：抬起一律用**最后一次已知坐标**（`lx/ly`），页面与 Kotlin 侧各加一道拦截。
+
+### 141.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **132 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| APK 内容 | `lib/arm64-v8a/libjingle_peerconnection_so.so`（12,266,048B）在包里 |
+| .so 页对齐 | LOAD `align=0x4000`（16KB），满足 targetSdk 36 |
+| R8 | `org/webrtc/PeerConnectionFactory`、`SurfaceTextureHelper`、`VideoFrame` 均在 |
+| 签名 | `bc748e46…` 未变 |
+| 产物 | `dist/CarLinkMonitor-0.3.0.apk`（7,452,067 字节，versionCode 151） |
+
+下一步（第 142 章）才是真正的 RTC 链路：解码器输出改喂 `SurfaceTextureHelper`
+（只在浏览器模式下换，投屏模式仍解到 SurfaceView，不碰主链路）→ `VideoSource`
+→ `VideoTrack` → `PeerConnection`；信令复用现有的 HTTP 服务（POST offer，
+返回 answer），ICE 只靠 host candidate（同一局域网，不需要 STUN/TURN）；
+页面 `RTCPeerConnection` 建立失败时退回 MJPEG。
