@@ -111,6 +111,31 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("localAudio", v).commit()
     }
 
+    /**
+     * 输出方式：`false` = 投屏画面（默认），`true` = 浏览器模式。
+     *
+     * 浏览器模式下本机不再显示投屏画面，改成起一个 HTTP 服务，让车机上的浏览器
+     * 打开一个地址就能看画面、能点。开关本身不改变链路 —— 解码、音频、触摸回注
+     * 全都照旧，只是画面多走一路 MJPEG 出去。
+     */
+    fun browserMode(): Boolean = sp.getBoolean("browserMode", false)
+
+    fun setBrowserMode(v: Boolean) {
+        sp.edit().putBoolean("browserMode", v).commit()
+    }
+
+    /** 浏览器模式的端口。默认 8099，避开 CarLife 自己那七个端口。 */
+    fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
+
+    /** 画面上限宽度（越小越省带宽，车机浏览器多半只有 1280 宽）。 */
+    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1280)
+
+    /** MJPEG 帧率。默认 10 —— 再高就是纯烧 CPU，车机浏览器的刷新也跟不上。 */
+    fun browserFps(): Int = sp.getInt("browserFps", 10)
+
+    /** JPEG 质量。 */
+    fun browserQuality(): Int = sp.getInt("browserQuality", 55)
+
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)
 

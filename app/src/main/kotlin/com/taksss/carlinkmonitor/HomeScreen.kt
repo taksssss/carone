@@ -49,6 +49,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         /** 点「投屏画面」那一行：选编码尺寸 —— 屏幕分辨率 / 缩放分辨率 / 随车联设置。 */
         fun onPickResolution(anchor: View)
 
+        /** 点「输出方式」那一行：投屏画面 / 浏览器。 */
+        fun onPickOutput(anchor: View)
+
         fun onAutoConnect(v: Boolean)
     }
 
@@ -58,6 +61,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val stateDetail: TextView
     private val primary: TextView
     private val orientRow: Ui.Row
+    private val outputRow: Ui.Row
     private val castResRow: Ui.Row
     private val autoRow: Ui.Row
     private val notice: TextView
@@ -77,6 +81,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private var lastAction: String? = null
     private var lastNotice: String? = null
     private var lastCastRes: String? = null
+    private var lastOutput: String? = null
     private var lastTone = -1
     private var lastEnabled = false
     private var lastSegs = -1
@@ -227,6 +232,17 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         // 曾经下面还有一行「手机屏幕」（本机屏多大）。删掉的原因：本机屏尺寸是**常量**，
         // 永远不变，而「投屏画面」里选「屏幕分辨率（1264×2780）」时已经把这个数字写在
         // 选项里了 —— 同一页重复一次，只是多一行要读的字，还容易被当成「投屏现在这么大」。
+        // 「输出方式」放在这一组最上面：它决定这块画面**去哪儿**，下面两行决定它**多大、朝哪**。
+        // 浏览器模式下本机不再显示投屏画面，车机用自带的浏览器打开一个地址就能看能点 ——
+        // 靠的是本机起的一个 HTTP 服务（见 WebBridge）。
+        outputRow = Ui.row(
+            c, "输出方式", null,
+            if (p.browserMode()) "浏览器" else "投屏画面",
+            true, picker = true
+        ) { v -> a.onPickOutput(v) }
+        outputRow.value?.setTextColor(Ui.PRIMARY)
+        res.addView(outputRow.view)
+        Ui.divider(res, c)
         castResRow = Ui.row(c, "投屏画面", null, "—", true, picker = true) { v -> a.onPickResolution(v) }
         // 这一行是「可点进去改」的，值用强调色（参考应用里那种蓝色取值）
         castResRow.value?.setTextColor(Ui.PRIMARY)
@@ -320,6 +336,14 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         if (cast != lastCastRes) {
             lastCastRes = cast
             castResRow.value?.text = cast
+        }
+    }
+
+    /** 「输出方式」那一行的值：投屏画面 / 浏览器。 */
+    fun setOutput(name: String) {
+        if (name != lastOutput) {
+            lastOutput = name
+            outputRow.value?.text = name
         }
     }
 

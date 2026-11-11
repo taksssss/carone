@@ -239,6 +239,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var root: FrameLayout? = null
     private var surfaceView: SurfaceView? = null
 
+    // ---------------------------------------------------------- 浏览器模式
+    private var web: WebBridge? = null
+    private var pump: FramePump? = null
+    private var browserOverlay: View? = null
+    private var browserUrlText: TextView? = null
+    private var browserStatText: TextView? = null
+
     /**
      * SurfaceView 的回调。
      *
@@ -1134,6 +1141,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 而不是往一个已经没有视图的实例上派发。
         alive = false
         ui.removeCallbacksAndMessages(null)
+        // 浏览器服务与帧泵都要停：它们各有一条线程和一个 listening socket，
+        // 留着就是泄漏一个端口（下次进来 bind 会失败）
+        stopBrowser()
         // 从保活服务上摘掉自己：服务可能比 Activity 活得久（Activity 被系统收走、
         // 链路留给下一个实例的那种情况），那时通知按钮该走兜底路径。
         // 弱引用本来也会随 GC 失效，这里只是把那个窗口提前关掉。
@@ -2558,6 +2568,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 pickResolution(anchor)
             }
 
+            override fun onPickOutput(anchor: View) {
+                pickOutputMode(anchor)
+            }
+
             override fun onAutoConnect(v: Boolean) {
                 setAutoConnect(v, "home")
             }
@@ -2746,6 +2760,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 表现就是「刚看到启动画面就闪退」。
         setContentView(rt)
         showPage(PAGE_HOME)
+        // 上次退出时是浏览器模式：启动就把它接上，不必先进一次投屏页。
+        // 放在 showPage 之后 —— 帧泵要绑的 SurfaceView 是在建界面时创建的。
+        ui.post { syncBrowserMode() }
     }
 
     /** 让一层避开系统栏（只用于竖屏的首页与设置页）。 */
@@ -2966,6 +2983,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             topRetry = false
             ui.post { syncTopArea() }
             ui.postDelayed({ syncTopArea() }, 200)
+            // 浏览器模式：进来就把服务和帧泵对齐 —— Surface 可能在别处被换过
+            // （换分辨率、切后台回来），旧引用抓不到帧，必须按当前这块重挂。
+            syncBrowserMode()
         }
         if (p == PAGE_HOME) {
             refreshHome()
@@ -3843,6 +3863,220 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * **没选过时默认是「缩放分辨率」**（见 `CarlifePlusLink.sizeMode`），所以它排第一；
      * 想要全分辨率选第二项，选过就一直沿用。所以这里的 `cur` 要问链路，不能只看偏好。
      */
+    // ------------------------------------------------------------ 浏览器模式
+
+    /**
+     * 车机浏览器要打开的地址。
+     *
+     * 用本机在局域网里的地址（不是 127.0.0.1）：浏览器跑在另一台设备上，
+     * 回环地址对它没有意义。手动模式下本机就是车机侧，所以这个地址正是车机该访问的。
+     */
+    private fun browserUrl(): String {
+        val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+        val ip = LanPeers.localV4().firstOrNull { !it.isLoopbackAddress }?.hostAddress
+        return if (ip.isNullOrEmpty()) {
+            "http://本机地址:$port"
+        } else {
+            "http://" + ip + ":" + port
+        }
+    }
+
+    /** 首页「输出方式」：投屏画面 / 浏览器。 */
+    private fun pickOutputMode(anchor: View) {
+        val items = arrayOf("投屏画面（本机显示）", "浏览器（车机浏览器打开）")
+        val cur = if (prefs?.browserMode() == true) 1 else 0
+        Ui.dropdown(this, anchor, items, cur) { idx ->
+            val browser = idx == 1
+            if (prefs?.browserMode() == browser) {
+                // 选的还是当前那个：不重启服务，但把地址再报一遍 —— 用户点它多半是想看地址
+                if (browser) {
+                    alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrl())
+                }
+                return@dropdown
+            }
+            prefs?.setBrowserMode(browser)
+            AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (MJPEG over HTTP)"
+                                               else "cast screen"))
+            home?.setOutput(if (browser) "浏览器" else "投屏画面")
+            syncBrowserMode()
+            if (browser) {
+                alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrl()
+                        + "\n\n本机不再显示投屏画面；触摸在浏览器里点，会回传到手机上。")
+            } else {
+                hint("已改回投屏画面")
+            }
+        }
+    }
+
+    /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
+    private fun syncBrowserMode() {
+        val want = prefs?.browserMode() == true
+        if (!want) {
+            stopBrowser()
+            hideBrowserOverlay()
+            return
+        }
+        startBrowser()
+        showBrowserOverlay()
+    }
+
+    private fun startBrowser() {
+        var w = web
+        if (w == null) {
+            val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+            w = WebBridge(port, object : WebBridge.Listener {
+                override fun onBrowserTouch(action: Int, x: Float, y: Float) {
+                    sendBrowserTouch(action, x, y)
+                }
+
+                override fun stateJson(): String {
+                    val pic = pictureSize()
+                    val up = (link?.connectedCount() ?: 0) > 0
+                    return "{\"connected\":" + (if (up) "true" else "false") +
+                            ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
+                            ",\"fps\":" + (pump?.fpsNow() ?: 0) +
+                            ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
+                }
+
+                override fun hasFrame(): Boolean = (pump?.frames() ?: 0) > 0
+            })
+            w.start()
+            web = w
+        }
+        attachPump()
+    }
+
+    /**
+     * 帧泵绑定当前那块 SurfaceView。
+     *
+     * Surface 会在换分辨率 / 切页回来时被整块换掉（[rebuildSurface]），旧引用
+     * 指向一个 `isValid == false` 的 surface，抓帧会一直失败 —— 所以这里每次都重挂。
+     */
+    private fun attachPump() {
+        val sv = surfaceView ?: return
+        val w = web ?: return
+        val old = pump
+        if (old != null) {
+            old.stop()
+        }
+        val p = FramePump(
+            prefs?.browserFps() ?: 10,
+            prefs?.browserMaxWidth() ?: 1280,
+            prefs?.browserQuality() ?: 55
+        ) { jpeg -> w.publish(jpeg) }
+        p.start(sv)
+        pump = p
+    }
+
+    private fun stopBrowser() {
+        pump?.stop()
+        pump = null
+        web?.stop()
+        web = null
+        ui.removeCallbacks(browserTick)
+    }
+
+    /** 浏览器里的触摸 → 车联触摸消息。坐标按画面尺寸换算，和本机投屏页同一套编码。 */
+    private fun sendBrowserTouch(action: Int, x: Float, y: Float) {
+        val lk = link ?: return
+        val pic = pictureSize()
+        if (pic[0] <= 0 || pic[1] <= 0) {
+            return
+        }
+        val px = (x * pic[0]).toInt().coerceIn(0, pic[0] - 1)
+        val py = (y * pic[1]).toInt().coerceIn(0, pic[1] - 1)
+        val code = when (action) {
+            0 -> MotionEvent.ACTION_DOWN
+            1 -> MotionEvent.ACTION_UP
+            else -> MotionEvent.ACTION_MOVE
+        }
+        val ok = lk.sendTouch(CarlifeTouch.MSG_ACTION, CarlifeTouch.actionBody(code, px, py))
+        // 移动每 50ms 一条，全打日志会淹掉现场；只在按下/抬起各记一行
+        if (code != MotionEvent.ACTION_MOVE) {
+            AppLog.i("WEB", "Browser touch " + (if (code == MotionEvent.ACTION_DOWN) "DOWN" else "UP")
+                    + " at (" + px + "," + py + ") of " + pic[0] + "x" + pic[1]
+                    + (if (ok) "" else " - send failed"))
+        }
+    }
+
+    private fun buildBrowserOverlay(): View {
+        val box = FrameLayout(this)
+        box.setBackgroundColor(Color.BLACK)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER
+        val pad = dp(24)
+        col.setPadding(pad, pad, pad, pad)
+
+        val title = TextView(this)
+        title.text = "浏览器模式"
+        title.setTextColor(Color.WHITE)
+        title.textSize = 22f
+        title.gravity = Gravity.CENTER
+        col.addView(title)
+
+        val url = TextView(this)
+        url.setTextColor(Ui.PRIMARY)
+        url.textSize = 18f
+        url.gravity = Gravity.CENTER
+        col.addView(url)
+        browserUrlText = url
+
+        val tip = TextView(this)
+        tip.text = "在车机的浏览器里打开上面的地址\n本机不显示画面，触摸在浏览器里点"
+        tip.setTextColor(Color.GRAY)
+        tip.textSize = 13f
+        tip.gravity = Gravity.CENTER
+        val tipLp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
+        tipLp.topMargin = dp(12)
+        col.addView(tip, tipLp)
+
+        val stat = TextView(this)
+        stat.setTextColor(Color.GRAY)
+        stat.textSize = 12f
+        stat.gravity = Gravity.CENTER
+        val statLp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
+        statLp.topMargin = dp(18)
+        col.addView(stat, statLp)
+        browserStatText = stat
+
+        box.addView(col, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.CENTER))
+        return box
+    }
+
+    private fun showBrowserOverlay() {
+        val layer = castLayer as? ViewGroup ?: return
+        var ov = browserOverlay
+        if (ov == null) {
+            ov = buildBrowserOverlay()
+            browserOverlay = ov
+            layer.addView(ov, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+        }
+        ov.visibility = View.VISIBLE
+        browserUrlText?.text = browserUrl()
+        ui.removeCallbacks(browserTick)
+        ui.post(browserTick)
+    }
+
+    private fun hideBrowserOverlay() {
+        browserOverlay?.visibility = View.GONE
+        ui.removeCallbacks(browserTick)
+    }
+
+    /** 一行状态：浏览器连了几个、帧率多少 —— 用户报「打不开/很卡」时先看它。 */
+    private val browserTick = object : Runnable {
+        override fun run() {
+            val t = browserStatText
+            val w = web
+            if (t != null && w != null) {
+                t.text = "浏览器 " + w.clientCount() + " 个连接 · " +
+                        (pump?.fpsNow() ?: 0) + " fps · " +
+                        (pump?.frames() ?: 0) + " 帧已推送"
+            }
+            ui.postDelayed(this, 1000)
+        }
+    }
+
     private fun pickResolution(anchor: View) {
         val lk = link ?: return
         val s = encodeScreenSize()
