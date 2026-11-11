@@ -1283,10 +1283,11 @@ class CarlifePlusLink {
                 // （整个包被混淆成 a.smali、a0.smali…），所以这里**四个都填车联小屏**：
                 // 读哪个都对，总不会再显示成「百度CarLife+」那个默认值。
                 // 对端只校验非空且 ≤1024 字节（见 Pb.receiverInfo），中文没有风险。
-                val info = Pb.receiverInfo(
-                    RECEIVER_PLATFORM, RECEIVER_VENDOR, RECEIVER_NAME, RECEIVER_VERSION
+                val info = Pb.deviceInfo(
+                    RECEIVER_PLATFORM, RECEIVER_VENDOR, RECEIVER_NAME,
+                    RECEIVER_SDK, android.os.Build.VERSION.SDK_INT, RECEIVER_CARLIFE_VERSION
                 )
-                reply(MSG_RECEIVER_INFO, info, "receiver info " + Pb.dump(info))
+                reply(MSG_RECEIVER_INFO, info, "device info " + Pb.dump(info))
                 reply(
                     MSG_CHANNEL_INFO,
                     Pb.channelInfo(RECEIVER_ID, UUID.randomUUID().toString(), 1, "127.0.0.1"),
@@ -2302,11 +2303,18 @@ class CarlifePlusLink {
         /** 通道名 / 接收端标识（纯 ASCII，某些对端会把它当 URI 片段拼）。 */
         const val RECEIVER_ID = "carlinkmonitor-receiver"
 
+        /** `CarlifeDeviceInfo.sdk`（field 20）：Android API 级别的**字符串**，不是版本号。 */
+        const val RECEIVER_SDK = "37"
+
         /**
-         * 版本位。参考实现放的是 `Build.VERSION.SDK_INT`，但那不是「HU SDK 版本」，
-         * 手机端很可能拿它比一个最低版本 —— "1.0" 无论按哪种解释都太低。
+         * `CarlifeDeviceInfo.carlifeversion`（field 24）—— **车机端 CarLife 的版本**。
+         *
+         * 这一位以前根本没发。手机端判「车机版本是否受支持」看的就是它，
+         * 缺了直接回 `0x1004b {1:0}`（授权失败）、11 秒后断连。
+         *
+         * 取值来自车机端 APK 里唯一的版本号常量 `4.1.9.3`。
          */
-        const val RECEIVER_VERSION = "8.4.0"
+        const val RECEIVER_CARLIFE_VERSION = "4.1.9.3"
 
         private const val RX_VERSION = 0x10002
         private const val RX_MD_INFO = 0x10004

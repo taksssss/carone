@@ -316,6 +316,19 @@ public final class SelfTest {
                 Pb.dump(new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF}).startsWith("raw "));
         check("嵌套字段摊成内层 {}，且长度对不上时打字节数",
                 Pb.dump(Pb.mdInfoAck(Pb.newMdVersion())).startsWith("{1:\""));
+
+        // 0x18003 按真实 proto（CarlifeDeviceInfo）的字段语义：1 os / 4 brand /
+        // 14 model / 20 sdk / 21 sdk_int / 24 carlifeversion。field 24 是手机端
+        // 判「车机版本」的那一位，曾经整位缺失 —— 缺了就回 0x1004b {1:0}。
+        String dev = Pb.dump(Pb.deviceInfo("Android", "Baidu", "车联小屏", "37", 37, "4.1.9.3"));
+        check("deviceInfo 带 carlifeversion（field 24）",
+                dev.contains("24:\"4.1.9.3\""));
+        check("deviceInfo 带 sdk_int（field 21）",
+                dev.contains("21:37"));
+        check("deviceInfo 的 20 号是 API 级字符串，不是版本号",
+                dev.contains("20:\"37\""));
+        check("deviceInfo 四个字段各就各位（21/24 都是两字节 tag）",
+                dev.startsWith("{1:\"Android\" 4:\"Baidu\" 14:\"车联小屏\""));
     }
 
     private static void testMdInfoAck() {

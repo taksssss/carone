@@ -236,6 +236,42 @@ object Pb {
     }
 
     /**
+     * 0x18003 —— 车机自己的设备信息，对应 SDK 里的 `CarlifeDeviceInfo`。
+     *
+     * 字段语义**不是猜的**，来自随车机端 APK 附带的 `CarlifeDeviceInfoProto.proto`：
+     * ```
+     *   1 os            4 brand        5 cpu_abi      9 fingerprint   13 manufacturer
+     *   14 model        19 release     20 sdk        21 sdk_int       24 carlifeversion
+     * ```
+     * 之前我们只发 1/4/14/20，还把 `sdk`（该填 "37" 这种 API 级别字符串）填成了
+     * "8.4.0"，而决定「车机版本」的 **field 24 carlifeversion 一个字节都没发**。
+     * 手机端因此判不出我们有 CarLife 能力，回 `0x1004b {1:0}`（授权失败），
+     * 11 秒后关掉全部通道 —— 现场日志就是这个形状。
+     *
+     * 只发「非空且有意义」的那几个：缺省字段 protobuf 会当成空串，填太多反而
+     * 多几处可能被判伪的地方。
+     */
+    @JvmStatic
+    fun deviceInfo(
+        os: String,
+        brand: String,
+        model: String,
+        sdk: String,
+        sdkInt: Int,
+        carlifeVersion: String
+    ): ByteArray {
+        val out = ByteArrayOutputStream(64)
+        strField(out, 1, os)
+        strField(out, 4, brand)
+        strField(out, 14, model)
+        strField(out, 20, sdk)
+        writeVarint(out, tag(21, 0).toLong())
+        writeVarint(out, sdkInt.toLong())
+        strField(out, 24, carlifeVersion)
+        return out.toByteArray()
+    }
+
+    /**
      * 0x18003 —— 车机自身的元信息，`k4$f.c()` 写四个字符串字段：
      * `field 1 / 4 / 14 / 20`（14 与 20 的 tag 是两字节 varint）。
      *
