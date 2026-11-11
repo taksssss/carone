@@ -10,7 +10,6 @@ import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -1304,10 +1303,16 @@ class CarlifePlusLink {
                 if (!peerMode) {
                     sendDeviceInfo()
                 }
+                // 0x18027 = `CarlifeStatisticsInfo`。第 4 个字段是**车机渠道号**，
+                // 手机端拿它去 `setVehicleChannel()` → `checkChannel()`，是授权判定
+                // 的一环；这里以前填的是 "127.0.0.1"（当成地址了），格式就不对。
                 reply(
                     MSG_CHANNEL_INFO,
-                    Pb.channelInfo(RECEIVER_ID, UUID.randomUUID().toString(), 1, "127.0.0.1"),
-                    "uuid / channel"
+                    Pb.channelInfo(
+                        RECEIVER_ID, RECEIVER_CARLIFE_VERSION, RECEIVER_VERSION_CODE,
+                        RECEIVER_CHANNEL
+                    ),
+                    "statistics info (channel=" + RECEIVER_CHANNEL + ")"
                 )
                 // 0x18052 = 手机侧的 98386 HU_FEATURE_CONFIG。除了内容加密，**必须**带上
                 // DISABLE_RESOLUTION_OPTION=1：不开它，引擎会把 0x18007 报的宽按档位表
@@ -2275,7 +2280,7 @@ class CarlifePlusLink {
         /** 车机元信息（收到 0x10049 后连发三条之一）。 */
         const val MSG_RECEIVER_INFO = 0x18003
 
-        /** UUID / 通道描述。 */
+        /** 统计信息（含车机渠道号）。 */
         const val MSG_CHANNEL_INFO = 0x18027
 
         /** MD_INFO 的应答。 */
@@ -2357,6 +2362,18 @@ class CarlifePlusLink {
          * 取值来自车机端 APK 里唯一的版本号常量 `4.1.9.3`。
          */
         const val RECEIVER_CARLIFE_VERSION = "4.1.9.3"
+
+        /**
+         * 车机渠道号（`CarlifeStatisticsInfo.channel`，0x18027 的第 4 个字段）。
+         *
+         * 手机端 `VehicleChannelUtils.checkChannel()` 的规则（反编译 8.8.4 得到）：
+         * 非空、匹配 `2\d{7}`、且**不等于** `20000000`（AFTERMARKET，售后渠道）。
+         * `20011100` 是 `VEHICLE_CHANNEL_NORMAL`，最中性的一个合法值。
+         */
+        const val RECEIVER_CHANNEL = "20011100"
+
+        /** `CarlifeStatisticsInfo.versionCode` —— 只进统计，手机端不据此判定。 */
+        const val RECEIVER_VERSION_CODE = 1
 
         private const val RX_VERSION = 0x10002
         private const val RX_MD_INFO = 0x10004

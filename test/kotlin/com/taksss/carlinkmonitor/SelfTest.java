@@ -37,6 +37,7 @@ public final class SelfTest {
         testHello();
         testPbDump();
         testMdInfoAck();
+        testStatisticsInfo();
         testCapability();
         testVideoFormat();
         testParseVideoFormat();
@@ -347,6 +348,17 @@ public final class SelfTest {
         check("对端模式的 0x18048 整包是 25B", Pb.mdInfoAck(a).length == 25);
         check("两种 randomValue 不能混用（hex 版解析不出时间）",
                 !Pb.newAuthRandom(0L).matches("2\\.0;[0-9a-f]{32}"));
+    }
+
+    private static void testStatisticsInfo() {
+        // 0x18027 是 CarlifeStatisticsInfo：1 cuid / 2 versionName / 3 versionCode /
+        // 4 channel。手机端把 field 4 当车机渠道号送去 checkChannel，格式不对就参与不了授权。
+        String dumped = Pb.dump(Pb.channelInfo("carlinkmonitor-receiver", "0.3.0", 1, "20011100"));
+        check("0x18027 摊开后 1/2/3/4 各就各位（" + dumped + "）",
+                dumped.startsWith("{1:\"carlinkmonitor-receiver\" 2:\"0.3.0\" 3:1 4:\"20011100\""));
+        check("渠道号必须是 8 位、以 2 开头", "20011100".matches("2\\d{7}"));
+        check("渠道号不能是售后渠道 20000000",
+                !"20011100".equals("20000000") && "20000000".matches("2\\d{7}"));
     }
 
     private static void testCapability() {

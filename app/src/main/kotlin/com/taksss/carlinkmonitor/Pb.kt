@@ -292,8 +292,19 @@ object Pb {
     }
 
     /**
-     * 0x18027 —— UUID / 通道描述，`k4$f.j()` 的七个字段：
-     * `1,2:string  3:int  4:string  5=1  6=0  7=0`。
+     * 0x18027 —— `CarlifeStatisticsInfo`（本应用用作「通道 + 统计信息」）。
+     *
+     * ```
+     *   1 cuid            2 versionName     3 versionCode
+     *   4 channel         5 connectCount    6 connectSuccessCount   7 connectTime
+     * ```
+     *
+     * **field 4 是车机渠道号**（形如 `20011100`），不是随便一个字符串：
+     * 手机端 `handleMessage` 的 0x18027 分支会拿它去 `CarlifeUtil.setVehicleChannel()`，
+     * 再经 `VehicleChannelUtils.checkChannel()` 参与授权判定 —— `checkChannel` 只放行
+     * 匹配 `2\d{7}` 且不等于 `20000000`（AFTERMARKET，售后渠道）的值。
+     *
+     * 以前这里第 4 字段填的是 `127.0.0.1`（当时以为是个地址），格式就不对。
      */
     @JvmStatic
     fun channelInfo(f1: String?, f2: String?, f3: Int, f4: String?): ByteArray {
