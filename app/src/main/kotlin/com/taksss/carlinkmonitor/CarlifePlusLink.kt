@@ -1366,8 +1366,17 @@ class CarlifePlusLink {
 
             RX_VIDEO_INIT -> onVideoInit(f.body)
 
-            else -> AppLog.w("CMD", "Unclassified RX 0x" + Integer.toHexString(id)
-                    + " (" + f.body.size + "B), logged but not answered")
+            else -> {
+                // 未分类的消息也把字段摊开打：`0x10036`（16B，加密）每次都在
+                // `0x1004b {1:0}` 之后 200 多毫秒到达，很可能就是手机端发的
+                // 授权挑战（`CarlifeAuthenRequest{randomValue}`）—— 但我们从来
+                // 没看过它解密后的样子，只当二进制丢了。先看清楚再决定回什么。
+                val plain = cmdPlain(f.body)
+                AppLog.w("CMD", "Unclassified RX 0x" + Integer.toHexString(id)
+                        + " (" + f.body.size + "B) = " + Pb.dump(plain)
+                        + "  raw=" + hex(plain, 0, 64)
+                        + ", logged but not answered")
+            }
         }
     }
 
