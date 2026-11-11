@@ -13268,3 +13268,106 @@ W/CMD: The phone refused this device (authenResult=false): check that 0x18003 we
 下一步是把 `0x18003` 补成参考实现的完整字段集（os / board / bootloader /
 cpu_abi / device / display / fingerprint / hardware / host / cid / manufacturer /
 product / serial / codename / incremental / release），现在只发了 1 / 4 / 14 / 20 / 21 / 24。
+
+---
+
+## 第 139 章 换成看「判定方」的代码：0x18027 的第四字段是车机渠道号
+
+### 139.1 前三版看错了地方
+
+「未经 CarLife 授权」是**手机端**判的，我们却一直在自己这边找（改 0x18003 的取值、
+补 field 24、把所有未分类 CMD 打出来）。日志只能证明「我发了什么」，
+证明不了「它期待什么」。
+
+这一轮换方向：手机端的 CarLife（`com.baidu.carlife.oppo`，8.8.4）就在设备上，
+`pm path` 能拿到路径，`adb pull` 直接取出 45MB 的 APK。同样有
+`CarlifeStatisticsInfoProto.proto` 这类完整定义，而且**类名没混淆**。
+
+### 139.2 判定链条（反编译 + 逐层调用点确认）
+
+```
+0x1004b 的唯一发送者
+  PrivateKeyManager.sendMDAuthenResult(bool)      ← setServiceType(65611) = 0x1004B
+    ↑ 只被 CarlifeConnectHsgHandler.sendMDAuthenResult() 调用
+      ok = VehicleChannelUtils.checkChannel(CommonParams.vehicleChannel.getVehicleChannel())
+           && SignatureVerification.packageSignatureCheck(context)
+```
+
+两条判据分别是什么：
+
+**① `packageSignatureCheck`** —— 防重打包，与车机端无关：
+
+```java
+if (vehicleChannel == VEHICLE_CHANNEL_DAIMLER) return true;   // 奔驰渠道免检
+if (CarlifeUtil.isDebug()) return true;
+return isLegalpackage();     // 读 com.baidu.carlife.oppo 的签名，比对硬编码证书
+```
+
+把硬编码的那串 DER 取出来算 SHA-256，正好等于设备上 CarLife 的签名摘要
+（`509e03e3…`）—— 所以这条**是通的**，不是它挡的。
+
+**② `checkChannel(channel)`** —— 车机渠道号：
+
+```java
+if (channel == null) return 0;
+if (isEmpty(channel)) return 0;          // 空 → 非法
+if (!channel.matches("2\\d{7}")) return 0; // 格式不对 → 非法
+if ("20000000".equals(channel)) return 0;  // AFTERMARKET（售后渠道）→ 非法
+return 1;
+```
+
+渠道号是从哪来的？`0x18027` 的 handler：
+
+```java
+CarlifeUtil.setVehicleChannel(stat.getChannel());   // ← 0x18027 第四个字段
+```
+
+`setVehicleChannel` 先把 `CommonParams.vehicleChannel` 置成 `VEHICLE_CHANNEL_NORMAL`，
+再拿传进来的值去枚举里找，匹配才覆盖。
+
+### 139.3 我们的错
+
+`0x18027` 是 **`CarlifeStatisticsInfo`**：
+
+```
+1 cuid   2 versionName   3 versionCode   4 channel   5/6/7 统计计数
+```
+
+我们一直在第 4 个字段发 `"127.0.0.1"` —— 当初把它当成「通道地址」了。
+`127.0.0.1` 既不匹配 `2\d{7}`，也不是任何车型渠道号，于是这一环拿不到有效渠道。
+
+顺带把第 2 字段从「每次随机的 UUID」换成版本名 `4.1.9.3`（与 0x18003 的
+`carlifeversion` 保持一致），第 1 字段仍是稳定的 cuid。
+
+### 139.4 还有一条没走通的线索
+
+`handleMessage` 里 0x18027 分支后面还有：
+
+```java
+if (!ConnectManager.isNewVehicleVersion()) sendMDAuthenResult();
+```
+
+而 `isNewVehicleVersion` 由 `CarlifeProtocolVersionInfoManager.updateVehicleVersion`
+设置：`major == 4` 或 `(major == 3 && minor == 2)` 算「新车机」。我们发的是
+`08 04 10 00`（major=4），按这条推断本该跳过旧路径 —— 但实测仍然收到
+`{1:0}`，说明要么这个判断不在这条链上，要么还有第三个入口。
+
+**反编译的边界要说清楚**：这台连着 adb 的设备是 PKB110，用户测试的是 PLK110，
+两台的 CarLife 未必同版本；`sendMDAuthenResult` 里的寄存器级布尔组合
+（`if-nez` 的目标寄存器在 `21t` 格式里是 8 位，我按 4 位读过）也只还原到
+「两条判据都通过才发 true」这一层。要钉死还差一份**手机端 logcat**：
+`setVehicleChannel = `、`package signature check fail`、`handlePiracyBox=`
+这几行会直接把答案写出来。
+
+### 139.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败**（新增 3 条钉住渠道号格式与字段位置） |
+| dex 抽查 | `20011100` / `statistics info (channel=` 就位 |
+| `aapt2 dump badging` | `versionCode='149' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看 `0x1004b authenResult = `。若仍 `REFUSED`，下一步按 139.4 索要手机端
+logcat，不再继续猜。
