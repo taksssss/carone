@@ -7,7 +7,7 @@
 不修改 Car+ 的任何代码，全部通信都走 `127.0.0.1` 回环，不联网、不代理外部流量。
 
 - 包名 `com.taksss.carlinkmonitor`，minSdk 33 / targetSdk 36
-- 48 个 Kotlin 文件、约 2.4 万行，零 Gradle、零 androidx 依赖
+- 50 个 Kotlin 文件、约 2.6 万行，零 Gradle、零 androidx 依赖
 - 依赖只有 media3（ExoPlayer）—— 用作第二种解码/渲染路线
 
 ## 功能

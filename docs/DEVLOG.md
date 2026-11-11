@@ -13369,5 +13369,93 @@ if (!ConnectManager.isNewVehicleVersion()) sendMDAuthenResult();
 | `aapt2 dump badging` | `versionCode='149' versionName='0.3.0'` |
 | 签名 | `bc748e46…`（可覆盖安装） |
 
-真机看 `0x1004b authenResult = `。若仍 `REFUSED`，下一步按 139.4 索要手机端
-logcat，不再继续猜。
+真机结果：**V149 通过，`0x1004b authenResult = PASSED`**，手动模式连真 CarLife 不再弹
+「未经授权」。也就是说卡点就是 `0x18027` 第 4 字段 —— 渠道号。139.4 那条
+`isNewVehicleVersion` 的线索没有被用到，留在这里备查。
+
+---
+
+## 第 140 章 浏览器模式：车机用自带的浏览器看画面、点触摸
+
+### 140.1 为什么是 MJPEG，不是 WebRTC
+
+wheelplay 用的是 WebRTC（native libdatachannel + mbedTLS），30fps 低延迟。那套东西
+在这里过不去：本工程零 Gradle、零 androidx、手写构建链，引一个 native 库等于把
+`build.sh` 换成 Gradle + AGP，而编译与出包只要 10 秒正是这个工程最值钱的地方。
+
+能在零依赖下做到「任何车机浏览器都直接支持」的只有一条：
+
+```
+multipart/x-mixed-replace  ——  <img src="/stream"> 就能连续换帧
+```
+
+代价要写清楚：1080p / 质量 55 / 10fps 大约 2~5Mbps，看界面、点按钮够用，
+**看视频不够**。这是零依赖的上限，不是实现得不好。真需要高帧率时，第 2 步是把
+解码器输出改喂 WebRTC 的自定义 `VideoFrame`（SurfaceTexture → EGL），
+那时候才需要动构建链。
+
+### 140.2 帧从哪来：PixelCopy，而不是换解码目标
+
+解码器现在把帧直接解到 `SurfaceView` 的 Surface 上（零拷贝）。要拿像素有两条路：
+
+```
+① 给解码器换一块 ImageReader 的 Surface —— 但「换 Surface」正是第 132~135 章
+   反复花屏/等 IDR 的老坑，不值得为一个附加功能去动主链路
+② PixelCopy 从现有的 Surface 拷一份出来 —— 不碰解码器，代价是每帧一次
+   GPU→CPU 拷贝 + 一次 JPEG 编码
+```
+
+选 ②。三条约束压住开销：
+
+- 默认 **10fps / 宽度上限 1280 / 质量 55**，三项都能单独调（`Prefs`）
+- **上一帧没编完就直接丢这一帧**，绝不排队 —— 排队等于延迟越来越大，
+  而 MJPEG 是「最新一帧就是最有用的那一帧」
+- 抓帧在主线程（`PixelCopy` 要求带 Looper），编码在 `carlinkmonitor-webjpeg`
+  单线程里做，不占 UI 线程；缩放复用同一张目标位图，避免每秒十次大对象分配
+
+### 140.3 触摸怎么回传
+
+页面把浏览器里的坐标按 `object-fit: contain` 的黑边扣掉，归一化成 0..1 再发：
+
+```
+GET /touch?a=0|1|2&x=0.51&y=0.42      0=按下 1=抬起 2=移动
+```
+
+服务端换算成画面坐标后走**同一条**触摸通道（`CarlifeTouch.actionBody` +
+`link.sendTouch(0x68001)`），所以双指、坐标换算、加密全都和本机投屏页一致，
+不需要第二套逻辑。移动事件在页面里按 50ms 节流。
+
+页面用最老的写法（ES3 + `new Image().src`）：车机浏览器可能是五六年前的 WebView，
+`fetch`、`pointerdown`、模板字符串未必有。
+
+### 140.4 界面
+
+- 首页「屏 幕」组最上面多一行 **「输出方式」**：投屏画面 / 浏览器。
+  放最上面是因为它决定这块画面**去哪儿**，下面两行决定它**多大、朝哪**。
+- 切到浏览器后本机不再显示投屏画面，投屏页换成一块黑底状态卡：
+  **访问地址**（`http://<本机局域网地址>:8099`）、一行说明、一行实时状态
+  （几个浏览器连着 / 当前帧率 / 已推送多少帧）。
+- 服务地址取本机**局域网**地址，不是 127.0.0.1 —— 浏览器跑在另一台设备上。
+
+### 140.5 生命周期上的三个坑
+
+1. `onDestroy` 必须 `stopBrowser()`：它有一条 listening socket + 一条编码线程，
+   留着就是泄漏端口，下次进来 `bind` 直接失败（`EADDRINUSE`）。
+2. 帧泵绑的是**当前那块** SurfaceView。换分辨率、切后台回来都会整块换掉，
+   旧引用指向 `isValid == false` 的 surface，抓帧会一直静默失败 —— 所以
+   `showPage(PAGE_CAST)` 里每次都重挂一次。
+3. 启动时如果上次是浏览器模式，`showPage(PAGE_HOME)` 之后要补一次
+   `syncBrowserMode()`：帧泵要绑的 SurfaceView 是建界面时才创建的。
+
+### 140.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **131 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过（JS 语法） |
+| dex 抽查 | `multipart/x-mixed-replace` / `carlinkmonitor-web-accept` / `/touch?a=` / `输出方式` 各就位 |
+| `aapt2 dump badging` | `versionCode='150' versionName='0.3.0'`（`INTERNET` 权限已在） |
+
+真机验收：首页把「输出方式」改成浏览器 → 弹窗给出地址 → 车机浏览器打开它，
+应能看到画面并点得动；投屏页状态卡上的「fps / 帧已推送」会一直涨。
