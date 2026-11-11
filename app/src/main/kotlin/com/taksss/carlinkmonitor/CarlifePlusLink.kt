@@ -1283,7 +1283,9 @@ class CarlifePlusLink {
                 // （整个包被混淆成 a.smali、a0.smali…），所以这里**四个都填车联小屏**：
                 // 读哪个都对，总不会再显示成「百度CarLife+」那个默认值。
                 // 对端只校验非空且 ≤1024 字节（见 Pb.receiverInfo），中文没有风险。
-                val info = Pb.receiverInfo(RECEIVER_NAME, RECEIVER_NAME, RECEIVER_NAME, RECEIVER_VERSION)
+                val info = Pb.receiverInfo(
+                    RECEIVER_PLATFORM, RECEIVER_VENDOR, RECEIVER_NAME, RECEIVER_VERSION
+                )
                 reply(MSG_RECEIVER_INFO, info, "receiver info " + Pb.dump(info))
                 reply(
                     MSG_CHANNEL_INFO,
@@ -2274,21 +2276,37 @@ class CarlifePlusLink {
         /**
          * 我们在 CarLife 侧显示成什么。
          *
-         * `0x18003`（receiverInfo）的 field 1 是「车机设备名」，
-         * `0x18027`（channelInfo）的 field 1 是通道名 —— Car+ 的已连接设备列表里
-         * 看到的就是这两个字符串。现在统一用中文名，跟桌面图标一致，
-         * 免得在 Car+ 里看到一个对不上号的英文标识。
+         * `0x18003`（receiverInfo）的四个字段按参考实现的语义是
+         * **平台 / 厂商 / 机型 / 版本**，不是一个「名字」填四遍。
          *
-         * 对端只校验「非空且 ≤ 1024 字节」，不校验字符串归属（见 [Pb.receiverInfo]），
-         * 所以换成中文是安全的；UTF-8 下 12 字节，远没到上限。
+         * 之前四个都填「车联小屏」的结果（2026-11-11 日志）：
+         * ```
+         *   TX 0x18003 {1:"车联小屏" 4:"车联小屏" 14:"车联小屏" 20:"1.0"}
+         *   RX 0x1004b {1:0}                       ← 资格位 0
+         *   11 秒后 Round 1 ended (peer closed every channel)
+         * ```
+         * 手机端把 field 1 当平台名去比对，「车联小屏」显然不是一个平台；
+         * field 20 的 "1.0" 也不像任何一个 HU SDK 版本。它给的正是体验模式的期限：
+         * 先让你连上、11 秒后断开并提示「车机版本未经 CarLife 授权」。
+         *
+         * 所以按语义填：平台 Android、厂商 Baidu、机型保留中文（Car+ 的设备列表
+         * 显示的就是它）、版本用一个像 HU SDK 的号。这几个常量是**唯一**要动的
+         * 地方 —— 哪一组能过资格位，只能一组组试，日志里 `0x1004b` 会立刻给出答案。
          */
+        const val RECEIVER_PLATFORM = "Android"
+        const val RECEIVER_VENDOR = "Baidu"
+
+        /** 机型位。Car+ 的「已连接设备」里显示的就是这个字符串，保持中文。 */
         const val RECEIVER_NAME = "车联小屏"
 
         /** 通道名 / 接收端标识（纯 ASCII，某些对端会把它当 URI 片段拼）。 */
         const val RECEIVER_ID = "carlinkmonitor-receiver"
 
-        /** receiverInfo 里那个「版本」位（参考实现放的是 SDK_INT）。 */
-        const val RECEIVER_VERSION = "1.0"
+        /**
+         * 版本位。参考实现放的是 `Build.VERSION.SDK_INT`，但那不是「HU SDK 版本」，
+         * 手机端很可能拿它比一个最低版本 —— "1.0" 无论按哪种解释都太低。
+         */
+        const val RECEIVER_VERSION = "8.4.0"
 
         private const val RX_VERSION = 0x10002
         private const val RX_MD_INFO = 0x10004
