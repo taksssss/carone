@@ -1219,10 +1219,17 @@ class CarlifePlusLink {
                 // 通知类：0.8.4 收到后不回应（只置标志位）
                 Unit
 
-            RX_ELIGIBILITY ->
+            RX_ELIGIBILITY -> {
                 // 通知类，但 body 值得看：它是加密的短 protobuf（资格/权限位）。
                 // 解密后能确认手机那边到底放开了什么 —— 之前一直当二进制丢掉。
-                AppLog.i("CMD", "0x1004b eligibility, decrypted = " + hex(cmdPlain(f.body), 0, 64))
+                //
+                // 现在按字段铺开打：一句「车机版本未经 CarLife 授权，即将断开连接」
+                // 只可能由这一包的某一位决定（或者由我们上报的 0x18003 身份决定），
+                // 光看 hex 分不出来是哪一位。见 Pb.dump 的注释。
+                val elig = cmdPlain(f.body)
+                AppLog.i("CMD", "0x1004b eligibility = " + Pb.dump(elig)
+                        + "  raw(" + f.body.size + "B)=" + hex(elig, 0, 64))
+            }
 
             0x10026 -> {
                 // MD 侧的模块状态表（`65574 MD_MODULE_STATUS`）。body 是**密文**
@@ -1276,11 +1283,8 @@ class CarlifePlusLink {
                 // （整个包被混淆成 a.smali、a0.smali…），所以这里**四个都填车联小屏**：
                 // 读哪个都对，总不会再显示成「百度CarLife+」那个默认值。
                 // 对端只校验非空且 ≤1024 字节（见 Pb.receiverInfo），中文没有风险。
-                reply(
-                    MSG_RECEIVER_INFO,
-                    Pb.receiverInfo(RECEIVER_NAME, RECEIVER_NAME, RECEIVER_NAME, RECEIVER_VERSION),
-                    "receiver info (name=$RECEIVER_NAME in all four name slots)"
-                )
+                val info = Pb.receiverInfo(RECEIVER_NAME, RECEIVER_NAME, RECEIVER_NAME, RECEIVER_VERSION)
+                reply(MSG_RECEIVER_INFO, info, "receiver info " + Pb.dump(info))
                 reply(
                     MSG_CHANNEL_INFO,
                     Pb.channelInfo(RECEIVER_ID, UUID.randomUUID().toString(), 1, "127.0.0.1"),

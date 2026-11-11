@@ -35,6 +35,7 @@ public final class SelfTest {
 
         System.out.println("[3] 握手报文");
         testHello();
+        testPbDump();
         testMdInfoAck();
         testCapability();
         testVideoFormat();
@@ -293,6 +294,28 @@ public final class SelfTest {
     private static void testHello() {
         check("0x18001 = 08 04 10 00（4B）",
                 hex(Pb.hello()).equals("08041000"));
+    }
+
+    /**
+     * 排障用的 protobuf 转储（[28] 之后加的）：把一段未知消息摊成字段。
+     *
+     * 它不参与协议，但它是「车机版本未经授权」这类问题的唯一观察手段 ——
+     * 解错了会把我们往错误方向带，所以形式要钉死。
+     */
+    private static void testPbDump() {
+        check("0x18001 摊开 = {1:4 2:0}",
+                Pb.dump(Pb.hello()).equals("{1:4 2:0}"));
+        check("空消息（含 null）→ (empty)",
+                Pb.dump(new byte[0]).equals("(empty)") && Pb.dump(null).equals("(empty)"));
+        String dumped03 = Pb.dump(Pb.receiverInfo("车联小屏", "a", "b", "1.0"));
+        check("字符串字段带引号：0x18003 摊开含 \"车联小屏\"",
+                dumped03.contains("\"车联小屏\""));
+        check("字段号 ≥ 16（tag 两字节）也要摆对：20 号是版本串",
+                dumped03.endsWith("20:\"1.0\"}"));
+        check("不是合法 protobuf → 退回 raw，不抛异常",
+                Pb.dump(new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF}).startsWith("raw "));
+        check("嵌套字段摊成内层 {}，且长度对不上时打字节数",
+                Pb.dump(Pb.mdInfoAck(Pb.newMdVersion())).startsWith("{1:\""));
     }
 
     private static void testMdInfoAck() {

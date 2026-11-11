@@ -366,4 +366,149 @@ object Pb {
             v = v ushr 7
         }
     }
+
+    /**
+     * 把一段 protobuf **按字段**转成一行可读文本 —— 排障用，不参与协议。
+     *
+     * 手工解析的代价是必须先知道 schema，而有些消息我们恰恰不知道：
+     * `0x1004b`（资格 / 权限位）以前只打 hex，一句「车机版本未经 CarLife 授权」
+     * 就藏在那几个字节里，日志上看不出来是哪一位。
+     *
+     * 输出形如 `{1:0, 2:"2.0", 3:(1:7 2:3)}`：`{}` 是确定按 message 解出来的，
+     * `()` 是「这段字节看起来也像 protobuf，试着一层」。猜错也无妨 —— 调用方拿到的是
+     * 观察结果，不是用它做决定。
+     *
+     * @param limit 最多输出多少字符（超了截断并标注），避免一条日志刷屏
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun dump(b: ByteArray?, limit: Int = 160): String {
+        if (b == null || b.isEmpty()) {
+            return "(empty)"
+        }
+        val sb = StringBuilder()
+        if (!dumpInto(sb, b, 0, b.size, limit)) {
+            return "raw " + CarlifePlusLink.hex(b, 0, minOf(b.size, 48))
+        }
+        if (sb.length > limit) {
+            return sb.substring(0, limit) + "…(" + b.size + "B)"
+        }
+        return sb.toString()
+    }
+
+    /** @return false = 这段字节根本不是合法 protobuf，调用方退回打 hex */
+    private fun dumpInto(sb: StringBuilder, b: ByteArray, from: Int, to: Int, limit: Int): Boolean {
+        var i = from
+        var first = true
+        while (i < to) {
+            if (sb.length > limit) {
+                return true
+            }
+            val at = i
+            // tag 本身也是 varint：字段号 ≥ 16 时它会占两个字节（0xA2 0x01 = field 20,
+            // wire 2）。按单字节读的话，16 号以后的字段会整段错位 —— 0x18003 的
+            // 「版本」正好在 field 20，于是整条消息被判成「不是 protobuf」。
+            val tagRead = readVarint(b, i, to) ?: return false
+            i = tagRead[1].toInt()
+            val field = (tagRead[0] ushr 3).toInt()
+            val wire = (tagRead[0] and 7L).toInt()
+            if (field == 0) {
+                return false
+            }
+            sb.append(if (first) "{" else " ")
+            first = false
+            sb.append(field).append(':')
+            when (wire) {
+                0 -> {
+                    val r = readVarint(b, i, to) ?: return false
+                    sb.append(r[0])
+                    i = r[1].toInt()
+                }
+                1 -> {
+                    if (i + 8 > to) {
+                        return false
+                    }
+                    sb.append("fixed64@").append(at)
+                    i += 8
+                }
+                2 -> {
+                    val r = readVarint(b, i, to) ?: return false
+                    val len = r[0]
+                    i = r[1].toInt()
+                    if (len < 0 || i + len > to) {
+                        return false
+                    }
+                    val n = len.toInt()
+                    val s = printable(b, i, n)
+                    if (s != null) {
+                        sb.append('"').append(s).append('"')
+                    } else {
+                        // 不像文本：试着一层（嵌套 message 很常见）。解不出来就打字节数，
+                        // 免得把一段二进制糊成乱码。
+                        val before = sb.length
+                        if (!dumpInto(sb, b, i, i + n, limit) || sb.length <= before + 1) {
+                            sb.setLength(before)
+                            sb.append("{").append(n).append("B}")
+                        }
+                    }
+                    i += n
+                }
+                5 -> {
+                    if (i + 4 > to) {
+                        return false
+                    }
+                    sb.append("fixed32@").append(at)
+                    i += 4
+                }
+                else -> return false
+            }
+        }
+        sb.append('}')
+        return true
+    }
+
+    /**
+     * 能当文本读就返回字符串，否则 null。
+     *
+     * 必须按 **UTF-8** 解码，不能逐字节 `toChar()`：车机名是中文，逐字节转出来的
+     * 是一串乱码（`æè½¦`），拿它排障等于没打。解码出现替换字符就说明这不是文本，
+     * 按二进制处理。
+     */
+    private fun printable(b: ByteArray, from: Int, len: Int): String? {
+        if (len == 0) {
+            return ""
+        }
+        for (k in 0 until len) {
+            val c = b[from + k].toInt() and 0xff
+            if (c == 0) {
+                return null                      // NUL 不是文本
+            }
+            if (c < 0x20 || c == 0x7f) {
+                return null                      // 控制字符：按二进制处理
+            }
+        }
+        val s = String(b, from, len, Charsets.UTF_8)
+        for (ch in s) {
+            if (ch == '\uFFFD') {
+                return null                      // 不是合法 UTF-8
+            }
+        }
+        return s
+    }
+
+    /** 读一个 protobuf varint；越界或编码不完整返回 null。 */
+    private fun readVarint(b: ByteArray, from: Int, to: Int): LongArray? {
+        var v = 0L
+        var shift = 0
+        var i = from
+        while (i < to && shift < 64) {
+            val x = b[i++].toInt() and 0xff
+            v = v or ((x and 0x7f).toLong() shl shift)
+            if (x and 0x80 == 0) {
+                return longArrayOf(v, i.toLong())
+            }
+            shift += 7
+        }
+        return null
+    }
 }
