@@ -47,14 +47,17 @@ PY="${PYTHON:-python}"
 #   把 VBASE 抬到这一版的 VCODE、VCODE 本身继续往上加（versionCode 不能倒退）。
 #   构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看启动日志第一行（关于页不再显示）。
 VMAJOR=0
-VMINOR=2
+VMINOR=3
 # 0.2.0 定稿（第 91 章）：把基准点抬到当前 VCODE，显示版本回到 0.2.0。
 # VCODE 不倒退 —— 覆盖安装只认它。
 # 0.2.0 定稿后的若干轮修补：**显示版本仍写 0.2.0，但每次出包都要 +1 VCODE**
 # （用户 2026-11-07 明确要求：说 0.3.0 之前名字不动，versionCode 可以变）。
 # 做法是把基准点一起抬 —— VNAME 只由 VCODE - VBASE 决定，两者同进同退。
-VBASE=143
-VCODE=143
+#
+# 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
+# 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
+VBASE=144
+VCODE=144
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
