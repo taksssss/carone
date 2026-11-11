@@ -13156,3 +13156,115 @@ SharedPreferences 的 XML 是异步落盘的，拿文件存在性判断会漏。
 
 升级后第一次启动，日志里应出现一行 `Preferences migrated from the old file name`，
 设置项（连接模式、尺寸档、音量、调试开关）都还在原位。
+
+---
+
+## 第 138 章 「车机版本未经 CarLife 授权」——握手少发了 0x18048 的时间，还发晚了
+
+### 138.1 三版都在猜，因为一直在看自己的日志
+
+前三版（V145 改 0x18003 的取值、V146 补 field 24、V147 把所有未分类 CMD 摊开）
+都是同一个思路：**从我们自己的日志里找哪一位不对**。但授权是手机端判的，
+我们自己的日志只能证明「我发了什么」，证明不了「它期待什么」。
+
+真正的证据在那台能正常工作的三方车机端里：它跑在同一台手机上，连同一部
+CarLife，从 17:14 到 17:15 稳定解码 `1024×576 @ 20fps`。它有一份完整的
+`com.baidu.carlife.sdk`（未混淆），`CarlifeDeviceInfoProto.proto` 之类的定义
+就在旁边。
+
+### 138.2 反编译得到的确定事实
+
+```
+ServiceTypes 的常量表（static_values 直接解出来）
+    MSG_CMD_HU_AUTH_REQUEST   = 0x18048
+    MSG_CMD_MD_AUTH_RESPONSE  = 0x10049      ← onReceiveMessage 的 sparse-switch
+    MSG_CMD_MD_AUTH_RESULT    = 0x1004b        解出来的 key→目标一一对上
+
+ConnectionEstablishHandler 的三个方法
+    sendHuInfo()           → 0x18003  CarlifeDeviceInfo
+    sendAuthRequest()      → 0x18048  CarlifeAuthenRequest{randomValue}
+    handleMDInfo(0x10004)  → sendHuInfo(); sendAuthRequest();   ← 就是这个顺序
+    handleAuthResponse(0x10049) → 只打日志，**什么都不回**
+    handleAuthResult(0x1004b)   → true 就 onConnectionEstablished，false 就失败
+```
+
+`sendAuthRequest` 里 `randomValue` 的构造：
+
+```
+connectTime = 格式化(now, "yyyy-MM-dd-HH-mm-ss")
+randomValue = "2.0;" + connectTime        // 2.0;2026-11-11-17-14-25
+TimerUtils.schedule(mAuthenticationTimeTask, 30000)
+```
+
+而 `handleAuthResponse` 打完日志算出来的东西叫 `mdInfoAuthen`：
+
+```
+mdInfoAuthen = deviceInfo.brand + deviceInfo.model + deviceInfo.sdk + connectTime
+```
+
+**同一个 connectTime**，一边塞进 randomValue 发给手机，一边留着自己算。
+手机端也一样：它从 randomValue 里解出时间，拼成同样的串当成授权信息。
+
+### 138.3 我们错在哪
+
+```
+参考实现：  0x10004 → TX 0x18003 → TX 0x18048(2.0;<时间>) → RX 0x10049 → RX 0x1004b{1:1}
+我们：      0x10004 → TX 0x18048(2.0;<32hex>) → RX 0x10049 → TX 0x18003/0x1804a/0x18027
+                     → … → TX 0x18007 → RX 0x1004b{1:0} → 11 秒后对端关全部通道
+```
+
+两处错，方向一致：
+
+1. **randomValue 给的是 32 位 hex，不是连接时间。** 手机端解析不出时间，
+   拼出来的授权信息对不上 → `authenResult=false`。
+   这串 38 字节的 hex 是从 Car+ 0.8.4 的日志抄来的 —— 那条链路的手机端
+   不校验时间，所以一直「看起来是对的」。
+2. **0x18003 发晚了。** 参考实现在 `0x10004` 里连发两条，先设备信息再授权请求；
+   我们照 Car+ 的日志排在 `0x10049` 之后。手机端算授权信息时手上根本没有
+   brand / model / sdk。
+
+一句话：**授权信息 = 设备信息 + 连接时间，两样都必须在 0x18048 之前送到，
+而且时间要是能被解析的格式。**
+
+### 138.4 改法（只动对端模式，Car+ 那条链路一个字节没改）
+
+```kotlin
+RX_MD_INFO -> {                       // 0x10004
+    if (peerMode) sendDeviceInfo()    // 0x18003 提前到这里
+    val v = if (peerMode) Pb.newAuthRandom() else Pb.newMdVersion()
+    reply(MSG_MD_INFO_ACK, Pb.mdInfoAck(v))   // 0x18048
+}
+RX_PROOF -> {                          // 0x10049
+    if (!peerMode) sendDeviceInfo()    // Car+ 保持原来的位置
+    …
+}
+```
+
+`Pb.newAuthRandom()` 就是 `"2.0;" + yyyy-MM-dd-HH-mm-ss`（23 字符，整包 25 字节），
+`Pb.newMdVersion()`（38 字节 hex）原样留给 Car+。两种格式并存不是偷懒：
+Car+ 接受 hex，真 CarLife 只认时间，而这两条链路用的是同一个消息号。
+
+顺手把 `0x1004b` 的日志改成直接报结论：
+
+```
+I/CMD: 0x1004b authenResult = PASSED {1:1}  raw(2B)=0801
+W/CMD: The phone refused this device (authenResult=false): check that 0x18003 went
+       out before 0x18048 and that the randomValue carries a parseable connect time
+```
+
+以后再出这个问题，一眼就能看出是「被拒」还是「没收到」。
+
+### 138.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 48 kt → **124 classes**，OK |
+| `build-test.sh` | **452 通过 / 0 失败**（新增 4 条钉住两种 randomValue 的格式与长度） |
+| dex 抽查 | `yyyy-MM-dd-HH-mm-ss` / `auth request randomValue=` / `authenResult = ` 各就位 |
+| `aapt2 dump badging` | `versionCode='148' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机验收看这一行：`0x1004b authenResult = PASSED`。若仍是 `REFUSED`，
+下一步是把 `0x18003` 补成参考实现的完整字段集（os / board / bootloader /
+cpu_abi / device / display / fingerprint / hardware / host / cid / manufacturer /
+product / serial / codename / incremental / release），现在只发了 1 / 4 / 14 / 20 / 21 / 24。
