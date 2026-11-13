@@ -82,6 +82,29 @@ class WebBridge(
          * 否则 `/stream` 抓到的是一块黑，页面切过去照样没画面。
          */
         fun onNeedMjpegFallback()
+
+        /**
+         * 页面报来自己的视口尺寸（CSS 像素）。
+         *
+         * **浏览器模式下「车机屏幕」就是这个视口**：画面是手机的镜像，手机屏幕比例
+         * 和浏览器窗口比例几乎不可能一样，按屏幕原尺寸去谈编码就必然留黑边 ——
+         * 黑边在车机那块大屏上能吃掉三分之一。所以把视口尺寸当成「屏幕有多大」
+         * 报给链路，比例才对得上。
+         *
+         * @param refit true = 用户点了「按屏幕比例重设」：不只是记下来，**还要重连一次**
+         *              才会真的按新比例重新协商（0x18007 不补发）
+         */
+        fun onViewport(w: Int, h: Int, refit: Boolean)
+
+        /**
+         * 「有谁在出声」这件事变了：页面开始/停止播放、页面连上/断开。
+         *
+         * 车机这一路该不该静音完全取决于它 —— 有人在页面上放声音时车机必须静音
+         * （否则同一份音频从两个播放器出来，差几十毫秒，听起来是回声），
+         * 没人放的时候（比如本机打开的页面根本不出声）车机必须照常放，
+         * 否则就是「浏览器模式开着，一点声音都没有」。
+         */
+        fun onBrowserAudioChanged()
     }
 
     private var server: ServerSocket? = null
@@ -109,6 +132,16 @@ class WebBridge(
 
     /** 有几路 WebSocket 真的在放声音（页面点了画面之后才开）。 */
     fun audioClients(): Int = synchronized(wsClients) { wsClients.count { it.soundOn } }
+
+    /**
+     * 有几个**非本机**的页面连着。
+     *
+     * 它们才是「会让车机听到两份声音」的那一方：页面一出声，车机那一路就必须静音。
+     * 本机打开的页面不放声音（见 [pushAudio]），所以它不算 —— 把它算进来的话，
+     * 本机浏览器模式会变成「两边都不出声」。
+     */
+    fun remoteClients(): Int =
+        synchronized(wsClients) { wsClients.count { !it.localClient && !it.blocked } }
 
     fun isRunning(): Boolean = running.get()
 
@@ -182,8 +215,32 @@ class WebBridge(
             if (owner != null && w !== owner) {
                 continue
             }
+            // **本机打开的页面一个字节都不发。**
+            //
+            // 这时车机和浏览器是同一台机器的同一对喇叭：AudioTrack 在放，
+            // 页面再用 Web Audio 放同一份 PCM，两个播放器差几十毫秒 —
+            // 听起来就是「网页声音混进车联、又从网页出来」的循环回声。
+            // 本机看画面时声音本来就该由车机那条 AudioTrack 直接出，页面不用管。
+            if (w.localClient) {
+                continue
+            }
             w.sendBinary(pcm, off, len)
         }
+    }
+
+    /**
+     * 给所有页面广播一条控制指令（`BYE` / `GO` / `QUIT`）。
+     *
+     * 手机端（也就是车机自己那块屏）上的「断开 / 重连 / 退出」按钮走这里 ——
+     * 页面上的同名按钮已经删掉了：车机浏览器的触摸事件全被我们吃掉送去了手机，
+     * 压在自己画面角上的按钮既难点中、又容易被当成一次误触。
+     */
+    fun broadcast(cmd: String) {
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        for (w in snapshot) {
+            w.sendText(cmd)
+        }
+        AppLog.i("WEB", "Sent \"" + cmd + "\" to " + snapshot.size + " browser page(s)")
     }
 
     // ------------------------------------------------------------------ accept
@@ -243,7 +300,11 @@ class WebBridge(
                     if (!handshake(input, out, key)) {
                         return
                     }
-                    val w = Ws(sock, input, out)
+                    // 回环来源 = 浏览器开在车机自己身上。这决定了两件事：
+                    // 不再给它推音频（否则同一对喇叭播两遍，听起来是回声），
+                    // 以及页面那边不建 AudioContext（见 CFG 的最后一位）
+                    val loop = sock.inetAddress?.isLoopbackAddress == true
+                    val w = Ws(sock, input, out, loop)
                     ws = w
                     synchronized(wsClients) { wsClients.add(w) }
                     w.run()
@@ -268,6 +329,12 @@ class WebBridge(
                 if (videoClient === ws) {
                     videoClient = null
                     AppLog.i("WEB", "The browser that was playing disconnected")
+                }
+                // 页面走了：车机这一路可能要重新出声（它原本是被这个页面「让」出去的）
+                try {
+                    listener.onBrowserAudioChanged()
+                } catch (t: Throwable) {
+                    AppLog.w("WEB", "onBrowserAudioChanged threw (" + t.javaClass.simpleName + ")")
                 }
             }
             synchronized(clients) { clients.remove(sock) }
@@ -434,7 +501,9 @@ class WebBridge(
     private inner class Ws(
         private val sock: Socket,
         private val input: InputStream,
-        private val out: OutputStream
+        private val out: OutputStream,
+        /** 这个连接是不是来自本机（127.0.0.1）。本机页面不参与音频播放。 */
+        val localClient: Boolean
     ) {
         private val qLock = Object()
         private val ctrl = ArrayDeque<ByteArray>()
@@ -559,17 +628,40 @@ class WebBridge(
                     soundOn = true
                     AppLog.i("WEB", "Page started audio playback ("
                             + listener.audioFormat().joinToString("/") + ")")
+                    listener.onBrowserAudioChanged()
                 }
-                s == "S0" -> soundOn = false
+                s == "S0" -> {
+                    soundOn = false
+                    listener.onBrowserAudioChanged()
+                }
                 // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
                 s == "MJ" -> {
                     AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
                     listener.onNeedMjpegFallback()
                 }
-                // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
-                s == "MJ" -> {
-                    AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
-                    listener.onNeedMjpegFallback()
+                // 视口尺寸：`VW <w> <h> <refit>`。
+                // 常态上报（refit=0）只记下来，改「下次协商用多大」；
+                // refit=1 是用户点了「按屏幕比例重设」，要真的重连一次才会生效。
+                s.startsWith("VW ") -> {
+                    val p = s.split(' ')
+                    val vw = p.getOrNull(1)?.toIntOrNull() ?: return
+                    val vh = p.getOrNull(2)?.toIntOrNull() ?: return
+                    if (vw <= 0 || vh <= 0) {
+                        return
+                    }
+                    val refit = p.getOrNull(3) == "1"
+                    AppLog.i("WEB", "Browser viewport " + vw + "x" + vh
+                            + (if (refit) " - user asked to re-fit the encoder to it" else ""))
+                    listener.onViewport(vw, vh, refit)
+                }
+                // 页面自己停下了画面（车机那边按了「断开」）：把「当前在放画面的那一路」
+                // 让出来，不然下一个页面连上来会被 BUSY 挡住 —— 而用户看到的是
+                // 「明明断开了，新的却连不上」
+                s == "IDLE" -> {
+                    if (videoClient === this) {
+                        videoClient = null
+                        AppLog.i("WEB", "Browser stopped playing on request, the slot is free")
+                    }
                 }
                 // RTC 信令：`RTC <offer sdp 原文>`
                 s.startsWith("RTC ") -> {
@@ -603,9 +695,12 @@ class WebBridge(
                     }
                     val fmt = listener.audioFormat()
                     val pic = listener.pictureSize()
+                    // 最后一位是「这个页面开在本机上」：页面据此**不建 AudioContext**，
+                    // 声音交给车机那条 AudioTrack 直接出，不然同一对喇叭会播两遍
                     sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
                             + " " + fmt.getOrElse(1) { 2 } + " "
-                            + (if (listener.rtcReady()) 1 else 0))
+                            + (if (listener.rtcReady()) 1 else 0) + " "
+                            + (if (localClient) 1 else 0))
                 }
             }
         }
@@ -737,13 +832,15 @@ class WebBridge(
       opacity:.25;-webkit-transition:opacity .3s;transition:opacity .3s;
       -webkit-user-select:none;user-select:none;cursor:pointer}
   #fs.on{opacity:.9}
-  /* 底部操作条：断开 / 重连 / 退出。和全屏按钮一样闲置就淡下去 */
-  #ops{position:absolute;left:0;right:0;bottom:12px;text-align:center;z-index:9;
+  /* 比例提示条：全屏之后发现「画面比例 ≠ 浏览器比例」才出现。
+     **这里没有断开/重连/退出按钮** —— 那三个已经挪到车机（手机端）的界面上：
+     网页里的按钮点下去既会被当成一次触摸传给手机，车机浏览器上也不好点中。 */
+  #asp{position:absolute;left:8px;right:8px;bottom:10px;z-index:9;display:none;
+       padding:9px 10px;border-radius:14px;background:rgba(0,0,0,.74);
+       color:#eee;font:12px/1.6 sans-serif;text-align:center;
        -webkit-user-select:none;user-select:none}
-  #ops span{display:inline-block;margin:0 4px;padding:7px 14px;border-radius:18px;
-            background:rgba(0,0,0,.45);color:#fff;font:13px sans-serif;opacity:.28;
-            -webkit-transition:opacity .3s;transition:opacity .3s;cursor:pointer}
-  #ops span.on{opacity:.92}
+  #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
+          background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
 </style></head>
 <body>
 <div id="wrap">
@@ -751,7 +848,9 @@ class WebBridge(
   <img id="v" alt="">
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
-  <div id="ops"><span id="opDisc">断开</span><span id="opRe">重连</span><span id="opQuit">退出</span></div>
+  <div id="asp"><span id="aspText"></span><br>
+    <span class="b" id="aspFix">按屏幕比例重设</span><span class="b" id="aspNo">不再提醒</span>
+  </div>
 </div>
 <script>
 (function(){
@@ -762,6 +861,13 @@ class WebBridge(
 
   var ws=null, pc=null, mode='', rtcOk=0, picW=1920, picH=880;
   var rate=44100, ch=2, pendingSound=0, started=0, busyTries=0;
+  // localPage：这个页面就开在车机自己身上（服务端看来源地址是 127.0.0.1）。
+  // 那时**不能**在这里放声音 —— 车机的 AudioTrack 已经在放同一份 PCM，
+  // 再放一遍就是「网页声音混进车联、又从网页出来」的循环回声。
+  var localPage=0;
+  // noAspectTip：用户勾过「不再提醒」，记在本地（车机浏览器一般支持 localStorage）
+  var noAspectTip=0, aspShown=0;
+  try{ if(localStorage.getItem('cmNoAspectTip')==='1') noAspectTip=1; }catch(e){}
 
   // ---------------------------------------------------------------- 坐标换算
   // 画面按 object-fit:contain 铺，左右/上下会有黑边，那部分不算画面
@@ -844,6 +950,9 @@ class WebBridge(
   var phase=0, step=0, prev=0, havePrev=false;
 
   function unlockAudio(){
+    // 本机打开的页面**不建 AudioContext**：车机那头已经在放同一份 PCM，
+    // 这里再放一遍就成了两个播放器差几十毫秒 —— 听起来是一圈一圈的回声
+    if(localPage) return;
     if(actx){
       if(actx.state==='suspended' && actx.resume) actx.resume();
       return;
@@ -986,7 +1095,13 @@ class WebBridge(
     }catch(e){ startMjpeg(); }
   }
 
-  v.onload=function(){ if(mode!=='rtc'){ v.style.display='block'; tip.style.display='none'; } };
+  v.onload=function(){
+    if(mode!=='rtc'){
+      v.style.display='block'; tip.style.display='none';
+      // MJPEG 这条路没有 loadedmetadata，尺寸要等这张图真正解出来
+      setTimeout(checkAspect,300);
+    }
+  };
 
   // ---------------------------------------------------------------- 控制通道
   function onText(s){
@@ -995,7 +1110,17 @@ class WebBridge(
       picW=parseInt(a[1],10)||1920; picH=parseInt(a[2],10)||880;
       rate=parseInt(a[3],10)||44100; ch=parseInt(a[4],10)||2;
       rtcOk=parseInt(a[5],10)||0;
-      if(pendingSound && ws){ ws.send('S'); pendingSound=0; }
+      localPage=parseInt(a[6],10)||0;
+      if(localPage){
+        // 服务端明确说了「这个页面在本机上」：把可能已经建好的音频关掉，
+        // 并且不再发 'S'（发了也不会收到 PCM，但省得两边都以为自己该出声）
+        if(actx){ try{ actx.close(); }catch(ig){} actx=null; }
+        pendingSound=0;
+      } else if(pendingSound && ws){
+        ws.send('S'); pendingSound=0;
+      }
+      // 首次把视口尺寸报上去：这是服务端决定「下次协商按多大编码」的依据
+      sendViewport(0);
       if(rtcOk && window.RTCPeerConnection) startRtc(); else startMjpeg();
     } else if(s.substring(0,4)==='ANS '){
       applyAnswer(s.substring(4));
@@ -1016,6 +1141,28 @@ class WebBridge(
         tip.textContent='已有一个浏览器在播放。\n同一时刻只能一个页面观看：多一路就要多编码一次、多占一倍带宽。\n请先关闭那个页面，再刷新这里。';
         tip.style.display='block';
       }
+    } else if(s==='BYE'){
+      // 车机（手机端）那块屏上按了「断开」
+      closePc();
+      mode='';
+      vv.style.display='none'; v.style.display='none';
+      tip.textContent='已在车机上断开。\n到车机上点「重连」重新连接。';
+      tip.style.display='block';
+      // 告诉服务端「我不占画面了」：否则这一路还挂在 videoClient 上，
+      // 另一个浏览器连上来会被 BUSY 挡住，而屏幕上什么提示也没有
+      try{ if(ws && ws.readyState===1) ws.send('IDLE'); }catch(ig){}
+    } else if(s==='GO'){
+      // 车机那边按了「重连」：整页重来最干脆 —— SDP、RTC、MJPEG 连接全部重建，
+      // 比在这里修修补补可靠（重连本来就是「出问题了」时按的）
+      try{ location.reload(); }catch(err){ try{ location.href=location.href; }catch(ig){} }
+    } else if(s==='QUIT'){
+      // 车机那边退出浏览器模式了：画面留着也没意义
+      closePc();
+      mode='';
+      vv.style.display='none'; v.style.display='none';
+      tip.textContent='已在车机上退出浏览器模式。';
+      tip.style.display='block';
+      try{ window.close(); }catch(ign){}
     }
   }
   function openWs(){
@@ -1102,63 +1249,79 @@ class WebBridge(
   fsWake();
   fsAuto();
 
-  // ---------------------------------------------------------------- 操作条
-  // 车机上没法「刷新页面」这种东西：出问题时得能就地断开、重连、退出。
-  var opsEl=document.getElementById('ops'), opsIdle=0;
-  function opWake(){
-    var n=opsEl.getElementsByTagName('span');
-    for(var i=0;i<n.length;i++) n[i].className='on';
-    opsIdle=Date.now();
-    setTimeout(function(){
-      if(Date.now()-opsIdle>=2900){
-        var m=opsEl.getElementsByTagName('span');
-        for(var j=0;j<m.length;j++) m[j].className='';
-      }
-    },3000);
-  }
-  function opStop(e){ if(e && e.stopPropagation) e.stopPropagation(); opWake(); }
+  // ---------------------------------------------------------------- 比例与视口
+  // 画面是手机的镜像，浏览器窗口是车机那块屏 —— 两者比例几乎不可能一样。
+  // 比例对不上时画面按 contain 铺，四周留黑边（车机大屏上能吃掉三分之一）。
+  //
+  // 处理分两步：
+  //   1. 把视口尺寸报给服务端（`VW`）：它据此决定**下次协商**按什么比例编码
+  //   2. 差别够大才提示，用户点「按屏幕比例重设」才真的重连一次
+  //      （0x18007 不补发，不重连就只是记了个数字）
+  var aspEl=document.getElementById('asp'), aspText=document.getElementById('aspText');
 
-  function opDisconnect(e){
+  function sendViewport(refit){
+    if(!ws || ws.readyState!==1) return;
+    var w=window.innerWidth||0, h=window.innerHeight||0;
+    if(!w || !h) return;
+    ws.send('VW '+w+' '+h+(refit?' 1':' 0'));
+  }
+
+  function checkAspect(){
+    if(noAspectTip) return;
+    if(!mode) return;              // 还没出画，比的是默认值，没意义
+    var fs=frameSize();
+    if(!fs[0] || !fs[1]) return;
+    var vw=window.innerWidth||0, vh=window.innerHeight||0;
+    if(!vw || !vh) return;
+    var ar=fs[0]/fs[1], br=vw/vh;
+    // 相对差 5% 以内肉眼基本看不出黑边，不值得打扰用户
+    if(Math.abs(ar-br)/br < 0.05){
+      aspEl.style.display='none';
+      aspShown=0;                  // 比例又对上了：下次真不对时还允许再提示
+      return;
+    }
+    // 同一个视口只提示一次；全屏 / 转屏换了视口可以再提示一次
+    var key=vw+'x'+vh;
+    if(aspShown===key) return;
+    aspShown=key;
+    aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+'（'+ar.toFixed(2)+':1）与浏览器 '
+        + vw+'×'+vh+'（'+br.toFixed(2)+':1）比例不同，'
+        + (ar>br?'上下':'左右')+'会留黑边。';
+    aspEl.style.display='block';
+  }
+
+  function aspFix(e){
     if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
-    closePc();
-    mode='';
-    if(ws){ try{ ws.onclose=null; ws.close(); }catch(err){} ws=null; }
-    vv.style.display='none'; v.style.display='none';
-    tip.textContent='已断开。点「重连」重新连接。';
-    tip.style.display='block';
-    opWake();
+    sendViewport(1);
+    aspText.innerHTML='已请求按浏览器比例重新协商，正在重连…';
+    // 服务端重连时链路会断，RTC 那边通常自己就 reload 了；这里兜一次底
+    setTimeout(function(){ location.reload(); },9000);
   }
-  function opReconnect(e){
+  function aspNo(e){
     if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
-    closePc();
-    mode=''; rtcTries=0; busyTries=0;
-    v.style.display='none';
-    tip.textContent='正在重连…';
-    tip.style.display='block';
-    if(!ws) openWs(); else ws.send('H');
-    opWake();
+    noAspectTip=1;
+    try{ localStorage.setItem('cmNoAspectTip','1'); }catch(ig){}
+    aspEl.style.display='none';
   }
-  function opQuit(e){
-    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
-    closePc();
-    if(ws){ try{ ws.onclose=null; ws.close(); }catch(err){} ws=null; }
-    mode='';
-    vv.style.display='none'; v.style.display='none';
-    tip.textContent='已退出。可以关闭这个页面了。';
-    tip.style.display='block';
-    opWake();
-    try{ window.close(); }catch(err){}
+  function aspStop(e){ if(e && e.stopPropagation) e.stopPropagation(); }
+  var aspFixEl=document.getElementById('aspFix'), aspNoEl=document.getElementById('aspNo');
+  aspEl.addEventListener('pointerdown',aspStop,false);
+  aspEl.addEventListener('touchstart',aspStop,false);
+  aspEl.addEventListener('mousedown',aspStop,false);
+  aspFixEl.addEventListener('click',aspFix,false);
+  aspNoEl.addEventListener('click',aspNo,false);
+
+  // 全屏 / 转屏 / 缩放：视口一变就重新算一次（全屏前后比例差别很大）
+  function onViewportChanged(){
+    sendViewport(0);
+    setTimeout(checkAspect,350);
   }
-  var opBtns=[['opDisc',opDisconnect],['opRe',opReconnect],['opQuit',opQuit]];
-  for(var oi=0;oi<opBtns.length;oi++){
-    (function(el,fn){
-      el.addEventListener('pointerdown',opStop,false);
-      el.addEventListener('touchstart',opStop,false);
-      el.addEventListener('mousedown',opStop,false);
-      el.addEventListener('click',fn,false);
-    })(document.getElementById(opBtns[oi][0]),opBtns[oi][1]);
-  }
-  opWake();
+  window.addEventListener('resize',onViewportChanged,false);
+  window.addEventListener('orientationchange',onViewportChanged,false);
+  document.addEventListener('fullscreenchange',onViewportChanged,false);
+  document.addEventListener('webkitfullscreenchange',onViewportChanged,false);
+  // 首帧尺寸出来之后才有「画面比例」可比
+  vv.addEventListener('loadedmetadata',function(){ setTimeout(checkAspect,300); },false);
 
   bindTouch();
   openWs();
