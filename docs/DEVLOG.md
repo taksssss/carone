@@ -13867,3 +13867,65 @@ tk.setVolume(1f)          // ← 「音量归位」，把静音撤了
 failed`，把那几行发我 —— 它们的措辞已经能把「类缺失 / native 加载失败 / 工厂创建失败」
 三者分开。若出现 `Skipping WebRTC: the previous attempt aborted the process here`，
 说明上一次真撞上了 JNI abort（标记文件挡住了死循环），需要换个思路而不是继续硬试。
+
+---
+
+## 第 145 章 RTC 第一次真正上场，然后被我多释放了一次
+
+第 144 章修掉探针之后，真机日志终于出现这两行：
+
+```
+01:08:30.193 I/RTC: WebRTC ready (hardware H.264 encoder available)
+01:08:30.197 I/RTC: Video path ready: 2772x1272 (decoder renders into an OES texture, encoder eats it directly)
+```
+
+然后立刻崩了：
+
+```
+java.lang.IllegalStateException: release() called on an object with refcount < 1
+    at org.webrtc.RefCountDelegate.release
+    at org.webrtc.TextureBufferImpl.release
+    at org.webrtc.VideoFrame.release
+    at org.webrtc.SurfaceTextureHelper.tryDeliverTextureFrame(SurfaceTextureHelper.java:117)
+```
+
+### 145.1 谁该释放这一帧
+
+栈已经把答案写出来了：崩在 `tryDeliverTextureFrame` **里面**，不是我们的代码里。
+说明 `startListening(VideoSink)` 这条 API 是**由 SurfaceTextureHelper 自己**
+在交付之后释放那一帧的；我在 sink 里按老样例又 `release()` 了一次，
+refcount 从 1 直接穿到 0 再穿到 -1。
+
+第 143 章的注释里我写的是「必须 release，否则纹理池化会耗尽」——**那个结论对于
+这个 API 是反的**。纹理池化它自己管，我们要做的只是别多手。
+
+```kotlin
+private fun onCaptured(frame: VideoFrame?) {
+    ...
+    vs.capturerObserver.onFrameCaptured(frame)
+    // 到此为止。不要再 frame.release()
+}
+```
+
+### 145.2 顺带看见的一件事
+
+`Video path ready: 2772x1272` —— 编码器是按**原生分辨率**编的（这台机器协商到
+2772×1272，不再是 1920×880）。像素量是 1080p 的 1.7 倍，编码/解码开销都跟着涨；
+如果真机上帧率上不去而画面很清晰，第一件要试的是把「投屏画面」档位调回缩放分辨率
+（1920 档），那是整条链路最省的做法，不需要改代码。
+
+### 145.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| `aapt2 dump badging` | `versionCode='157' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看三件事：
+
+1. 不再闪退，且 `Video path ready` 之后有画面（浏览器里）。
+2. 状态卡显示 `WebRTC（硬件编码）· 已连上`。
+3. 帧率：若「清晰但卡」，把首页「投屏画面」改成缩放分辨率档再试一次 ——
+   2772 宽的编码量是 1920 档的 1.7 倍。

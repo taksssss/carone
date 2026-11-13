@@ -152,26 +152,34 @@ internal class RtcVideo {
         }
     }
 
-    /** 取到一帧就交给编码器。这个回调运行在 SurfaceTextureHelper 自己的线程上。 */
+    /**
+     * 取到一帧就交给编码器。这个回调运行在 SurfaceTextureHelper 自己的线程上。
+     *
+     * ★ **绝对不要在这里 `frame.release()`。**
+     *
+     * 我按老样例写过一次「onFrameCaptured 之后 release」，真机上是立刻崩：
+     *
+     * ```
+     * java.lang.IllegalStateException: release() called on an object with refcount < 1
+     *   at org.webrtc.TextureBufferImpl.release
+     *   at org.webrtc.SurfaceTextureHelper.tryDeliverTextureFrame
+     * ```
+     *
+     * 150 这套 API 里，`startListening(VideoSink)` 是**由 SurfaceTextureHelper 自己**
+     * 在交付之后释放那一帧（`tryDeliverTextureFrame` 末尾），调用方只是借用。
+     * 我们再放一次就成了重复释放，refcount 直接穿底。
+     *
+     * 也就是说「纹理池化、必须还回去」这件事它自己管了 —— 我们要做的只是**别多手**。
+     */
     private fun onCaptured(frame: VideoFrame?) {
         val vs = source ?: return
         if (frame == null || width <= 0 || height <= 0) {
-            frame?.release()
             return
         }
         try {
             vs.capturerObserver.onFrameCaptured(frame)
         } catch (t: Throwable) {
             AppLog.w("RTC", "Encoding a frame failed: " + t.javaClass.simpleName)
-        } finally {
-            // **必须释放**：SurfaceTextureHelper 的纹理是池化的（就那一两块），
-            // 不还回去几帧之后就没有可用的纹理了 —— 表现是「画面动了两下就定住」。
-            // onFrameCaptured 内部已经 retain 过，所以这里放掉不影响编码。
-            try {
-                frame.release()
-            } catch (ignored: Throwable) {
-                // 释放失败没有补救手段
-            }
         }
     }
 
