@@ -128,13 +128,15 @@ internal class Prefs(c: Context) {
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
 
     /** 画面上限宽度（越小越省带宽，车机浏览器多半只有 1280 宽）。 */
-    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1280)
+    // 浏览器模式的 JS 画布尺寸。1280 是为了「别把 CPU 烧了」，但实测反馈「画面很糊」——
+    // 1920 才能对得上编码分辨率；真的跑不动时 FramePump 自己会丢帧，不会积压
+    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1920)
 
     /** MJPEG 帧率。默认 10 —— 再高就是纯烧 CPU，车机浏览器的刷新也跟不上。 */
     fun browserFps(): Int = sp.getInt("browserFps", 10)
 
     /** JPEG 质量。 */
-    fun browserQuality(): Int = sp.getInt("browserQuality", 55)
+    fun browserQuality(): Int = sp.getInt("browserQuality", 70)
 
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)

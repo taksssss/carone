@@ -47,15 +47,38 @@ internal object Rtc {
                 return factory != null
             }
             inited = true
-            // 先确认 JNI 生成器的几个类在。它们和 webrtc 的 jar 打在一起，但没有
-            // 任何代码直接引用，R8 很容易当成无用注解删掉 —— 那种情况下
+            // 先确认 JNI 生成器那个类在。它和 webrtc 的 jar 打在一起，但没有任何
+            // 代码直接引用，R8 很容易当成无用注解删掉 —— 那种情况下
             // PeerConnectionFactory.initialize() 走 JNI 时找不到类，进程直接
             // SIGABRT（不可捕获），表现是「一打开就闪退」。用 Class.forName 先探一次，
             // 就能把它变成一条能看懂的日志。
-            if (!probe("org.jni_zero.JniZero") || !probe("org.jni_zero.JniZeroJni")) {
-                lastError = "org.jni_zero was stripped by R8 (check proguard-rules.pro)"
+            //
+            // **只探 JniZero**：曾经还探过 `JniZeroJni`，结果从 V154 起 RTC 一直没生效 ——
+            // 那个类在 webrtc-sdk 的 classes.jar 里**根本不存在**（so 里也没有对应的
+            // JNI 符号，`Java_org_jni_zero_` 一条都没有），探它必然失败，于是整条
+            // WebRTC 被自己的检查关掉了，画面一直退回 MJPEG。检查不能比事实更严格。
+            if (!probe("org.jni_zero.JniZero")) {
+                lastError = "org.jni_zero.JniZero was stripped by R8 (check proguard-rules.pro)"
                 AppLog.w("RTC", "WebRTC unusable: " + lastError)
                 return false
+            }
+            // ★ 起 RTC 之前先落一个标记文件，起来之后删掉。
+            //
+            // `PeerConnectionFactory.initialize()` 走 JNI，native 侧一旦 abort 就**不可捕获**
+            // （V151 那次就是：ClassNotFoundException 之后整个进程 SIGABRT）。那种情况
+            // 下次开机还会再撞一次，用户就永远开不了 App。这个标记让「上一次就死在这里」
+            // 变得可识别：有标记就本轮不碰 RTC，把整个应用先保住。
+            val marker = java.io.File(ctx.applicationContext.filesDir, MARKER)
+            if (marker.exists()) {
+                lastError = "the previous attempt aborted the process here"
+                AppLog.w("RTC", "Skipping WebRTC: " + lastError
+                        + " (delete " + MARKER + " in the app's files dir to retry)")
+                return false
+            }
+            try {
+                java.io.FileOutputStream(marker, false).close()
+            } catch (ignored: Throwable) {
+                // 写不了标记也不阻挡（最坏情况就是回到「撞了才会死」）
             }
             try {
                 PeerConnectionFactory.initialize(
@@ -68,6 +91,7 @@ internal object Rtc {
                 lastError = "native lib: " + t.javaClass.simpleName + " " + (t.message ?: "")
                 AppLog.w("RTC", "WebRTC initialize failed (" + lastError
                         + ") - the .so is probably missing from the APK or the ABI is wrong")
+                marker.delete()
                 return false
             }
             try {
@@ -78,21 +102,29 @@ internal object Rtc {
                     .setVideoDecoderFactory(DefaultVideoDecoderFactory(e.eglBaseContext))
                     .createPeerConnectionFactory()
                 lastError = null
+                marker.delete()
                 AppLog.i("RTC", "WebRTC ready (hardware H.264 encoder available)")
             } catch (t: Throwable) {
                 lastError = "factory: " + t.javaClass.simpleName + " " + (t.message ?: "")
                 AppLog.w("RTC", "PeerConnectionFactory failed (" + lastError + ")")
                 factory = null
+                marker.delete()
                 return false
             }
         }
         return factory != null
     }
 
+    /** RTC 初始化过程中的存活标记；见 [ensure] 里的说明。 */
+    private const val MARKER = "rtc-init.marker"
+
     private fun probe(name: String): Boolean = try {
         Class.forName(name)
         true
     } catch (t: Throwable) {
+        // 把真实原因带上：只写「类没找到」会让人以为永远是被 R8 删了
+        AppLog.w("RTC", "Cannot load " + name + ": " + t.javaClass.simpleName
+                + " " + (t.message ?: ""))
         false
     }
 

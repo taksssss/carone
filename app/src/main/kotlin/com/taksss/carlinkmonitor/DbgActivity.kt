@@ -253,6 +253,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 解码器现在是不是正往 RTC 那条纹理上解（切换模式时要据此决定重不重启）。 */
     private var decodeOnRtc = false
+
+    /**
+     * 本次会话里 RTC 已经明确失败过。置上之后不再尝试，直接把画面交给 MJPEG ——
+     * 否则每建一次解码器都会再撞一次同样的墙，用户看到的是「一直黑着」。
+     * 换模式/重连时清掉（见 [stopBrowser]）。
+     */
+    private var rtcGaveUp = false
     private var pump: FramePump? = null
     private var browserOverlay: View? = null
     private var browserUrlText: TextView? = null
@@ -2327,6 +2334,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 surfaceReady = false
                 surfaceGoneAt = System.currentTimeMillis()
+                // 浏览器模式下解码器解到 RTC 那条纹理上，跟这块 SurfaceView 没关系 ——
+                // 锁屏、切后台导致 Surface 销毁时**不能**把它收掉，否则就是
+                // 「浏览器画面停在最后一帧、声音还在走」。
+                if (prefs?.browserMode() == true && decodeOnRtc) {
+                    AppLog.i(TAG, "Surface destroyed, but the decoder renders into the browser "
+                            + "texture: leaving it running (audio keeps flowing too)")
+                    return
+                }
                 if (useM3) {
                     // media3 没有「换输出面」这种接口，只能停掉，回来重建
                     AppLog.i(TAG, "Surface destroyed: media3 has to restart")
@@ -3782,6 +3797,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             ensureSince = 0
             return
         }
+        // 浏览器模式下画面解进 RTC 的纹理，SurfaceView 只是块占位：
+        // 锁屏时它会「没有有效 Surface」，那是正常的 —— 别为它重建、更别因此重启解码器
+        if (prefs?.browserMode() == true && decodeOnRtc) {
+            ensureSince = 0
+            return
+        }
         val sv = surfaceView
         // holder 取成 val：`ready` 是个 Boolean，编译器没法从它反推 sv 非空，
         // 于是原来在下面写成 `sv!!.holder`。用局部 val 之后这个 `!!` 就不需要了。
@@ -4075,7 +4096,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun hasFrame(): Boolean =
                     rtcVideo?.isRunning() == true || (pump?.frames() ?: 0) > 0
 
-                override fun onRtcOffer(offer: String): String? = rtcVideo?.answer(offer)
+                override fun onRtcOffer(offer: String): String? {
+                    val ans = rtcVideo?.answer(offer)
+                    if (ans == null) {
+                        // 建不起来就**真的**退回 MJPEG：光让页面去拉 /stream 没用 ——
+                        // 浏览器模式下解码器解进了纹理，SurfaceView 上什么都没有，抓到的只会是黑的
+                        AppLog.w("WEB", "RTC answer failed ("
+                                + (rtcVideo?.lastError ?: "no video path")
+                                + "), switching this session back to MJPEG")
+                        ui.post { browserFallbackToMjpeg() }
+                    }
+                    return ans
+                }
 
                 override fun audioFormat(): IntArray {
                     // CarlifeAudio.format() 就是 "44100x2x16"，直接用它的真相来源，
@@ -4110,6 +4142,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
+     * 这次会话的 RTC 建不起来：把画面改回「解码到 SurfaceView + 抓帧 + MJPEG」。
+     *
+     * 必须真换输出面 —— 只让页面去拉 `/stream` 是没用的，那时解码器解进纹理，
+     * SurfaceView 上是一块黑，抓帧抓到的也是黑。
+     */
+    private fun browserFallbackToMjpeg() {
+        if (prefs?.browserMode() != true) {
+            return
+        }
+        rtcGaveUp = true
+        rtcVideo?.stop()
+        rtcVideo = null
+        attachPump()
+        if (page == PAGE_CAST) {
+            restartVideo("browser-mjpeg")
+        }
+        AppLog.w("WEB", "Browser mode now uses MJPEG (WebRTC gave up for this session)")
+    }
+
+    /**
      * 建（或确认）浏览器模式的视频出口。
      *
      * 只有「浏览器模式 + 本地解码器」才可能：media3 那条链路的输出面在它自己手里，
@@ -4123,7 +4175,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (prefs?.browserMode() != true) {
             return null
         }
-        if (useM3) {
+        if (useM3 || rtcGaveUp) {
             return null
         }
         val cur = rtcVideo
@@ -4179,6 +4231,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val had = rtcVideo != null
         rtcVideo?.stop()
         rtcVideo = null
+        // 下一次开浏览器模式重新给 RTC 一次机会（可能是换了连接、换了网）
+        rtcGaveUp = false
         ui.removeCallbacks(browserTick)
         // 解码器的输出面刚才在 RTC 那条纹理上，现在要挪回 SurfaceView ——
         // 不挪的话退出浏览器模式就是一块黑屏（解码器还在往一块没人看的纹理里解）
@@ -6413,6 +6467,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * ```
      */
     private fun onRootTouch(v: View, e: MotionEvent): Boolean {
+        // 浏览器模式下画面在车机上，本机这块屏**不是输入源**：手机上的触摸一个都不发。
+        // 否则「手机点一下 + 车机点一下」两路输入会互相打断（对端看到的是两次 DOWN），
+        // 用户要的是「只捕捉浏览器」。
+        if (prefs?.browserMode() == true) {
+            return false
+        }
         val sv = surfaceView ?: return false
         if (sv.width <= 0) {
             return false

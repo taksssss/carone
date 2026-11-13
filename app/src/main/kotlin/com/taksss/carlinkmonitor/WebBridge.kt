@@ -473,12 +473,11 @@ class WebBridge(
                     }
                     val bytes = f ?: continue
                     out.write(bytes)
-                    // 攒一小批再 flush：每个音频帧一次 flush 会让小包占满 WiFi
-                    synchronized(qLock) {
-                        if (ctrl.isEmpty() && audio.isEmpty()) {
-                            out.flush()
-                        }
-                    }
+                    // **每帧都 flush**。曾经写成「队列空了才 flush」，想让小包攒一批再发，
+                    // 结果音频一直有货、队列永远不空 —— 数据在缓冲区里堆着，等它终于
+                    // flush 出去时是一大坨突发，页面那边就是「一阵一阵」的卡顿。
+                    // 音频帧本来就 20ms 一个，一帧一包才是对的。
+                    out.flush()
                 }
             } catch (t: Throwable) {
                 // 对端断开、切 WiFi：让读线程也退出
@@ -784,10 +783,18 @@ class WebBridge(
     ring[rtail]=x; rtail=(rtail+1)%RING;
     if(rcount<RING) rcount++; else rhead=(rhead+1)%RING;
   }
+  var playing=false;
   function pull(out){
-    // 攒太多说明播放端落后了：丢到 250ms，宁可断一下也不能越拖越晚
-    var cap=Math.floor(asr*0.25);
+    // 攒太多说明播放端落后了：丢到 500ms，宁可断一下也不能越拖越晚
+    var cap=Math.floor(asr*0.5);
     if(rcount>cap){ var drop=rcount-cap; rhead=(rhead+drop)%RING; rcount-=drop; }
+    // 起播前先攒够 120ms：ScriptProcessor 一要数据就得立刻给，
+    // 缓冲空着只能拿 0 填 —— 那一段就是「咔」。之前「浏览器音频很卡」的主因
+    // 就是每一块之间都在欠载。
+    if(!playing){
+      if(rcount < Math.floor(asr*0.12)){ for(var z=0;z<out.length;z++) out[z]=0; return; }
+      playing=true;
+    }
     var n=out.length;
     for(var i=0;i<n;i++){
       if(rcount>0){ out[i]=ring[rhead]; rhead=(rhead+1)%RING; rcount--; }

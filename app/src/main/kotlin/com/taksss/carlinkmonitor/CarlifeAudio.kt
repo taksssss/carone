@@ -1266,7 +1266,9 @@ internal class CarlifeAudio(ctx: Context?) {
     private fun reassertOutput(now: Long) {
         val tk = track ?: return
         try {
-            tk.setVolume(1f)
+            // **不能用 1f**：浏览器模式下这条轨要静音（声音归车机），
+            // 归位成满音量会把静音悄悄撤掉 —— 用户听到的就是「手机还在响」。
+            tk.setVolume(if (muted) 0f else 1f)
         } catch (ignored: Throwable) {
         }
         try {
