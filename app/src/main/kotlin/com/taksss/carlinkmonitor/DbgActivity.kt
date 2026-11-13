@@ -1390,6 +1390,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val rtc = ensureRtcVideo()
             val target = rtc?.surface() ?: h.surface
             decodeOnRtc = rtc != null
+            // 解到纹理上时，卡死看门狗会把「编码器顶住」误判成「解码器坏了」，
+            // 重建只会多等一个 IDR —— 浏览器模式下关掉它
+            decoder?.stallWatch = !decodeOnRtc
             if (rtc != null) {
                 AppLog.i("RTC", "Decoder output -> WebRTC texture ("
                         + (rtcVideo?.isRunning() == true) + ")")
@@ -6414,9 +6417,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         logHead = ""
         logFull = false
         lastLogText = null
-        AppLog.i(TAG, "Logs cleared by the user (" + removed + " files on disk)")
+        // ★ 磁盘上的崩溃报告也要删。
+        //
+        // 只清内存的话，下次启动 `Crash.readLast()` 照样读到那份文件，面板最上面又冒出
+        // 「上次运行时崩溃」—— 用户已经点过清空了，还每次提醒，就成了骚扰。
+        // 阶段文件（stage.txt）一起清：它是崩溃报告的「死在哪一步」，留着也会被下一次
+        // 报告接上去，变成一条对不上的现场。
+        try {
+            Crash.clearLast(this)
+            Crash.stage(this, null)
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Cannot delete the crash report on disk: " + t.javaClass.simpleName)
+        }
+        AppLog.i(TAG, "Logs cleared by the user (" + removed + " files on disk, crash report removed)")
         refreshLog(force = true, scrollDown = true)
-        toast(if (removed > 0) "已清空（含 " + removed + " 个历史文件）" else "日志已清空")
+        toast(if (removed > 0) "已清空（含 " + removed + " 个历史文件与崩溃报告）" else "日志与崩溃报告已清空")
     }
 
     // ------------------------------------------------------------ 触摸

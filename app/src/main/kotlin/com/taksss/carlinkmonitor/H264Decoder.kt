@@ -149,6 +149,20 @@ class H264Decoder(private val listener: Listener?) {
 
     private var opens = 0L
     private var restarts = 0L
+
+    /**
+     * 卡死看门狗开关。浏览器模式下必须关掉。
+     *
+     * 那条判据是「最近还在喂帧，却 [STALL_MS] 一帧都没出」—— 前提是**输出面随时能吃**。
+     * 浏览器模式解到 WebRTC 的纹理上：编码器一慢，`releaseOutputBuffer(render)` 就被
+     * BufferQueue 顶住，解码线程跟着停 —— 看门狗把这判成「解码器坏了」去重建，
+     * 重建又得等新 IDR，于是「一卡就黑、黑了再等」的死循环
+     * （现场 01:22 连续重建到第 10 次）。
+     *
+     * 真正的瓶颈在编码器，重建解码器只会让它更糟。
+     */
+    @Volatile
+    var stallWatch = true
     private var oversizeLogs = 0
     private var tryAgainLogs = 0
     private var openFailLogs = 0
@@ -430,7 +444,7 @@ class H264Decoder(private val listener: Listener?) {
                 // 判据用 lastFedAt 而不是「最近有帧入队」：闸门关着等关键帧时队列里
                 // 一堆 P 帧在被丢掉，那不算「在喂」——按入队时间判会把解码器翻来覆去重建，
                 // 正好和「等一个新 IDR」打架。
-                if (fed > 0 && t - lastOutAt > STALL_MS && t - lastFedAt < 400) {
+                if (stallWatch && fed > 0 && t - lastOutAt > STALL_MS && t - lastFedAt < 400) {
                     restarts++
                     this.restarts = restarts
                     val why = "${t - lastOutAt}ms without a single frame (fed $fed, " +

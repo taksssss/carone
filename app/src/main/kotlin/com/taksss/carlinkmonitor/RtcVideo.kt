@@ -213,7 +213,7 @@ internal class RtcVideo {
                 return null
             }
             pc = conn
-            conn.addTrack(vt, listOf("carlinkmonitor"))
+            val sender = conn.addTrack(vt, listOf("carlinkmonitor"))
             val sdp = SessionDescription(SessionDescription.Type.OFFER, offer)
             if (!awaitSetRemote(conn, sdp)) {
                 lastError = "setRemoteDescription failed (the offer is malformed?)"
@@ -227,6 +227,7 @@ internal class RtcVideo {
                 lastError = "setLocalDescription failed"
                 return null
             }
+            applyBitrate(sender)
             // 等候选收齐再取 localDescription，这样 SDP 里自带 a=candidate
             val deadline = System.currentTimeMillis() + ICE_WAIT_MS
             while (System.currentTimeMillis() < deadline) {
@@ -247,6 +248,35 @@ internal class RtcVideo {
             lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
             AppLog.w("RTC", "Cannot answer the offer (" + lastError + ")")
             return null
+        }
+    }
+
+    /**
+     * 把编码码率抬上去。
+     *
+     * 默认的 RtpParameters 不给 maxBitrateBps，靠带宽估计（BWE）自己爬。局域网里
+     * BWE 没有拥塞信号，会长时间停在一两兆 —— 1920×880 在这个码率下**一有动作就糊成
+     * 一片方块**（静止画面帧间几乎不变，所以看着很清楚，正好对上实测描述）。
+     *
+     * 同一局域网、单路 1920 宽的视频，给 12Mbps 上限、2.5Mbps 下限是安全的：
+     * 上限只是允许它用，下限保证编码器不会为了省带宽先把画质牺牲掉。
+     */
+    private fun applyBitrate(sender: org.webrtc.RtpSender?) {
+        val s = sender ?: return
+        try {
+            val p = s.parameters
+            for (enc in p.encodings) {
+                enc.maxBitrateBps = MAX_BITRATE_BPS
+                enc.minBitrateBps = MIN_BITRATE_BPS
+                enc.maxFramerate = MAX_FPS
+                enc.active = true
+            }
+            s.parameters = p
+            AppLog.i("RTC", "Video bitrate window " + (MIN_BITRATE_BPS / 1000) + "-"
+                    + (MAX_BITRATE_BPS / 1000) + "kbps, up to " + MAX_FPS + "fps")
+        } catch (t: Throwable) {
+            // 设置失败只是回到默认码率，不影响能不能出画
+            AppLog.w("RTC", "Cannot raise the video bitrate: " + t.javaClass.simpleName)
         }
     }
 
@@ -377,5 +407,10 @@ internal class RtcVideo {
         const val ICE_WAIT_MS = 1500L
 
         const val SDP_TIMEOUT_MS = 4000L
+
+        /** 局域网单路视频的码率窗口：见 [applyBitrate]。 */
+        const val MAX_BITRATE_BPS = 12_000_000
+        const val MIN_BITRATE_BPS = 2_500_000
+        const val MAX_FPS = 30
     }
 }

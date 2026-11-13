@@ -671,12 +671,21 @@ class WebBridge(
          background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none}
+  /* 全屏按钮：固定在右上角，闲置几秒后淡到几乎看不见，一碰又亮起来 ——
+     车机屏幕上不该老挂着一块遮挡 */
+  #fs{position:absolute;right:10px;top:10px;z-index:9;
+      padding:7px 12px;border-radius:18px;
+      background:rgba(0,0,0,.45);color:#fff;font:13px sans-serif;
+      opacity:.25;-webkit-transition:opacity .3s;transition:opacity .3s;
+      -webkit-user-select:none;user-select:none;cursor:pointer}
+  #fs.on{opacity:.9}
 </style></head>
 <body>
 <div id="wrap">
   <video id="vv" playsinline webkit-playsinline muted autoplay></video>
   <img id="v" alt="">
   <div id="tip">正在连接…</div>
+  <div id="fs">全屏</div>
 </div>
 <script>
 (function(){
@@ -757,10 +766,13 @@ class WebBridge(
   }
 
   // ---------------------------------------------------------------- 音频
-  // PCM 走 WebSocket 的二进制帧，这里用 Web Audio 播。脚本节点是「老浏览器唯一都有」的
-  // 那条路 —— AudioWorklet 在车机 WebView 上基本没有。
-  var actx=null, asr=0, RING=32768;
-  var ring=new Float32Array(RING), rhead=0, rtail=0, rcount=0;
+  // PCM 走 WebSocket 的二进制帧。**不用 ScriptProcessor**：它跑在主线程上，
+  // 而这个页面同时还在解 H.264 —— 主线程一忙，回调就迟到，声音就一顿一顿。
+  // 改成「攒一块 → createBufferSource 排到未来某个时刻播」：排好之后由音频线程
+  // 自己走，主线程卡 100ms 也不影响已经排进去的那几块。
+  var actx=null, asr=0;
+  var chunk=new Float32Array(4096), clen=0;
+  var nextAt=0, scheduled=0;
   var phase=0, step=0, prev=0, havePrev=false;
 
   function unlockAudio(){
@@ -772,49 +784,55 @@ class WebBridge(
     if(!AC) return;
     try{ actx=new AC(); }catch(e){ return; }
     asr=actx.sampleRate||48000;
-    try{
-      var sp=actx.createScriptProcessor(2048,0,1);
-      sp.onaudioprocess=function(ev){ pull(ev.outputBuffer.getChannelData(0)); };
-      sp.connect(actx.destination);
-    }catch(e){ actx=null; return; }
+    nextAt=0;
     if(ws && ws.readyState===1) ws.send('S'); else pendingSound=1;
   }
-  function rpush(x){
-    ring[rtail]=x; rtail=(rtail+1)%RING;
-    if(rcount<RING) rcount++; else rhead=(rhead+1)%RING;
-  }
-  var playing=false;
-  function pull(out){
-    // 攒太多说明播放端落后了：丢到 500ms，宁可断一下也不能越拖越晚
-    var cap=Math.floor(asr*0.5);
-    if(rcount>cap){ var drop=rcount-cap; rhead=(rhead+drop)%RING; rcount-=drop; }
-    // 起播前先攒够 120ms：ScriptProcessor 一要数据就得立刻给，
-    // 缓冲空着只能拿 0 填 —— 那一段就是「咔」。之前「浏览器音频很卡」的主因
-    // 就是每一块之间都在欠载。
-    if(!playing){
-      if(rcount < Math.floor(asr*0.12)){ for(var z=0;z<out.length;z++) out[z]=0; return; }
-      playing=true;
+
+  function schedule(buf){
+    var t=nextAt;
+    if(t < actx.currentTime+0.02){
+      // 刚起播 / 欠载过：留 200ms 提前量，让后面几块能接上
+      t = actx.currentTime + 0.2;
     }
-    var n=out.length;
-    for(var i=0;i<n;i++){
-      if(rcount>0){ out[i]=ring[rhead]; rhead=(rhead+1)%RING; rcount--; }
-      else out[i]=0;
-    }
+    var src=actx.createBufferSource();
+    src.buffer=buf;
+    src.connect(actx.destination);
+    try{ src.start(t); }catch(e){ return; }
+    nextAt = t + buf.duration;
+    scheduled++;
   }
+
+  function flushChunk(){
+    if(!actx || clen<=0) return;
+    var n=clen;
+    clen=0;
+    var buf=actx.createBuffer(1,n,asr);
+    buf.getChannelData(0).set(chunk.subarray(0,n));
+    schedule(buf);
+  }
+
+  function push(x){
+    if(!actx) return;
+    chunk[clen++]=x;
+    if(clen>=chunk.length) flushChunk();
+  }
+
   function feed(x){
-    if(!asr || asr===rate){ rpush(x); return; }
+    if(!asr || asr===rate){ push(x); return; }
+    // 采样率和 AudioContext 不一致（44100 vs 48000）：线性插值重采样
     if(step===0) step=asr/rate;
     if(!havePrev){ prev=x; havePrev=true; return; }
-    while(phase<1){ rpush(prev+(x-prev)*phase); phase+=step; }
+    while(phase<1){ push(prev+(x-prev)*phase); phase+=step; }
     phase-=1; prev=x;
   }
+
   function onPcm(ab){
     if(!actx) return;
     var i16=new Int16Array(ab), n=(i16.length/ch)|0;
     for(var k=0;k<n;k++){
-      var s=0;
-      for(var c=0;c<ch;c++) s+=i16[k*ch+c];
-      feed(s/ch/32768);
+      var v=0;
+      for(var c=0;c<ch;c++) v+=i16[k*ch+c];
+      feed(v/ch/32768);
     }
   }
 
@@ -912,6 +930,56 @@ class WebBridge(
     };
     ws.onerror=function(){};
   }
+
+  // ---------------------------------------------------------------- 全屏
+  // 车机浏览器多半还留着地址栏/标签栏，占掉一条屏幕。全屏 API 各家前缀不一，
+  // 逐个试一遍；一个都没有就静默不动（不影响看画面）。
+  var fsBtn=document.getElementById('fs'), fsIdle=0;
+  function fsElement(){
+    return document.fullscreenElement || document.webkitFullscreenElement
+        || document.webkitCurrentFullScreenElement || document.msFullscreenElement;
+  }
+  function fsToggle(e){
+    if(e){
+      if(e.preventDefault) e.preventDefault();
+      if(e.stopPropagation) e.stopPropagation();
+    }
+    var el=document.documentElement;
+    try{
+      if(fsElement()){
+        var ex=document.exitFullscreen||document.webkitExitFullscreen
+              ||document.webkitCancelFullScreen||document.msExitFullscreen;
+        if(ex) ex.call(document);
+      } else {
+        var rq=el.requestFullscreen||el.webkitRequestFullscreen
+              ||el.webkitRequestFullScreen||el.msRequestFullscreen;
+        if(rq) rq.call(el);
+      }
+    }catch(err){}
+    fsWake();
+  }
+  function fsLabel(){
+    fsBtn.innerHTML = fsElement() ? '退出' : '全屏';
+  }
+  function fsWake(){
+    fsBtn.className='on';
+    fsIdle=Date.now();
+    setTimeout(function(){
+      // 4 秒没人碰就淡下去，但不会完全消失（不然用户找不到）
+      if(Date.now()-fsIdle>=3900) fsBtn.className='';
+    },4000);
+  }
+  // 按下只负责「别让这次点击传回手机」；**切换只挂在 click 上** ——
+  // 两个事件都切会一开一合（pointerdown 进全屏、click 又退出来）
+  function fsStop(e){ if(e && e.stopPropagation) e.stopPropagation(); fsWake(); }
+  fsBtn.addEventListener('pointerdown',fsStop,false);
+  fsBtn.addEventListener('touchstart',fsStop,false);
+  fsBtn.addEventListener('mousedown',fsStop,false);
+  fsBtn.addEventListener('click',fsToggle,false);
+  document.addEventListener('fullscreenchange',fsLabel,false);
+  document.addEventListener('webkitfullscreenchange',fsLabel,false);
+  document.addEventListener('msfullscreenchange',fsLabel,false);
+  fsWake();
 
   bindTouch();
   openWs();
