@@ -14034,3 +14034,103 @@ API 各家前缀不一（`requestFullscreen` / `webkitRequestFullscreen` / `msRe
 3. 声音连续；`Audio to browser` 继续涨、`1 page(s) playing`。
 4. 右上角「全屏」按钮，点一次进全屏，再点一次退出。
 5. 点一次日志面板的「清空」，重启 App，不该再弹「上次运行时崩溃」。
+
+---
+
+## 第 147 章 刚连上那十几秒为什么卡：发了没有候选的 SDP
+
+### 147.1 证据
+
+```
+01:42:55.144 RTC: ICE CHECKING
+01:43:00.960 RTC: ICE CLOSED          ← 5.8 秒后失败
+01:43:00.979 RTC: ICE CHECKING
+01:43:13.787 RTC: ICE CLOSED          ← 又失败一次
+01:43:13.806 RTC: ICE CHECKING
+01:43:14.133 RTC: ICE CONNECTED       ← 第三次 0.3 秒就连上
+```
+
+前两次都是「发出去、等 5 秒、超时」，第三次 0.3 秒就通。差别只可能在一个地方：
+前两份 answer 里**没有 `a=candidate`**。
+
+`answer()` 原来等 `iceGatheringState == COMPLETE`，最多 1.5 秒；等不到就直接把
+当前 `localDescription` 发回去 —— 而那时 SDP 里一个候选都没有。
+浏览器拿到一份没有候选的 answer，只能等 ICE 超时（约 5 秒）再报失败。
+
+用户感觉到的就是「刚连上很卡，过一会儿又流畅」：不是编码慢，是**前两轮根本没画面**。
+
+### 147.2 改法
+
+```kotlin
+var out = waitCandidates(conn)              // 2.5 秒上限（原来是 1.5）
+if (countCandidates(out) == 0) {            // 数 a=candidate: 的行数
+    Thread.sleep(400); out = conn.localDescription?.description
+}
+if (countCandidates(out) == 0) {            // 还是没有 → 明确失败
+    lastError = "no ICE candidate (network not ready?)"
+    return null
+}
+```
+
+宁可当场失败，也不要发一份注定连不上的 SDP。页面对失败的处理也改了：
+**250ms 后重试，最多 3 次，再退 MJPEG**；只有「已经出过画再断」才整页 reload ——
+刷新会把 `AudioContext` 一起丢掉，声音得重新点一次才回来。
+
+日志里现在会写候选数：`Answer ready (2914B, 3 candidate(s), gathering COMPLETE)`。
+
+### 147.3 只服务一个浏览器
+
+`RtcVideo` 只有一条视频轨、一个 `PeerConnection`，第二个页面连上来会在 `answer()`
+开头把第一个 `closePeer()` —— 两边都黑。现在加了占用标记：
+
+```
+第一个页面发出 answer   → videoClient = 这一路
+后来者发 H              → videoClient 已被占 && 不是自己 → 回 BUSY
+占用的那一路断开        → videoClient = null
+```
+
+页面收到 `BUSY` 会每隔 1.5 秒重试三次（应对自己是刷新重连的情况），仍然不行就显示：
+
+```
+已有一个浏览器在播放。
+同一时刻只能一个页面观看：多一路就要多编码一次、多占一倍带宽。
+请先关闭那个页面，再刷新这里。
+```
+
+**关于「后面的只看」**：做不到「不额外消耗」。第二个观众 = 第二条 `PeerConnection`
+= 第二次 H.264 编码 = 一倍 CPU 与带宽。真要省，只能让第二个页面走 MJPEG，而 MJPEG
+要靠 `PixelCopy` 抓 SurfaceView —— 浏览器模式下解码器解在纹理上，那块 SurfaceView
+是黑的，抓不到。所以只能明确拒绝，而不是假装支持。
+
+### 147.4 浏览器模式下调试模式点了没反应
+
+调试栏（HUD + 按钮块）是投屏层里**先**加进去的，浏览器状态卡后加，于是把顶栏盖住了。
+`showBrowserOverlay()` 里加一句 `topArea?.bringToFront()` —— 参数和按钮永远压在卡片之上。
+
+### 147.5 全屏
+
+- **自动进**：加载时先试一次（多数浏览器会因为「没有用户手势」拒绝，静默失败），
+  真正的机会是第一次触摸 —— `onDown` 里再试一次，那是合法手势。
+- **进去之后不显示按钮**：浏览器自己会带退出方式（返回手势 / Esc / 悬浮条），
+  再压一个「退出」在画面角上纯属多余。
+- 没进去时按钮常驻右上角，闲置 4 秒淡到 0.25。
+
+### 147.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| dex 抽查 | `no ICE candidate (network not ready?)` / `Rejecting a second browser` / `同一时刻只能一个页面观看` 各就位 |
+| `aapt2 dump badging` | `versionCode='160' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. `Answer ready (…, N candidate(s))` —— N 应该是 2 以上；出现
+   `Answer has no candidate, refusing to send it` 就是网络真的没就绪。
+2. 刚打开页面的十几秒里不该再有「连两次失败才成功」。
+3. 第二个浏览器打开会看到那句拒绝文案（不是黑屏）。
+4. 浏览器模式下调试栏的按钮点得动了。
+5. 打开页面就自动全屏（或第一次触摸后自动全屏），全屏里没有「退出」按钮。
