@@ -13929,3 +13929,108 @@ private fun onCaptured(frame: VideoFrame?) {
 2. 状态卡显示 `WebRTC（硬件编码）· 已连上`。
 3. 帧率：若「清晰但卡」，把首页「投屏画面」改成缩放分辨率档再试一次 ——
    2772 宽的编码量是 1920 档的 1.7 倍。
+
+---
+
+## 第 146 章 画面一动就糊、音频一顿一顿、全屏按钮、清日志要连崩溃报告
+
+### 146.1 静态清晰、一动就一片方块 = 码率
+
+这个现象本身就是诊断：静止画面帧间几乎不变，编码器几乎不用花码率，所以很清楚；
+一有动作，需要的码率是几十倍，而 WebRTC 的 `RtpParameters` 默认**既不给上限也不给下限**，
+带宽估计（BWE）在局域网里没有拥塞信号，会长时间停在一两兆 —— 1920×880 在这个码率下，
+运动区域必然糊成一片方块。
+
+```kotlin
+for (enc in p.encodings) {
+    enc.maxBitrateBps = 12_000_000
+    enc.minBitrateBps = 2_500_000
+    enc.maxFramerate = 30
+}
+sender.parameters = p          // 在 setLocalDescription 之后设，那时 encodings 才有内容
+```
+
+同一局域网单路视频，12M 上限只是「允许它用」，2.5M 下限是「别先牺牲画质」。
+
+### 146.2 「Decoder stalled」是误判，而且越救越糟
+
+现场日志里解码器一路重建到第 10 次：
+
+```
+01:22:15.174 W/DEC: Decoder stalled: 2665ms without a single frame (fed 7238, rendered 7231) - recreating it
+01:22:15.235 I/DEC: Decoder started for the 10th time
+```
+
+判据是「最近还在喂帧，却 1.5 秒一帧都没出」。它的前提是**输出面随时能吃** ——
+投屏到 SurfaceView 时成立。但浏览器模式解到 WebRTC 的纹理上：编码器一慢，
+`releaseOutputBuffer(render = true)` 就被 BufferQueue 顶住，解码线程跟着停，
+看门狗把这读成「解码器坏了」，重建 → 等新 IDR → 那段当然更没帧 → 再判坏。
+
+真正的瓶颈在编码器，重建解码器只会让它更糟。所以加了开关，浏览器模式下关掉：
+
+```kotlin
+decoder?.stallWatch = !decodeOnRtc
+```
+
+顺带解释了另一个现象：`ICE DISCONNECTED`。RTP 断了十几秒，ICE 的连通性检查
+（RFC 7675 的 consent freshness）会判定失败 —— 画面停住的根因和掉线是同一个。
+
+### 146.3 浏览器音频卡顿：ScriptProcessor 跑在主线程上
+
+`createScriptProcessor` 的回调在主线程。这个页面同时在解 H.264、做合成 ——
+主线程一忙，音频回调就迟到，听到的就是一顿一顿。
+
+改成「攒一块 → `createBufferSource` 排到未来某个时刻」：
+
+```js
+var t = nextAt;
+if (t < actx.currentTime + 0.02) t = actx.currentTime + 0.2;   // 起播/欠载留 200ms
+src.start(t);
+nextAt = t + buf.duration;
+```
+
+排进去之后由音频线程自己走，主线程卡 100ms 也不影响已经排好的那几块。
+块大小取 4096 采样（48k 下 ≈85ms），一秒十几块，够省。
+
+### 146.4 全屏按钮
+
+车机浏览器多半挂着地址栏/标签栏，占掉一条屏幕。右上角加一枚「全屏」按钮：
+
+```
+闲置 4 秒 → 透明度降到 0.25（不遮挡画面，但也不会找不到）
+按下     → 不把这次点击传回手机（stopPropagation）
+click    → 切全屏 / 退出
+```
+
+切换**只挂在 `click` 上**：`pointerdown` 也切的话，一次点击会「进全屏 + 立刻退出」。
+API 各家前缀不一（`requestFullscreen` / `webkitRequestFullscreen` / `msRequestFullscreen`），
+一个都没有就静默不动，不影响看画面。
+
+### 146.5 清空日志要连崩溃报告一起删
+
+用户点「清空」之后，下次启动面板最上面还是那句「上次运行时崩溃」—— 因为只清了内存里的
+`crashReport`，磁盘上的 `last-crash.txt` 还在，`Crash.readLast()` 每次启动都读它。
+
+现在 `clearLogs()` 里连 `Crash.clearLast()` 和 `stage.txt` 一起清。
+阶段文件也要清：它是崩溃报告的「死在哪一步」，留着会被下一次报告接上去，
+变成一条对不上的现场。
+
+### 146.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| dex 抽查 | `Video bitrate window ` / `createBufferSource` / `崩溃报告已清空` 各就位 |
+| `aapt2 dump badging` | `versionCode='159' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. 日志里应有 `RTC: Video bitrate window 2500-12000kbps, up to 30fps`；动起来的画面
+   不该再是一片方块。
+2. 不该再出现 `Decoder stalled` —— 出现了就说明 `stallWatch` 没被关掉。
+3. 声音连续；`Audio to browser` 继续涨、`1 page(s) playing`。
+4. 右上角「全屏」按钮，点一次进全屏，再点一次退出。
+5. 点一次日志面板的「清空」，重启 App，不该再弹「上次运行时崩溃」。
