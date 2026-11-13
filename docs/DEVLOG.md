@@ -13759,3 +13759,111 @@ tap?.invoke(buf, 0, buf.size)     // 里面只是 WebBridge.pushAudio(入队)
 4. 声音：车机浏览器第一次点画面后开始播；本机喇叭静音（除非「本机音频」开着）。
    日志每 5 秒一行 `Audio to browser: NKB sent, K page(s) playing`。
 5. 地址：连 WiFi 就应该是 `192.168.x.x`，开热点就是 `192.168.43.x`。
+
+---
+
+## 第 144 章 五条反馈：静音被撤掉、RTC 被自己的检查关掉、音频成串发
+
+这一轮的日志（2026-11-14 00:37~00:48）里有一行决定性的证据：
+
+```
+00:37:24.860 W/RTC: WebRTC unusable: org.jni_zero was stripped by R8 (check proguard-rules.pro)
+00:37:24.861 I/WEB: Frame pump started: 10fps, max width 1280, jpeg quality 55
+```
+
+**RTC 一次都没启动过。** 所以「帧率还是很低、画面很模糊」不是 WebRTC 不好用，
+而是它压根没上场，一直在跑 1280 宽、质量 55 的 MJPEG。
+
+### 144.1 是检查把自己关掉了
+
+第 142 章为了防 JNI abort 加了前置检查，探两个类：
+
+```kotlin
+if (!probe("org.jni_zero.JniZero") || !probe("org.jni_zero.JniZeroJni")) { ... 关掉 RTC ... }
+```
+
+第二个类是错的。把 webrtc-sdk 的 `classes.jar` 摊开列一遍：
+
+```
+22 个 org/jni_zero/*.class，有 JniZero、有 JniZero$Natives
+没有 JniZeroJni
+```
+
+`strings libjingle_peerconnection_so.so | grep Java_org_jni_zero` 也是**零命中** ——
+so 里根本没有它的 JNI 符号。也就是说这个类在运行时不需要，探它必然失败，
+于是「防崩溃的检查」把功能整个关掉了 4 个版本。
+
+教训：**检查不能比事实更严格**。防御性检查只在「失败=一定会坏」时才该拦人；
+探一个可能不存在的符号，拦掉的是能用的东西。
+
+现在只探 `JniZero`，并且失败时把**真实异常**打出来（以前不管什么原因都说「被 R8 删了」，
+这一条本身就是误导）。
+
+### 144.2 顺带补两道保险
+
+- **`rtc-init.marker`**：起 RTC 之前落一个文件、起来之后删掉。JNI abort 不可捕获，
+  真撞上会导致「一开 App 就闪退」的死循环；有标记就下一轮不碰 RTC，先把应用保住。
+- **answer 失败要真的退回 MJPEG**：以前只是让页面去拉 `/stream`，可那时解码器
+  解在纹理上，SurfaceView 是黑的 —— 抓帧抓到的还是黑。现在会 `rtcGaveUp = true`、
+  重建解码器到 SurfaceView、再把帧泵挂上。
+- MJPEG 兜底的默认值从 1280/55 提到 **1920/70**：跑不动时 FramePump 自己会丢帧，
+  不会积压；而「模糊」是立刻能看见的，比少几帧难接受得多。
+
+### 144.3 手机还在响：静音被 reassert 撤掉了
+
+`setMuted` 明明打了 `Local output muted` 的日志，但音频体检一直写着
+`output speaker ... playing`。原因是每秒一次的 `reassertOutput()`：
+
+```kotlin
+tk.setVolume(1f)          // ← 「音量归位」，把静音撤了
+```
+
+它本来是防「路由/音量被别人改乱」的，但写死 1f 就与静音冲突。改成
+`if (muted) 0f else 1f`。这类「状态复位函数忘掉新增的状态位」很难靠读代码发现，
+现场证据是「日志说静音了、声卡还在唱」。
+
+### 144.4 音频一阵一阵：写线程攒批
+
+`Ws.writeLoop` 原来是「队列空了才 flush」，本意是让小包攒一批再发。但音频每 20ms
+就有一块，队列**永远不空** —— 数据全堆在 16KB 的缓冲里，等它终于 flush 出去时
+是一大坨突发，页面那边就是「一会儿没声、一会儿涌进来」。改成每帧 flush。
+
+页面侧两处：
+
+```
+起播前先攒 120ms 再开始输出（ScriptProcessor 一要数据就得立刻给，缓冲空着只能填 0）
+缓冲上限 250ms → 500ms（超了才丢）
+```
+
+### 144.5 锁屏后画面停住：解码器被 Surface 的葬礼带走了
+
+锁屏会让 SurfaceView 的 Surface 销毁，`surfaceDestroyed` 里照惯例调
+`decoder.onSurfaceGone()`。可浏览器模式下解码器解的是 **RTC 的纹理**，
+跟那块 SurfaceView 没有关系 —— 收掉它是纯误伤，于是「画面定格、声音还在走」。
+
+两处按浏览器模式跳过：
+
+- `surfaceDestroyed`：`decodeOnRtc` 时只记一行日志，不动解码器
+- `ensureCastVideo`：SurfaceView 只是块占位，别为「没有有效 Surface」重建它
+
+### 144.6 手机上的触摸不再回传
+
+浏览器模式下画面在车机上，本机这块屏不是输入源。`onRootTouch` 直接返回，
+否则手机点一下、车机点一下，两路输入打到对端就是两次不相关的 DOWN。
+
+### 144.7 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| dex 抽查 | `rtc-init.marker` / `Surface destroyed, but the decoder` / `Browser mode now uses MJPEG` 各就位 |
+| `aapt2 dump badging` | `versionCode='156' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+**这一版最关键的一行日志**：`I/RTC: WebRTC ready (hardware H.264 encoder available)`。
+出现了才说明 RTC 终于上场；如果出现的是 `WebRTC unusable:` 或 `PeerConnectionFactory
+failed`，把那几行发我 —— 它们的措辞已经能把「类缺失 / native 加载失败 / 工厂创建失败」
+三者分开。若出现 `Skipping WebRTC: the previous attempt aborted the process here`，
+说明上一次真撞上了 JNI abort（标记文件挡住了死循环），需要换个思路而不是继续硬试。
