@@ -74,6 +74,14 @@ class WebBridge(
 
         /** 当前画面的像素尺寸 `[w, h]`。页面用它算坐标映射，拿不到就回 0。 */
         fun pictureSize(): IntArray
+
+        /**
+         * 页面说「这一轮 RTC 建不起来，请把我切成 MJPEG」。
+         *
+         * 服务端要先做一步真事：把解码器从 RTC 纹理挪回 SurfaceView、起帧泵 ——
+         * 否则 `/stream` 抓到的是一块黑，页面切过去照样没画面。
+         */
+        fun onNeedMjpegFallback()
     }
 
     private var server: ServerSocket? = null
@@ -160,11 +168,21 @@ class WebBridge(
         if (len <= 0) {
             return
         }
+        // **只有「正在看画面」的那一路拿音频。**
+        //
+        // 以前凡是 `soundOn` 的都发：本地浏览器多开一个标签页时，第二页虽然被 BUSY
+        // 挡住不放画面，却照样在放声音 —— 两路同一份 PCM 差几十毫秒，听起来就是
+        // 「声音在反复重放」（用户报的「本地浏览器打开音频无限重复」）。
+        val owner = videoClient
         val snapshot = synchronized(wsClients) { wsClients.toList() }
         for (w in snapshot) {
-            if (w.soundOn) {
-                w.sendBinary(pcm, off, len)
+            if (!w.soundOn || w.blocked) {
+                continue
             }
+            if (owner != null && w !== owner) {
+                continue
+            }
+            w.sendBinary(pcm, off, len)
         }
     }
 
@@ -425,6 +443,10 @@ class WebBridge(
         @Volatile
         var soundOn = false
 
+        /** 被 BUSY 挡下的那一路：既不推画面也不推音频。 */
+        @Volatile
+        var blocked = false
+
         @Volatile
         private var alive = true
 
@@ -539,6 +561,16 @@ class WebBridge(
                             + listener.audioFormat().joinToString("/") + ")")
                 }
                 s == "S0" -> soundOn = false
+                // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
+                s == "MJ" -> {
+                    AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
+                    listener.onNeedMjpegFallback()
+                }
+                // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
+                s == "MJ" -> {
+                    AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
+                    listener.onNeedMjpegFallback()
+                }
                 // RTC 信令：`RTC <offer sdp 原文>`
                 s.startsWith("RTC ") -> {
                     val offer = s.substring(4)
@@ -552,7 +584,10 @@ class WebBridge(
                         videoClient = this
                         sendText("ANS " + ans)
                     } else {
-                        sendText("ERR rtc unavailable")
+                        // MJ = 「这台机器这一轮只能走 MJPEG 了」。服务端会同时把解码器
+                        // 挪回 SurfaceView 并起帧泵，所以页面切过去**真的能看到画面**，
+                        // 而不是对着一块黑 <img> 等。
+                        sendText("MJ")
                     }
                 }
                 // 页面准备好了，要一份配置
@@ -560,6 +595,9 @@ class WebBridge(
                     val other = videoClient
                     if (other != null && other !== this) {
                         AppLog.w("WEB", "Rejecting a second browser: one is already playing")
+                        // 挡住之后连音频也不能给：否则第二个页面对着提示文案在放同一份声音
+                        blocked = true
+                        soundOn = false
                         sendText("BUSY")
                         return
                     }
@@ -699,6 +737,13 @@ class WebBridge(
       opacity:.25;-webkit-transition:opacity .3s;transition:opacity .3s;
       -webkit-user-select:none;user-select:none;cursor:pointer}
   #fs.on{opacity:.9}
+  /* 底部操作条：断开 / 重连 / 退出。和全屏按钮一样闲置就淡下去 */
+  #ops{position:absolute;left:0;right:0;bottom:12px;text-align:center;z-index:9;
+       -webkit-user-select:none;user-select:none}
+  #ops span{display:inline-block;margin:0 4px;padding:7px 14px;border-radius:18px;
+            background:rgba(0,0,0,.45);color:#fff;font:13px sans-serif;opacity:.28;
+            -webkit-transition:opacity .3s;transition:opacity .3s;cursor:pointer}
+  #ops span.on{opacity:.92}
 </style></head>
 <body>
 <div id="wrap">
@@ -706,6 +751,7 @@ class WebBridge(
   <img id="v" alt="">
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
+  <div id="ops"><span id="opDisc">断开</span><span id="opRe">重连</span><span id="opQuit">退出</span></div>
 </div>
 <script>
 (function(){
@@ -912,8 +958,13 @@ class WebBridge(
       tip.style.display='block';
       setTimeout(startRtc,250);
     } else {
-      AppLogLine('RTC gave up after '+rtcTries+' attempts, using MJPEG');
-      startMjpeg();
+      // 重试用尽：请服务端把解码器挪回 SurfaceView 并起帧泵，然后再切 MJPEG。
+      // 直接 `startMjpeg()` 会是一块黑 —— 浏览器模式下解码器解在纹理上，
+      // SurfaceView 什么都没有，`/stream` 抓到的自然是黑帧（用户报的「有时黑屏」）。
+      tip.textContent='画面连接失败，正在切换到兼容模式…';
+      tip.style.display='block';
+      try{ if(ws && ws.readyState===1) ws.send('MJ'); }catch(err){}
+      setTimeout(function(){ startMjpeg(); },1500);
     }
   }
   function AppLogLine(s){ /* 页面没有日志面板，占位保持语义清晰 */ }
@@ -950,6 +1001,9 @@ class WebBridge(
       applyAnswer(s.substring(4));
     } else if(s.substring(0,4)==='ERR '){
       rtcFail();
+    } else if(s.substring(0,2)==='MJ'){
+      // 服务端已经把画面挪回 MJPEG 了（解码器换输出面 + 帧泵），直接切过去
+      startMjpeg();
     } else if(s.substring(0,4)==='BUSY'){
       // 同一时刻只允许一个浏览器：另一个页面在放画面
       busyTries++;
@@ -1047,6 +1101,64 @@ class WebBridge(
   document.addEventListener('msfullscreenchange',fsLabel,false);
   fsWake();
   fsAuto();
+
+  // ---------------------------------------------------------------- 操作条
+  // 车机上没法「刷新页面」这种东西：出问题时得能就地断开、重连、退出。
+  var opsEl=document.getElementById('ops'), opsIdle=0;
+  function opWake(){
+    var n=opsEl.getElementsByTagName('span');
+    for(var i=0;i<n.length;i++) n[i].className='on';
+    opsIdle=Date.now();
+    setTimeout(function(){
+      if(Date.now()-opsIdle>=2900){
+        var m=opsEl.getElementsByTagName('span');
+        for(var j=0;j<m.length;j++) m[j].className='';
+      }
+    },3000);
+  }
+  function opStop(e){ if(e && e.stopPropagation) e.stopPropagation(); opWake(); }
+
+  function opDisconnect(e){
+    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+    closePc();
+    mode='';
+    if(ws){ try{ ws.onclose=null; ws.close(); }catch(err){} ws=null; }
+    vv.style.display='none'; v.style.display='none';
+    tip.textContent='已断开。点「重连」重新连接。';
+    tip.style.display='block';
+    opWake();
+  }
+  function opReconnect(e){
+    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+    closePc();
+    mode=''; rtcTries=0; busyTries=0;
+    v.style.display='none';
+    tip.textContent='正在重连…';
+    tip.style.display='block';
+    if(!ws) openWs(); else ws.send('H');
+    opWake();
+  }
+  function opQuit(e){
+    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+    closePc();
+    if(ws){ try{ ws.onclose=null; ws.close(); }catch(err){} ws=null; }
+    mode='';
+    vv.style.display='none'; v.style.display='none';
+    tip.textContent='已退出。可以关闭这个页面了。';
+    tip.style.display='block';
+    opWake();
+    try{ window.close(); }catch(err){}
+  }
+  var opBtns=[['opDisc',opDisconnect],['opRe',opReconnect],['opQuit',opQuit]];
+  for(var oi=0;oi<opBtns.length;oi++){
+    (function(el,fn){
+      el.addEventListener('pointerdown',opStop,false);
+      el.addEventListener('touchstart',opStop,false);
+      el.addEventListener('mousedown',opStop,false);
+      el.addEventListener('click',fn,false);
+    })(document.getElementById(opBtns[oi][0]),opBtns[oi][1]);
+  }
+  opWake();
 
   bindTouch();
   openWs();

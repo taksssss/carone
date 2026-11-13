@@ -14134,3 +14134,123 @@ if (countCandidates(out) == 0) {            // 还是没有 → 明确失败
 3. 第二个浏览器打开会看到那句拒绝文案（不是黑屏）。
 4. 浏览器模式下调试栏的按钮点得动了。
 5. 打开页面就自动全屏（或第一次触摸后自动全屏），全屏里没有「退出」按钮。
+
+---
+
+## 第 148 章 手机还在响、黑屏、要点按钮、地址要标来源
+
+### 148.1 手机喇叭还响：静音根本没被调用过
+
+日志里 `Audio health` 一路是 `output speaker … playing`、`device 5306880 frames`，
+而全篇**没有一句 `Local output muted`** —— 说明 `setMuted(true)` 压根没跑到。
+
+原因：`syncBrowserMode()` 在启动时被 `ui.post` 调度，那时 `audio` 还是 null
+（音频实例在会话初始化里建，晚一步），`audio?.setMuted(...)` 就静默成了空操作。
+而后来轨建起来时，`muted` 字段还是默认的 false。
+
+改法：**在音频实例刚建好那一刻**按当前模式落一次状态：
+
+```kotlin
+au.setMuted(prefs?.browserMode() == true && prefs?.localAudio() != true)
+```
+
+（第 144 章修的是「`reassertOutput` 把静音撤掉」，这次是「静音从来没设上」——
+两次都表现为「日志显示在播、手机在响」，但原因完全不同。）
+
+### 148.2 「本地浏览器打开，音频无限重复」
+
+多开一个标签页时，第二个页面虽然被 `BUSY` 挡住不放画面，**却照样在收音频**：
+`pushAudio` 只判 `soundOn`，不看它是不是那个正在看的页面。两份同一路 PCM
+差几十毫秒先后播出来，听感就是「声音在反复重放」。
+
+现在音频**只发给正在看的那一路**：
+
+```kotlin
+if (owner != null && w !== owner) continue      // owner = videoClient
+if (!w.soundOn || w.blocked) continue
+```
+
+被 BUSY 挡下的那一路也直接置 `blocked`，连声音都不给。
+
+### 148.3 黑屏：切 MJPEG 切到了一块黑
+
+浏览器模式下解码器解在 RTC 纹理上，`SurfaceView` 是黑的。页面在任何失败路径上
+`startMjpeg()`（`v.src='/stream'`）拿到的自然全是黑帧 —— 这就是「有时候黑屏」。
+
+改成「先换管线，再换页面」：
+
+```
+页面重试 3 次都失败 → 发 MJ 给服务端
+服务端 browserFallbackToMjpeg()：解码器挪回 SurfaceView + 起帧泵
+服务端那边 answer 失败 → 直接回 MJ（同一时刻已经切好了）
+页面收到 MJ → 1.5 秒后 startMjpeg()
+```
+
+关键是**服务端必须先把解码器的输出面换回来**，否则切过去还是黑。这一条以前只在
+`onRtcOffer` 返回 null 时做过，连接中途失败时没做 —— 所以「有时黑屏」。
+
+### 148.4 一通操作：断开 / 重连 / 退出
+
+车机上没有「刷新页面」这种东西，出问题得能就地操作。页面底部加了三个胶囊按钮，
+和全屏按钮一样闲置就淡下去（0.28 → 0.92）：
+
+```
+断开   关 PeerConnection、关 WS，停在这一帧之前的状态 + 提示
+重连   重新开 WS、重新握手、重新建 PeerConnection
+退出   断开并把画面藏起来，然后试一次 window.close()
+```
+
+三个按钮都 `stopPropagation`，不会把点击当成对手机的触摸。
+
+### 148.5 地址要标来源
+
+原来只给一串 IP，用户不知道该选哪条。现在每条后面标来源：
+
+```
+http://192.168.31.205:8099（局域网）
+http://192.168.43.1:8099（热点）
+```
+
+判据按**网段**而不是接口名（各家 ROM 叫法不同）：
+`192.168.43.x / 42.x / 172.20.10.x / 192.168.137.x` 是常见软 AP 段，
+`10.x / 192.168.x / 172.x` 归局域网，其余标「本机网卡」。
+
+### 148.6 一开始还是卡：先把「卡在哪」测出来
+
+连接已经很快了（`ICE CONNECTED` 在 answer 后 40ms），但用户仍觉得开头卡。
+这次不猜了，加了每 5 秒一行出站统计：
+
+```
+RTC: outbound-rtp fps=18 target=800kbps limit=bandwidth sent=1024KB
+```
+
+- `fps` 上不去 + `limit=cpu` → 编码器是瓶颈
+- `fps` 正常 + `target` 很低 → 码率还没爬上来
+- `target` 高 + `limit=bandwidth` → 对端在丢包
+
+另外把 `applyBitrate` 在 **ICE 连通后再设一次**：引擎在通道没通时会忽略一次
+`SetParameters`，这是「一开始糊、过后自己好」的常见原因。
+
+（参考 WheelPlay：它把「连通后强制请求关键帧」当成一等公民
+`connected -> source.requestKeyframe(force = true)`，并且有独立的退避重试策略
+`5/10/20/30s`。我们的做法是在页面侧重试三次，服务端侧不再自己乱试 ——
+因为每次重试都要重建解码器链路，代价比它还高。）
+
+### 148.7 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| dex 抽查 | `Local output ` / `browser mode plays on the car side` / `热点` / `重连` 各就位 |
+| `aapt2 dump badging` | `versionCode='161' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. 进浏览器模式后日志必须有一行 `AUD: Local output muted`，且手机不响。
+2. 底部三个按钮：断开 → 提示；重连 → 恢复；退出 → 画面消失。
+3. 地址列表带（局域网）/（热点）。
+4. 黑屏若再出现，页面应显示提示而不是一块黑，并自动切到兼容模式。
+5. 下一份日志里会有 `RTC: outbound-rtp fps=… target=… limit=…` —— 开局卡的原因就在这一行。

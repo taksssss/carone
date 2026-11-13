@@ -56,6 +56,9 @@ internal class RtcVideo {
     private var source: VideoSource? = null
     private var track: VideoTrack? = null
     private var pc: PeerConnection? = null
+
+    /** 当前这条出站视频的 sender：连通之后再设一次码率，见 [applyBitrate] 的注释。 */
+    private var sender: org.webrtc.RtpSender? = null
     private var surface: Surface? = null
 
     @Volatile
@@ -227,7 +230,9 @@ internal class RtcVideo {
                 lastError = "setLocalDescription failed"
                 return null
             }
+            this@RtcVideo.sender = sender
             applyBitrate(sender)
+            startStats(conn)
             // 等候选收齐再取 localDescription，这样 SDP 里自带 a=candidate。
             //
             // **候选数为 0 时必须判失败**：一份没有 a=candidate 的 answer 发出去，
@@ -294,6 +299,58 @@ internal class RtcVideo {
             // 设置失败只是回到默认码率，不影响能不能出画
             AppLog.w("RTC", "Cannot raise the video bitrate: " + t.javaClass.simpleName)
         }
+    }
+
+    /**
+     * 每 5 秒打一行「出站画面」的实况。
+     *
+     * 用户报「一开始很卡」时，光看我们的日志分不清是**编码器没跟上**、**码率没爬上来**
+     * 还是**接收端在丢包**。这一行把三者分开：
+     *
+     * ```
+     *   fps 上不去 + limit=cpu      → 编码器是瓶颈（想别的办法降负载）
+     *   fps 正常 + target 很低      → 带宽估计压在低位（码率还没爬上来）
+     *   target 很高 + limit=bandwidth → 对端真的在丢包（网络问题）
+     * ```
+     *
+     * 不引 typed stats 类：`RTCStats.members` 是个 Map，按 key 取就好，
+     * 这样 webrtc 换版本改了字段也不会编译不过。
+     */
+    private fun startStats(conn: PeerConnection) {
+        val t = Thread({
+            while (running && pc === conn) {
+                try {
+                    Thread.sleep(5000)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                try {
+                    conn.getStats { report ->
+                        try {
+                            for (st in report.statsMap.values) {
+                                if (st.type != "outbound-rtp") {
+                                    continue
+                                }
+                                val m = st.members
+                                val fps = m["framesPerSecond"]
+                                val target = (m["targetBitrate"] as? Number)?.toLong() ?: 0L
+                                val sent = (m["bytesSent"] as? Number)?.toLong() ?: 0L
+                                AppLog.i("RTC", "outbound-rtp fps=" + fps
+                                        + " target=" + (target / 1000) + "kbps"
+                                        + " limit=" + (m["qualityLimitationReason"] ?: "?")
+                                        + " sent=" + (sent / 1024) + "KB")
+                            }
+                        } catch (ignored: Throwable) {
+                            // 统计拿不到不影响出画
+                        }
+                    }
+                } catch (ignored: Throwable) {
+                    // 同上
+                }
+            }
+        }, "carlinkmonitor-rtc-stats")
+        t.isDaemon = true
+        t.start()
     }
 
     /** 等 ICE 候选收齐（最多 [ICE_WAIT_MS]），然后取 localDescription。 */
@@ -371,6 +428,10 @@ internal class RtcVideo {
                 || state == PeerConnection.IceConnectionState.COMPLETED
             ) {
                 connectedAt = System.currentTimeMillis()
+                // 连通之后再设一次码率：引擎在「还没 negotiated」时会忽略一次
+                // SetParameters，等通道真的通了再设一次才会落到编码器的目标码率上
+                // （现场表现就是「一开始糊/卡，过十几秒才清楚」）。
+                applyBitrate(sender)
                 onState?.invoke("connected")
             } else if (state == PeerConnection.IceConnectionState.FAILED
                 || state == PeerConnection.IceConnectionState.DISCONNECTED
@@ -399,6 +460,7 @@ internal class RtcVideo {
             // 关闭失败不影响后续：新连接会覆盖这个引用
         }
         pc = null
+        sender = null
         connectedAt = 0L
     }
 

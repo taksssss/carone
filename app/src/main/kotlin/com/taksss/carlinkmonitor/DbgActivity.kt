@@ -768,6 +768,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         au.setNavMix(mix)
         // 浏览器模式：把混好的成品 PCM 复制一份送车机浏览器。
         // 取的是混音之后的缓冲，所以导航播报也会一起过去（见 CarlifeAudio.tap 的注释）。
+        // ★ 静音状态必须**在这里**落一次。
+        //
+        // `syncBrowserMode()` 在启动时跑得比这里早，那时 `audio` 还是 null，
+        // `audio?.setMuted(...)` 就静默没生效 —— 现场表现就是「浏览器模式开着，
+        // 手机喇叭照样响」，日志里连一句 `Local output muted` 都没有。
+        au.setMuted(prefs?.browserMode() == true && prefs?.localAudio() != true)
+        // ★ 静音状态必须**在这里**落一次。
+        //
+        // `syncBrowserMode()` 在启动时跑得比这里早，那时 `audio` 还是 null，
+        // `audio?.setMuted(...)` 就静默没生效 —— 现场表现就是「浏览器模式开着，
+        // 手机喇叭照样响」，日志里连一句 `Local output muted` 都没有。
+        au.setMuted(prefs?.browserMode() == true && prefs?.localAudio() != true)
         au.tap = { b, off, len ->
             if (prefs?.browserMode() == true && web != null) {
                 web?.pushAudio(b, off, len)
@@ -3966,8 +3978,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 先取局域网地址就会给错。
      */
     private fun browserHost(): String {
-        val all = browserHosts()
-        return all.firstOrNull() ?: "127.0.0.1"
+        val first = browserHosts().firstOrNull() ?: return "127.0.0.1"
+        val i = first.indexOf('\u0000')
+        return if (i < 0) first else first.substring(0, i)
     }
 
     /**
@@ -3991,18 +4004,46 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val out = ArrayList<String>(3)
         val ap = LanPeers.hotspotV4()?.hostAddress
         if (!ap.isNullOrEmpty()) {
-            out.add(ap)
+            out.add(ap + "\u0000" + "热点")
         }
         for (a in LanPeers.localV4()) {
             if (a.isLoopbackAddress) {
                 continue
             }
             val host = a.hostAddress
-            if (!host.isNullOrEmpty() && !out.contains(host)) {
-                out.add(host)
+            if (!host.isNullOrEmpty() && !out.any { it.startsWith(host + "\u0000") }) {
+                out.add(host + "\u0000" + sourceOf(host))
             }
         }
+        if (out.isEmpty()) {
+            out.add("127.0.0.1\u0000" + "本机")
+        }
         return out
+    }
+
+    /**
+     * 这个地址是「哪种网络」——用户要在车机上照着敲，得知道该选哪一条。
+     *
+     * 判据按网段走而不是按接口名：接口名各家 ROM 叫法不同（wlan0 / ap0 / swlan0…），
+     * 而网段是事实。常见软 AP 段：192.168.43.x（AOSP）、192.168.42.x、
+     * 172.20.10.x（iOS 热点）、192.168.137.x（Windows）。
+     */
+    private fun sourceOf(host: String): String = when {
+        host.startsWith("192.168.43.") || host.startsWith("192.168.42.")
+                || host.startsWith("172.20.10.") || host.startsWith("192.168.137.") -> "热点"
+        host.startsWith("10.") -> "局域网(10.x)"
+        host.startsWith("192.168.") -> "局域网"
+        host.startsWith("172.") -> "局域网(172.x)"
+        else -> "本机网卡"
+    }
+
+    /** `ip 来源` → 展示用的 `http://ip:port（来源）`。 */
+    private fun urlOf(entry: String): String {
+        val i = entry.indexOf('\u0000')
+        val host = if (i < 0) entry else entry.substring(0, i)
+        val src = if (i < 0) "" else entry.substring(i + 1)
+        val url = "http://" + host + ":" + browserPort()
+        return if (src.isEmpty()) url else url + "（" + src + "）"
     }
 
     /** 车机浏览器要打开的地址（首选那个）。 */
@@ -4010,17 +4051,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 要展示给用户的地址列表：网卡不止一块时，让用户照着能连通的那条试。 */
     private fun browserUrls(): String {
-        val port = browserPort()
         val hosts = browserHosts()
         if (hosts.isEmpty()) {
-            return "http://127.0.0.1:" + port
+            return "http://127.0.0.1:" + browserPort()
         }
         val sb = StringBuilder()
         for ((i, h) in hosts.withIndex()) {
             if (i > 0) {
                 sb.append("\n")
             }
-            sb.append("http://").append(h).append(":").append(port)
+            sb.append(urlOf(h))
         }
         return sb.toString()
     }
@@ -4123,6 +4163,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
 
                 override fun rtcReady(): Boolean = rtcVideo?.isRunning() == true
+
+                override fun onNeedMjpegFallback() {
+                    ui.post { browserFallbackToMjpeg() }
+                }
 
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
             })
