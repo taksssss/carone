@@ -555,6 +555,35 @@ internal class CarlifeAudio(ctx: Context?) {
     /** 已经叠进主轨的播报字节数（0 = 播报没混进来）。 */
     fun navMixed(): Long = navMixed
 
+    /**
+     * 把**最终混好的** PCM 复制一份出去（浏览器模式用它送车机）。
+     *
+     * 为什么在混音之后取：导航播报是通过 [NavMix] 混进这条轨的，如果在 `feed()`
+     * 那一端取，播报就丢了 —— 而「浏览器模式下车机听不到导航」比没有声音更糟。
+     *
+     * 在写线程上调用，**实现方必须立刻返回**（[WebBridge.pushAudio] 只做入队）。
+     */
+    @Volatile
+    var tap: ((ByteArray, Int, Int) -> Unit)? = null
+
+    /** 本机声卡静音（不出声）但照常跑 — 浏览器模式下声音归车机，手机上不用再响一遍。 */
+    @Volatile
+    private var muted = false
+
+    fun setMuted(m: Boolean) {
+        if (muted == m) {
+            return
+        }
+        muted = m
+        try {
+            track?.setVolume(if (m) 0f else 1f)
+        } catch (ignored: Throwable) {
+            // 音量设置失败不影响音频数据本身
+        }
+        AppLog.i("AUD", "Local output " + (if (m) "muted" else "unmuted")
+                + " (browser mode plays on the car side)")
+    }
+
     fun start() {
         if (running) {
             return
@@ -1540,6 +1569,17 @@ internal class CarlifeAudio(ctx: Context?) {
                         navClip = nm.clipped()
                     }
                 }
+                // 混好的这一块顺便复制给浏览器（不用就什么都不做）
+                tap?.let { fn ->
+                    val b = pcm
+                    if (b != null) {
+                        try {
+                            fn(b, 0, b.size)
+                        } catch (t: Throwable) {
+                            AppLog.w("AUD", "Audio tap failed: " + t.javaClass.simpleName)
+                        }
+                    }
+                }
                 var off = 0
                 // 前面每一条路径都保证了 pcm 非空（`pcm == null` 且没有播报数据时已 continue），
                 // 但那是以后的推理，不是类型。写成 `?: continue` 让编译器也认这件事。
@@ -1627,6 +1667,9 @@ internal class CarlifeAudio(ctx: Context?) {
             // 「播放头在走、一点声音都没有」，而 write() 一切正常 —— 正是要避开的现场。
             // 46ms 的缓冲对讲一句话完全够用，先保证「有声音」，低延迟以后单独做开关。
             val tk = bb.build()
+            if (muted) {
+                tk.setVolume(0f)
+            }
             track = tk
             // 新的一条轨：编号 +1，健康窗口里的播放头基准从这里重新起算（见 [trackGen]）
             trackGen++

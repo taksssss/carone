@@ -163,6 +163,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     @Volatile
     private var mediaAudioBytes = 0L
 
+    /** 送去车机浏览器播放的字节数（和本机播放分开记，用户报「浏览器没声音」时要看它）。 */
+    private var pageAudioBytes = 0L
+
+    /** 浏览器发来的移动事件条数（只用于日志汇总）。 */
+    private var pageMoves = 0
+
     /** TTS 通道收到的字节数，同上。 */
     @Volatile
     private var ttsAudioBytes = 0L
@@ -241,6 +247,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     // ---------------------------------------------------------- 浏览器模式
     private var web: WebBridge? = null
+
+    /** 浏览器模式的视频出口（解码器 → OES 纹理 → 硬件编码 → WebRTC）。 */
+    private var rtcVideo: RtcVideo? = null
+
+    /** 解码器现在是不是正往 RTC 那条纹理上解（切换模式时要据此决定重不重启）。 */
+    private var decodeOnRtc = false
     private var pump: FramePump? = null
     private var browserOverlay: View? = null
     private var browserUrlText: TextView? = null
@@ -747,6 +759,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         mix.setPrefillMs(64)
         navMix = mix
         au.setNavMix(mix)
+        // 浏览器模式：把混好的成品 PCM 复制一份送车机浏览器。
+        // 取的是混音之后的缓冲，所以导航播报也会一起过去（见 CarlifeAudio.tap 的注释）。
+        au.tap = { b, off, len ->
+            if (prefs?.browserMode() == true && web != null) {
+                web?.pushAudio(b, off, len)
+                pageAudioBytes += len.toLong()
+            }
+        }
         au.start()
         val nv = NavAudio(mix)
         nav = nv
@@ -1304,6 +1324,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 有自己的分辨率档位（手动档位），记下来下轮跟随，别再跟它对着来。
                 link?.notePeerSize(wh[0], wh[1])
                 decoder?.setVideoSize(wh[0], wh[1])
+                // 编码器的输出尺寸必须跟真实画面一致，否则编出来会是一条一条的
+                rtcVideo?.setSize(wh[0], wh[1])
                 m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps(), negFps())
                 ui.post {
                     applyLayerSize(force = true)
@@ -1348,13 +1370,24 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
         if (useM3) {
+            // media3 的输出面在它自己手里，我们拿不到 —— 浏览器模式只能走 MJPEG
+            decodeOnRtc = false
             surfaceView?.let { m3?.start(it) }
             if (videoKnown) {
                 m3?.setVideoFormat(videoW, videoH, a?.sps(), a?.pps(), negFps())
             }
         } else {
             decoder?.setCodecConfig(a?.sps(), a?.pps())
-            decoder?.start(h.surface)
+            // 浏览器模式下画面不上本机屏幕：直接解到 RTC 的 OES 纹理上，
+            // 编码器拿纹理就能编，全程不过 CPU（见 RtcVideo 的类注释）
+            val rtc = ensureRtcVideo()
+            val target = rtc?.surface() ?: h.surface
+            decodeOnRtc = rtc != null
+            if (rtc != null) {
+                AppLog.i("RTC", "Decoder output -> WebRTC texture ("
+                        + (rtcVideo?.isRunning() == true) + ")")
+            }
+            decoder?.start(target)
         }
         // 新解码器只认关键帧起步。缓存里那段要是「以 IDR 开头」的干净 AU，重放一次屏幕立刻有东西；
         // 否则宁可等对端下一个 IDR（约 1~2 秒），也不要拿一段可疑字节去试 —— 试坏的代价是永久黑屏。
@@ -1380,6 +1413,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun stopDecoders() {
         m3?.stop()
         decoder?.stop()
+        decodeOnRtc = false
     }
 
     /**
@@ -1937,6 +1971,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 再解一遍既多余、又必然和车机自己的输出打架。那种情况只数一下字节数，
         // 由 [maybeWarnTunnelAudio] 提醒用户去关掉「互联通道传输音频」。
         // 只有连的是另一台设备（局域网）时才需要我们来解码播放。
+        // （浏览器模式在 [audioPlayback] 里已经算作「要解码」，送到车机那一路
+        //   走的是 [CarlifeAudio.tap]，取的是混完导航之后的成品）
         if (!audioPlayback()) {
             mediaAudioBytes += f.body.size
             return
@@ -1993,7 +2029,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     saidPcm = true
                     AppLog.i(TAG, "First audio chunk " + data.size + "B ("
                             + (if (mode == 2) "AES decrypted" else "plaintext") + " S16LE PCM), "
-                            + "playing as " + a.format())
+                            + (if (audioPlayback()) "playing as " else "sending to the browser as ")
+                            + a.format())
                 }
                 a.feed(data)
             }
@@ -2456,6 +2493,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val on = !p.localAudio()
             p.setLocalAudio(on)
             (v as Button).text = if (on) "本机音频:开" else "本机音频:关"
+            // 浏览器模式下本机是否静音跟着这颗开关走
+            audio?.setMuted(p.browserMode() && !on)
+            // 浏览器模式下本机是否静音跟着这颗开关走
+            audio?.setMuted(p.browserMode() && !on)
             AppLog.w(TAG, if (on)
                 "Local audio playback forced ON (debug): this device's own CarLife audio will be "
                         + "decoded and played here, and the tunnel-audio reminder is suppressed"
@@ -3204,13 +3245,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 本机自己（对端没开时先扫回环），那时同样不该放。
      */
     /**
-     * 音频要不要在本机解码播放。
+     * 音频要不要**在本机**（这台手机的喇叭）解码播放。
      *
-     * 三个来源，任意一个成立就播：
+     * 两个来源，任意一个成立就播：
      * - 调试栏强制开的「本机音频」（排查用）
-     * - 对端在另一台设备上（局域网/热点连接，音频只能由我们出声）
-     * - **浏览器模式**：画面送到车机浏览器去了，声音没有别的去处 —— 车机浏览器
-     *   那点 WebAudio 撑不起这条路，所以固定在本机播
+     * - 对端在另一台设备上（局域网/热点连接，车机自己不会出声，只能由我们播）
+     *
+     * **浏览器模式下也要解码**：音频的接收方是车机浏览器，但解码、混音（导航播报）
+     * 仍然只有这一条路。区别在于「出来的声音去哪儿」——
+     * 走 [CarlifeAudio.tap] 复制一份给浏览器，再按设置决定本机要不要静音。
+     * 不解码就没有东西可送，所以这里必须算进来。
      */
     private fun audioPlayback(): Boolean =
         prefs?.localAudio() == true
@@ -3230,7 +3274,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (quitting || saidAudioWarn) {
             return
         }
-        if (audioPlayback()) {
+        // 浏览器模式下声音送到车机浏览器去播了，这条提醒就不成立了
+        if (audioPlayback() || prefs?.browserMode() == true) {
             return                            // 局域网对端的音频由我们自己放，没什么要提醒的
         }
         if (mediaAudioBytes < 64 * 1024) {
@@ -3897,19 +3942,64 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 先取局域网地址就会给错。
      */
     private fun browserHost(): String {
-        if (link?.peerIsLocal() == true) {
-            return "127.0.0.1"
-        }
-        val ap = LanPeers.hotspotV4()
-        if (ap != null) {
-            return ap.hostAddress ?: "127.0.0.1"
-        }
-        val lan = LanPeers.localV4().firstOrNull { !it.isLoopbackAddress }
-        return lan?.hostAddress ?: "127.0.0.1"
+        val all = browserHosts()
+        return all.firstOrNull() ?: "127.0.0.1"
     }
 
-    /** 车机浏览器要打开的地址。 */
+    /**
+     * 浏览器能用来访问本机的地址，**按可达性排序**。
+     *
+     * 以前这里第一条判据是「车联连的是 127.0.0.1 就给 127.0.0.1」—— 那是错的：
+     * Car+ 永远跑在同一台手机上（[CarlifePlusLink.peerIsLocal] 恒为 true），
+     * 而浏览器跑在**另一台设备**上，127.0.0.1 对它毫无意义。现场表现就是
+     * 「已经连了 WiFi，还是显示 127.0.0.1」。
+     *
+     * 正确顺序是看**这个地址给谁用**：
+     * ```
+     *   开着热点（车机连我们的热点）  → AP 那块地址，如 192.168.43.1
+     *   同一局域网                   → 本机 wlan 地址，如 192.168.1.23
+     *   一个网卡都没有（极罕见）      → 127.0.0.1（只能在车机浏览器和本机是同一台时用）
+     * ```
+     * 热点优先：热点开着时往往同时还连着上级路由，两个地址都在，而车机只可能
+     * 走热点那一侧。
+     */
+    private fun browserHosts(): List<String> {
+        val out = ArrayList<String>(3)
+        val ap = LanPeers.hotspotV4()?.hostAddress
+        if (!ap.isNullOrEmpty()) {
+            out.add(ap)
+        }
+        for (a in LanPeers.localV4()) {
+            if (a.isLoopbackAddress) {
+                continue
+            }
+            val host = a.hostAddress
+            if (!host.isNullOrEmpty() && !out.contains(host)) {
+                out.add(host)
+            }
+        }
+        return out
+    }
+
+    /** 车机浏览器要打开的地址（首选那个）。 */
     private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
+
+    /** 要展示给用户的地址列表：网卡不止一块时，让用户照着能连通的那条试。 */
+    private fun browserUrls(): String {
+        val port = browserPort()
+        val hosts = browserHosts()
+        if (hosts.isEmpty()) {
+            return "http://127.0.0.1:" + port
+        }
+        val sb = StringBuilder()
+        for ((i, h) in hosts.withIndex()) {
+            if (i > 0) {
+                sb.append("\n")
+            }
+            sb.append("http://").append(h).append(":").append(port)
+        }
+        return sb.toString()
+    }
 
     private fun browserPort(): Int = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
 
@@ -3943,6 +4033,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
     private fun syncBrowserMode() {
         val want = prefs?.browserMode() == true
+        // 声音归谁：浏览器模式下由车机那一侧出声，手机上那份**静音但不拆轨**——
+        // 拆掉就没有解码、没有混音，也就没东西可送了。
+        // 「本机音频」打开时两处一起响（用户显式要的）。
+        audio?.setMuted(want && prefs?.localAudio() != true)
         if (!want) {
             stopBrowser()
             hideBrowserOverlay()
@@ -3954,10 +4048,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun startBrowser() {
         // WebRTC 单例先建起来：它的成败决定浏览器页面走 WebRTC 还是退回 MJPEG，
-        // 所以要在页面被打开之前就知道结果（页面靠 /state 读）。
+        // 所以要在页面被打开之前就知道结果（页面靠 CFG 帧读）。
         val rtcOk = Rtc.ensure(this)
         AppLog.i("WEB", "Browser mode: WebRTC " + (if (rtcOk) "ready" else "unavailable ("
                 + (Rtc.lastError ?: "unknown") + "), falling back to MJPEG"))
+        ensureRtcVideo()
         var w = web
         if (w == null) {
             val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
@@ -3971,16 +4066,87 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     val up = (link?.connectedCount() ?: 0) > 0
                     return "{\"connected\":" + (if (up) "true" else "false") +
                             ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
-                            ",\"fps\":" + (pump?.fpsNow() ?: 0) +
+                            ",\"fps\":" + (if (rtcVideo?.isRunning() == true) -1
+                                            else (pump?.fpsNow() ?: 0)) +
+                            ",\"rtc\":" + (if (rtcVideo?.isRunning() == true) 1 else 0) +
                             ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
                 }
 
-                override fun hasFrame(): Boolean = (pump?.frames() ?: 0) > 0
+                override fun hasFrame(): Boolean =
+                    rtcVideo?.isRunning() == true || (pump?.frames() ?: 0) > 0
+
+                override fun onRtcOffer(offer: String): String? = rtcVideo?.answer(offer)
+
+                override fun audioFormat(): IntArray {
+                    // CarlifeAudio.format() 就是 "44100x2x16"，直接用它的真相来源，
+                    // 免得这里再维护一份「猜的采样率」
+                    val parts = audio?.format()?.split('x')
+                    val r = parts?.getOrNull(0)?.toIntOrNull() ?: 44100
+                    val c = parts?.getOrNull(1)?.toIntOrNull() ?: 2
+                    val b = parts?.getOrNull(2)?.toIntOrNull() ?: 16
+                    return intArrayOf(r, c, b)
+                }
+
+                override fun rtcReady(): Boolean = rtcVideo?.isRunning() == true
+
+                override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
             })
             w.start()
             web = w
         }
-        attachPump()
+        // 走 RTC 时画面不再上本机的 SurfaceView，抓帧只会抓到黑的 —— 别再白烧一遍
+        // PixelCopy + JPEG 的 CPU（那也是「帧率上不去」的一半原因）
+        if (rtcVideo?.isRunning() == true) {
+            pump?.stop()
+            pump = null
+            // 解码器还在往 SurfaceView 解的话，WebRTC 那边一帧都收不到 ——
+            // 必须重启一次把它挪到纹理上。已经在纹理上就别动，免得每次翻页都要等 IDR
+            if (page == PAGE_CAST && !decodeOnRtc) {
+                restartVideo("browser-on")
+            }
+        } else {
+            attachPump()
+        }
+    }
+
+    /**
+     * 建（或确认）浏览器模式的视频出口。
+     *
+     * 只有「浏览器模式 + 本地解码器」才可能：media3 那条链路的输出面在它自己手里，
+     * 我们拿不到，所以那种情况直接放弃 RTC、退回 MJPEG。
+     *
+     * 分辨率先用 [plannedCastSize]（协商值，连接前就有），等 SPS 到了再用真实值
+     * [RtcVideo.setSize] 校正 —— 解码器必须**先**有输出面才能启动，
+     * 不能等尺寸知道才建。
+     */
+    private fun ensureRtcVideo(): RtcVideo? {
+        if (prefs?.browserMode() != true) {
+            return null
+        }
+        if (useM3) {
+            return null
+        }
+        val cur = rtcVideo
+        if (cur != null && cur.isRunning()) {
+            return cur
+        }
+        if (!Rtc.ensure(this)) {
+            return null
+        }
+        val pic = pictureSize()
+        val plan = if (pic[0] > 0 && pic[1] > 0) pic else plannedCastSize()
+        val r = RtcVideo()
+        r.onState = { st ->
+            AppLog.i("RTC", "Browser video: " + st)
+            ui.post { updateBrowserStat() }
+        }
+        if (!r.start(plan[0], plan[1])) {
+            AppLog.w("RTC", "Cannot use WebRTC for the browser (" + (r.lastError ?: "?")
+                    + "), sticking with MJPEG")
+            return null
+        }
+        rtcVideo = r
+        return r
     }
 
     /**
@@ -4010,7 +4176,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         pump = null
         web?.stop()
         web = null
+        val had = rtcVideo != null
+        rtcVideo?.stop()
+        rtcVideo = null
         ui.removeCallbacks(browserTick)
+        // 解码器的输出面刚才在 RTC 那条纹理上，现在要挪回 SurfaceView ——
+        // 不挪的话退出浏览器模式就是一块黑屏（解码器还在往一块没人看的纹理里解）
+        if (had && page == PAGE_CAST) {
+            restartVideo("browser-off")
+        }
     }
 
     /** 浏览器里的触摸 → 车联触摸消息。坐标按画面尺寸换算，和本机投屏页同一套编码。 */
@@ -4033,7 +4207,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             else -> MotionEvent.ACTION_MOVE
         }
         val ok = lk.sendTouch(CarlifeTouch.MSG_ACTION, CarlifeTouch.actionBody(code, px, py))
-        // 移动每 50ms 一条，全打日志会淹掉现场；只在按下/抬起各记一行
+        // 移动每 16ms 一条，全打日志会淹掉现场：每 30 条汇总一行 ——
+        // 有这行才能区分「页面没发移动」和「对端不认移动」
+        if (code == MotionEvent.ACTION_MOVE) {
+            pageMoves++
+            if (pageMoves % 30 == 0) {
+                AppLog.i("WEB", "Browser drag: " + pageMoves + " moves so far, at ("
+                        + px + "," + py + ")" + (if (ok) "" else " - send failed"))
+            }
+            return
+        }
         if (code != MotionEvent.ACTION_MOVE) {
             AppLog.i("WEB", "Browser touch " + (if (code == MotionEvent.ACTION_DOWN) "DOWN" else "UP")
                     + " at (" + px + "," + py + ") of " + pic[0] + "x" + pic[1]
@@ -4095,7 +4278,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             layer.addView(ov, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
         }
         ov.visibility = View.VISIBLE
-        browserUrlText?.text = browserUrl()
+        browserUrlText?.text = browserUrls()
         ui.removeCallbacks(browserTick)
         ui.post(browserTick)
     }
@@ -4105,24 +4288,47 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ui.removeCallbacks(browserTick)
     }
 
-    /** 一行状态：浏览器连了几个、帧率多少 —— 用户报「打不开/很卡」时先看它。 */
+    /** 一行状态：浏览器连了几个、用什么传画面、帧率多少 —— 用户报「打不开/很卡」时先看它。 */
+    private fun updateBrowserStat() {
+        val t = browserStatText ?: return
+        val w = web ?: return
+        val rtc = rtcVideo
+        t.text = if (rtc != null && rtc.isRunning()) {
+            "浏览器 " + w.clientCount() + " 个连接 · WebRTC（硬件编码）" +
+                    (if (rtc.connectedAt > 0) " · 已连上" else " · 等待连接") +
+                    (if (w.audioClients() > 0) " · 声音" else "")
+        } else {
+            val p = pump
+            "浏览器 " + w.clientCount() + " 个连接 · MJPEG（兜底）· " +
+                    (p?.fpsNow() ?: 0) + " fps · " + (p?.frames() ?: 0) + " 帧已推送" +
+                    (if (w.audioClients() > 0) " · 声音" else "")
+        }
+    }
+
+    private var browserTicks = 0
+    private var pageAudioLogged = 0L
+
     private val browserTick = object : Runnable {
         override fun run() {
-            val t = browserStatText
-            val w = web
-            if (t != null && w != null) {
-                t.text = "浏览器 " + w.clientCount() + " 个连接 · " +
-                        (pump?.fpsNow() ?: 0) + " fps · " +
-                        (pump?.frames() ?: 0) + " 帧已推送"
+            updateBrowserStat()
+            // 每 5 秒报一次「送去浏览器多少音频字节」「几路在放」：
+            // 用户报「浏览器没声音」时，靠这行区分「没送出去」和「送了但页面没放」
+            browserTicks++
+            if (browserTicks % 5 == 0 || pageAudioLogged == 0L) {
+                if (pageAudioBytes != pageAudioLogged) {
+                    pageAudioLogged = pageAudioBytes
+                    AppLog.i("WEB", "Audio to browser: " + (pageAudioBytes / 1024) + "KB sent, "
+                            + (web?.audioClients() ?: 0) + " page(s) playing")
+                }
             }
             // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
             // 否则用户照着旧地址打不开，还以为是服务挂了
             val u = browserUrlText
             if (u != null) {
-                val now = browserUrl()
+                val now = browserUrls()
                 if (u.text.toString() != now) {
                     u.text = now
-                    AppLog.i("WEB", "Browser address -> " + now)
+                    AppLog.i("WEB", "Browser address -> " + now.replace("\n", " / "))
                 }
             }
             ui.postDelayed(this, 1000)
@@ -5181,6 +5387,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 互联通道真的在搬音频，就再提醒一次 —— 不提醒等于让用户一直没声音。
         saidAudioWarn = false
         mediaAudioBytes = 0
+        pageAudioBytes = 0
+        pageAudioLogged = 0
+        pageMoves = 0
         ttsAudioBytes = 0
         videoW = 0
         videoH = 0

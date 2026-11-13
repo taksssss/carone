@@ -1,0 +1,373 @@
+package com.taksss.carlinkmonitor
+
+import android.view.Surface
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+
+/**
+ * 浏览器模式的视频出口：把解码器吐出的画面转成 WebRTC 的视频轨。
+ *
+ * ## 为什么不是 PixelCopy + JPEG
+ *
+ * MJPEG 那条路每帧要做两件很贵的事：`PixelCopy` 把像素从 GPU 拷到 CPU、再
+ * `Bitmap.compress(JPEG)` 压一遍。1920×880 下这两步就是几十毫秒，10fps 是它的天花板 ——
+ * 调参数只会让画质/带宽变差，不会让帧率变高（第 140 章已经撞过这面墙）。
+ *
+ * 这里走的是全程不过 CPU 的路径：
+ *
+ * ```
+ *   MediaCodec ──► Surface(SurfaceTexture) ──► OES 纹理
+ *                                               │
+ *                                     VideoFrame.TextureBuffer
+ *                                               │
+ *                              WebRTC 硬件 H.264 编码器（直接吃纹理）
+ * ```
+ *
+ * 所以帧率上限变成「编码器能编多少」，而不是「拷贝+压缩能挤多少」。
+ *
+ * ## 为什么不换掉主投屏链路的 Surface
+ *
+ * 主链路（SurfaceView）是零拷贝直显，第 132~135 章反复验证过「中途换 Surface 就要
+ * 重新等 IDR、还可能花屏」。所以这里**只在浏览器模式下**给解码器换一块输出面：
+ * 浏览器模式下本机本来就不显示画面，没有「两边都要」的矛盾。
+ *
+ * ## 生命周期
+ *
+ * `start()` 建 EGL/纹理/轨，`surface()` 交给解码器，`stop()` 全拆。一个进程同时只服务
+ * 一个浏览器（车机就一个屏）：第二个页面连上来会先顶掉第一个，而不是让两路编码抢 CPU。
+ */
+internal class RtcVideo {
+
+    /** 状态变化（连上/断开/失败），在 WebRTC 回调线程上触发，调用方自己切回主线程。 */
+    var onState: ((String) -> Unit)? = null
+
+    private var helper: SurfaceTextureHelper? = null
+    private var source: VideoSource? = null
+    private var track: VideoTrack? = null
+    private var pc: PeerConnection? = null
+    private var surface: Surface? = null
+
+    @Volatile
+    private var width = 0
+
+    @Volatile
+    private var height = 0
+
+    @Volatile
+    private var running = false
+
+    /** 最近一次「对端真的连上了」的时间，供状态卡显示。 */
+    @Volatile
+    var connectedAt = 0L
+        private set
+
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    fun isRunning(): Boolean = running
+
+    /**
+     * 建好整条编码链路。失败返回 false，原因写 [lastError]。
+     *
+     * @param w 编码宽（像素，必须偶数 —— H.264 的 4:2:0 不接奇数）
+     * @param h 编码高
+     */
+    fun start(w: Int, h: Int): Boolean {
+        if (running) {
+            return true
+        }
+        val f = Rtc.factory() ?: run {
+            lastError = "PeerConnectionFactory is not ready"
+            return false
+        }
+        val eglCtx = Rtc.eglContext() ?: run {
+            lastError = "no EGL context"
+            return false
+        }
+        if (w < 16 || h < 16) {
+            lastError = "picture size is not known yet ($w x $h)"
+            return false
+        }
+        try {
+            width = w and 0xFFFE
+            height = h and 0xFFFE
+            val sth = SurfaceTextureHelper.create("carlinkmonitor-rtc-capture", eglCtx)
+            helper = sth
+            sth.setTextureSize(width, height)
+            val vs = f.createVideoSource(false)
+            source = vs
+            val vt = f.createVideoTrack("carlinkmonitor-video", vs)
+            track = vt
+
+            // 解码器直接往这块 Surface 上解 —— 它背后就是上面那条纹理
+            surface = Surface(sth.surfaceTexture)
+
+            // 150 起的 API 直接给一个 VideoFrame（里面已经是 OES 纹理 + 变换矩阵），
+            // 不需要自己拼 TextureBufferImpl，也不用手工算旋转
+            sth.startListening { frame -> onCaptured(frame) }
+            // 没有这一步，VideoSource 会认为自己「没在采集」，onFrameCaptured 全被丢掉
+            vs.capturerObserver.onCapturerStarted(true)
+            running = true
+            lastError = null
+            AppLog.i("RTC", "Video path ready: " + width + "x" + height
+                    + " (decoder renders into an OES texture, encoder eats it directly)")
+            return true
+        } catch (t: Throwable) {
+            lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
+            AppLog.w("RTC", "Cannot start the video path (" + lastError + ")")
+            stop()
+            return false
+        }
+    }
+
+    /** 交给解码器的输出面。**只在浏览器模式下用**，见类注释。 */
+    fun surface(): Surface? = surface
+
+    /** 分辨率变了要同步给纹理和编码器，否则编出来的画面会切成一条一条的。 */
+    fun setSize(w: Int, h: Int) {
+        val nw = w and 0xFFFE
+        val nh = h and 0xFFFE
+        if (nw < 16 || nh < 16 || (nw == width && nh == height)) {
+            return
+        }
+        width = nw
+        height = nh
+        try {
+            helper?.setTextureSize(nw, nh)
+            AppLog.i("RTC", "Video path resized to " + nw + "x" + nh)
+        } catch (t: Throwable) {
+            AppLog.w("RTC", "Cannot resize the video path: " + t.javaClass.simpleName)
+        }
+    }
+
+    /** 取到一帧就交给编码器。这个回调运行在 SurfaceTextureHelper 自己的线程上。 */
+    private fun onCaptured(frame: VideoFrame?) {
+        val vs = source ?: return
+        if (frame == null || width <= 0 || height <= 0) {
+            frame?.release()
+            return
+        }
+        try {
+            vs.capturerObserver.onFrameCaptured(frame)
+        } catch (t: Throwable) {
+            AppLog.w("RTC", "Encoding a frame failed: " + t.javaClass.simpleName)
+        } finally {
+            // **必须释放**：SurfaceTextureHelper 的纹理是池化的（就那一两块），
+            // 不还回去几帧之后就没有可用的纹理了 —— 表现是「画面动了两下就定住」。
+            // onFrameCaptured 内部已经 retain 过，所以这里放掉不影响编码。
+            try {
+                frame.release()
+            } catch (ignored: Throwable) {
+                // 释放失败没有补救手段
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 信令
+
+    /**
+     * 处理浏览器发来的 offer，同步返回 answer（SDP 里已内联 ICE 候选）。
+     *
+     * 用「非 trickle」：等候选收齐再回一个完整 SDP。同一局域网只有 host 候选，
+     * 收齐通常几十毫秒；换来的是页面那边不需要一条额外的候选通道。
+     */
+    fun answer(offer: String): String? {
+        val f = Rtc.factory() ?: run {
+            lastError = "PeerConnectionFactory is not ready"
+            return null
+        }
+        val vt = track ?: run {
+            lastError = "video track is not ready"
+            return null
+        }
+        closePeer()
+        try {
+            val cfg = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>())
+            cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            // 局域网直连：不配 STUN/TURN。配上反而会让「开始」多等几秒去试一个
+            // 根本用不上的外部服务器（车机通常没有外网）
+            cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            cfg.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            val conn = f.createPeerConnection(cfg, observer) ?: run {
+                lastError = "createPeerConnection returned null"
+                return null
+            }
+            pc = conn
+            conn.addTrack(vt, listOf("carlinkmonitor"))
+            val sdp = SessionDescription(SessionDescription.Type.OFFER, offer)
+            if (!awaitSetRemote(conn, sdp)) {
+                lastError = "setRemoteDescription failed (the offer is malformed?)"
+                return null
+            }
+            val answerSdp = awaitAnswer(conn) ?: run {
+                lastError = "createAnswer failed"
+                return null
+            }
+            if (!awaitSetLocal(conn, answerSdp)) {
+                lastError = "setLocalDescription failed"
+                return null
+            }
+            // 等候选收齐再取 localDescription，这样 SDP 里自带 a=candidate
+            val deadline = System.currentTimeMillis() + ICE_WAIT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (conn.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
+                    break
+                }
+                Thread.sleep(20)
+            }
+            val out = conn.localDescription?.description
+            if (out.isNullOrEmpty()) {
+                lastError = "localDescription is empty"
+                return null
+            }
+            AppLog.i("RTC", "Answer ready (" + out.length + "B, gathering "
+                    + conn.iceGatheringState() + ")")
+            return out
+        } catch (t: Throwable) {
+            lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
+            AppLog.w("RTC", "Cannot answer the offer (" + lastError + ")")
+            return null
+        }
+    }
+
+    private fun awaitSetRemote(conn: PeerConnection, sdp: SessionDescription): Boolean =
+        latch { obs -> conn.setRemoteDescription(obs, sdp) }
+
+    private fun awaitSetLocal(conn: PeerConnection, sdp: SessionDescription): Boolean =
+        latch { obs -> conn.setLocalDescription(obs, sdp) }
+
+    private fun latch(call: (SdpObserver) -> Unit): Boolean {
+        var ok = false
+        val done = java.util.concurrent.CountDownLatch(1)
+        call(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) = Unit
+            override fun onSetSuccess() {
+                ok = true
+                done.countDown()
+            }
+
+            override fun onCreateFailure(p0: String?) = done.countDown()
+            override fun onSetFailure(p0: String?) = done.countDown()
+        })
+        done.await(SDP_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return ok
+    }
+
+    private fun awaitAnswer(conn: PeerConnection): SessionDescription? {
+        var sdp: SessionDescription? = null
+        val done = java.util.concurrent.CountDownLatch(1)
+        val cons = MediaConstraints()
+        // 只要 recvonly 的视频：音频走 PCM over WebSocket（见 WebBridge），
+        // RTC 的音频链路要 AudioDeviceModule 和录音权限，代价远大于收益
+        conn.createAnswer(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) {
+                sdp = p0
+                done.countDown()
+            }
+
+            override fun onSetSuccess() = Unit
+            override fun onCreateFailure(p0: String?) = done.countDown()
+            override fun onSetFailure(p0: String?) = Unit
+        }, cons)
+        done.await(SDP_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return sdp
+    }
+
+    private val observer = object : PeerConnection.Observer {
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+            AppLog.i("RTC", "ICE " + state)
+            if (state == PeerConnection.IceConnectionState.CONNECTED
+                || state == PeerConnection.IceConnectionState.COMPLETED
+            ) {
+                connectedAt = System.currentTimeMillis()
+                onState?.invoke("connected")
+            } else if (state == PeerConnection.IceConnectionState.FAILED
+                || state == PeerConnection.IceConnectionState.DISCONNECTED
+            ) {
+                onState?.invoke("lost")
+            }
+        }
+
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
+        override fun onIceCandidate(candidate: IceCandidate?) = Unit
+        override fun onIceCandidatesRemoved(p0: Array<out IceCandidate>?) = Unit
+        override fun onSignalingChange(p0: PeerConnection.SignalingState?) = Unit
+        override fun onIceConnectionReceivingChange(p0: Boolean) = Unit
+        override fun onAddStream(p0: MediaStream?) = Unit
+        override fun onRemoveStream(p0: MediaStream?) = Unit
+        override fun onDataChannel(p0: DataChannel?) = Unit
+        override fun onRenegotiationNeeded() = Unit
+        override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) = Unit
+        override fun onTrack(p0: RtpTransceiver?) = Unit
+    }
+
+    fun closePeer() {
+        try {
+            pc?.close()
+        } catch (ignored: Throwable) {
+            // 关闭失败不影响后续：新连接会覆盖这个引用
+        }
+        pc = null
+        connectedAt = 0L
+    }
+
+    fun stop() {
+        running = false
+        closePeer()
+        try {
+            source?.capturerObserver?.onCapturerStarted(false)
+        } catch (ignored: Throwable) {
+            // 停采集失败无补救手段
+        }
+        try {
+            helper?.stopListening()
+        } catch (ignored: Throwable) {
+            // 同上
+        }
+        try {
+            surface?.release()
+        } catch (ignored: Throwable) {
+            // 同上
+        }
+        surface = null
+        try {
+            track?.dispose()
+        } catch (ignored: Throwable) {
+            // 同上
+        }
+        track = null
+        try {
+            source?.dispose()
+        } catch (ignored: Throwable) {
+            // 同上
+        }
+        source = null
+        try {
+            helper?.dispose()
+        } catch (ignored: Throwable) {
+            // 同上
+        }
+        helper = null
+        width = 0
+        height = 0
+    }
+
+    private companion object {
+        /** 等 ICE 候选收齐的上限。局域网 host 候选通常 50ms 内就齐了。 */
+        const val ICE_WAIT_MS = 1500L
+
+        const val SDP_TIMEOUT_MS = 4000L
+    }
+}
