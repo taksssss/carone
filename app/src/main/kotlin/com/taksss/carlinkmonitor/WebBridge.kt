@@ -87,6 +87,15 @@ class WebBridge(
     private val clients = mutableListOf<Socket>()
     private val wsClients = mutableListOf<Ws>()
 
+    /**
+     * 正在播放画面的那一路。
+     *
+     * 同一时刻只服务一个浏览器：`RtcVideo` 只有一条视频轨、一个 PeerConnection，
+     * 第二个页面连上来会把第一个顶掉（`answer()` 开头就 closePeer），两边都黑。
+     * 与其互相踢，不如明确告诉后来者「已经有一个在用了」。
+     */
+    private var videoClient: Ws? = null
+
     /** 当前连着几个浏览器。首页/投屏页可以据此说「已连上 N 个浏览器」。 */
     fun clientCount(): Int = synchronized(clients) { clients.size }
 
@@ -238,6 +247,10 @@ class WebBridge(
             ws?.close()
             if (ws != null) {
                 synchronized(wsClients) { wsClients.remove(ws) }
+                if (videoClient === ws) {
+                    videoClient = null
+                    AppLog.i("WEB", "The browser that was playing disconnected")
+                }
             }
             synchronized(clients) { clients.remove(sock) }
             closeQuietly(sock)
@@ -536,6 +549,7 @@ class WebBridge(
                         null
                     }
                     if (ans != null) {
+                        videoClient = this
                         sendText("ANS " + ans)
                     } else {
                         sendText("ERR rtc unavailable")
@@ -543,6 +557,12 @@ class WebBridge(
                 }
                 // 页面准备好了，要一份配置
                 s == "H" -> {
+                    val other = videoClient
+                    if (other != null && other !== this) {
+                        AppLog.w("WEB", "Rejecting a second browser: one is already playing")
+                        sendText("BUSY")
+                        return
+                    }
                     val fmt = listener.audioFormat()
                     val pic = listener.pictureSize()
                     sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
@@ -670,7 +690,7 @@ class WebBridge(
   #vv,#v{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
          background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
-       font:14px sans-serif;pointer-events:none}
+       font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
   /* 全屏按钮：固定在右上角，闲置几秒后淡到几乎看不见，一碰又亮起来 ——
      车机屏幕上不该老挂着一块遮挡 */
   #fs{position:absolute;right:10px;top:10px;z-index:9;
@@ -695,7 +715,7 @@ class WebBridge(
       tip=document.getElementById('tip');
 
   var ws=null, pc=null, mode='', rtcOk=0, picW=1920, picH=880;
-  var rate=44100, ch=2, pendingSound=0, started=0;
+  var rate=44100, ch=2, pendingSound=0, started=0, busyTries=0;
 
   // ---------------------------------------------------------------- 坐标换算
   // 画面按 object-fit:contain 铺，左右/上下会有黑边，那部分不算画面
@@ -728,6 +748,8 @@ class WebBridge(
   }
   function onDown(e){
     if(e && e.preventDefault) e.preventDefault();
+    // 第一次触摸是最靠谱的「用户手势」：AudioContext 和全屏都在这里解
+    fsAuto();
     unlockAudio();
     down=true; lastT=0;
     if(e && e.pointerId!==undefined && wrap.setPointerCapture){
@@ -861,24 +883,41 @@ class WebBridge(
     pc.onconnectionstatechange=function(){
       var st=pc && pc.connectionState;
       if(st!=='failed' && st!=='closed') return;
-      if(mode==='rtc'){
-        // 已经出过画再断：这时候切 MJPEG 只会是一块黑（浏览器模式下没有别人在抓帧），
-        // 整页重来一次更靠谱 —— 重新握手拿新的 SDP 和新的编码器会话
-        tip.textContent='连接断开，正在重连…';
-        tip.style.display='block';
-        setTimeout(function(){ location.reload(); },1500);
-      } else {
-        startMjpeg();
-      }
+      rtcFail();
     };
     pc.createOffer().then(function(o){
       return pc.setLocalDescription(o);
     }).then(function(){
       waitIce(0);
     }).catch(function(){ startMjpeg(); });
-    // 4 秒还没出画就退回 MJPEG（车机浏览器支持 RTC 但编码器喂不通的情况）
-    setTimeout(function(){ if(mode!=='rtc' && mode!=='mjpeg') startMjpeg(); },4000);
+    // 兜底：20 秒还没出画就退回 MJPEG（既不报错也不连上的极端情况）
+    setTimeout(function(){ if(mode==='') startMjpeg(); },20000);
   }
+  var rtcTries=0;
+  function closePc(){ if(pc){ try{ pc.close(); }catch(e){} pc=null; } }
+  // 连不上先自己重试几次，**不整页刷新** —— 刷新会把 AudioContext 一起丢了，
+  // 声音就得再点一次才回来。只有「已经出过画再断」才值得整页重来。
+  function rtcFail(){
+    if(mode==='rtc'){
+      closePc();
+      tip.textContent='连接断开，正在重连…';
+      tip.style.display='block';
+      setTimeout(function(){ location.reload(); },1500);
+      return;
+    }
+    closePc();
+    rtcTries++;
+    if(rtcTries<=3){
+      tip.textContent='正在连接…（第 '+rtcTries+' 次）';
+      tip.style.display='block';
+      setTimeout(startRtc,250);
+    } else {
+      AppLogLine('RTC gave up after '+rtcTries+' attempts, using MJPEG');
+      startMjpeg();
+    }
+  }
+  function AppLogLine(s){ /* 页面没有日志面板，占位保持语义清晰 */ }
+
   function waitIce(n){
     if(!pc) return;
     if(pc.iceGatheringState==='complete' || n>40){
@@ -910,7 +949,19 @@ class WebBridge(
     } else if(s.substring(0,4)==='ANS '){
       applyAnswer(s.substring(4));
     } else if(s.substring(0,4)==='ERR '){
-      startMjpeg();
+      rtcFail();
+    } else if(s.substring(0,4)==='BUSY'){
+      // 同一时刻只允许一个浏览器：另一个页面在放画面
+      busyTries++;
+      if(busyTries<=3){
+        tip.textContent='已有另一个浏览器在连接，正在重试…';
+        tip.style.display='block';
+        setTimeout(function(){ if(ws && ws.readyState===1) ws.send('H'); },1500);
+      } else {
+        // 明说原因：多一个观众就要多编一路、多占一倍带宽，做不到「不额外消耗」
+        tip.textContent='已有一个浏览器在播放。\n同一时刻只能一个页面观看：多一路就要多编码一次、多占一倍带宽。\n请先关闭那个页面，再刷新这里。';
+        tip.style.display='block';
+      }
     }
   }
   function openWs(){
@@ -959,7 +1010,22 @@ class WebBridge(
     fsWake();
   }
   function fsLabel(){
-    fsBtn.innerHTML = fsElement() ? '退出' : '全屏';
+    // 全屏之后**不显示这个按钮**：浏览器自己会带退出方式（返回手势 / Esc / 悬浮条），
+    // 再压一个按钮在画面角上纯属多余
+    var on=!!fsElement();
+    fsBtn.innerHTML = on ? '' : '全屏';
+    fsBtn.style.display = on ? 'none' : '';
+  }
+  // 尽量自动进全屏：加载时就试一次（多数浏览器会因为没有用户手势而拒绝，静默失败），
+  // 真正的机会是**第一次触摸/点击**——那是一次合法手势，在 onDown 里再试。
+  function fsAuto(){
+    if(fsElement()) return;
+    try{
+      var el=document.documentElement;
+      var rq=el.requestFullscreen||el.webkitRequestFullscreen
+            ||el.webkitRequestFullScreen||el.msRequestFullscreen;
+      if(rq) rq.call(el);
+    }catch(err){}
   }
   function fsWake(){
     fsBtn.className='on';
@@ -980,6 +1046,7 @@ class WebBridge(
   document.addEventListener('webkitfullscreenchange',fsLabel,false);
   document.addEventListener('msfullscreenchange',fsLabel,false);
   fsWake();
+  fsAuto();
 
   bindTouch();
   openWs();

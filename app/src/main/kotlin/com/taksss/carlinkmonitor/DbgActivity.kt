@@ -4335,6 +4335,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             layer.addView(ov, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
         }
         ov.visibility = View.VISIBLE
+        // 调试栏（HUD + 按钮块）是同一个容器里**先**加进去的，这块状态卡后加，
+        // 于是把它盖住了 —— 浏览器模式下就「调试模式点了没反应」。
+        // 把顶栏提到最前：参数和按钮永远压在卡片之上。
+        topArea?.bringToFront()
         browserUrlText?.text = browserUrls()
         ui.removeCallbacks(browserTick)
         ui.post(browserTick)

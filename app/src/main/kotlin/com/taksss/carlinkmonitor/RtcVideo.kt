@@ -228,20 +228,29 @@ internal class RtcVideo {
                 return null
             }
             applyBitrate(sender)
-            // 等候选收齐再取 localDescription，这样 SDP 里自带 a=candidate
-            val deadline = System.currentTimeMillis() + ICE_WAIT_MS
-            while (System.currentTimeMillis() < deadline) {
-                if (conn.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
-                    break
-                }
-                Thread.sleep(20)
+            // 等候选收齐再取 localDescription，这样 SDP 里自带 a=candidate。
+            //
+            // **候选数为 0 时必须判失败**：一份没有 a=candidate 的 answer 发出去，
+            // 浏览器会一直等到 ICE 超时（约 5 秒）再来一轮 —— 现场就是「刚连上的
+            // 十几秒里连着失败两次才成功」，用户感觉到的就是「刚连上很卡」。
+            // 宁可当场失败、让页面立刻重试，也不要发一份注定连不上的 SDP。
+            var out = waitCandidates(conn)
+            if (countCandidates(out) == 0) {
+                AppLog.w("RTC", "No ICE candidate in the answer yet, waiting one more round")
+                Thread.sleep(400)
+                out = conn.localDescription?.description
             }
-            val out = conn.localDescription?.description
             if (out.isNullOrEmpty()) {
                 lastError = "localDescription is empty"
                 return null
             }
-            AppLog.i("RTC", "Answer ready (" + out.length + "B, gathering "
+            val cands = countCandidates(out)
+            if (cands == 0) {
+                lastError = "no ICE candidate (network not ready?)"
+                AppLog.w("RTC", "Answer has no candidate, refusing to send it (" + out.length + "B)")
+                return null
+            }
+            AppLog.i("RTC", "Answer ready (" + out.length + "B, " + cands + " candidate(s), gathering "
                     + conn.iceGatheringState() + ")")
             return out
         } catch (t: Throwable) {
@@ -265,6 +274,12 @@ internal class RtcVideo {
         val s = sender ?: return
         try {
             val p = s.parameters
+            // encodings 在 setLocalDescription 之后才有内容；万一还是空，说明时机没到，
+            // 记一笔 —— 否则「设了个空数组」看起来像成功，实际码率还是默认值
+            if (p.encodings.isEmpty()) {
+                AppLog.w("RTC", "No RTP encoding to configure yet (bitrate stays at the default)")
+                return
+            }
             for (enc in p.encodings) {
                 enc.maxBitrateBps = MAX_BITRATE_BPS
                 enc.minBitrateBps = MIN_BITRATE_BPS
@@ -273,11 +288,37 @@ internal class RtcVideo {
             }
             s.parameters = p
             AppLog.i("RTC", "Video bitrate window " + (MIN_BITRATE_BPS / 1000) + "-"
-                    + (MAX_BITRATE_BPS / 1000) + "kbps, up to " + MAX_FPS + "fps")
+                    + (MAX_BITRATE_BPS / 1000) + "kbps, up to " + MAX_FPS + "fps ("
+                    + p.encodings.size + " encoding)")
         } catch (t: Throwable) {
             // 设置失败只是回到默认码率，不影响能不能出画
             AppLog.w("RTC", "Cannot raise the video bitrate: " + t.javaClass.simpleName)
         }
+    }
+
+    /** 等 ICE 候选收齐（最多 [ICE_WAIT_MS]），然后取 localDescription。 */
+    private fun waitCandidates(conn: PeerConnection): String? {
+        val deadline = System.currentTimeMillis() + ICE_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (conn.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
+                break
+            }
+            Thread.sleep(20)
+        }
+        return conn.localDescription?.description
+    }
+
+    private fun countCandidates(sdp: String?): Int {
+        if (sdp.isNullOrEmpty()) {
+            return 0
+        }
+        var n = 0
+        for (line in sdp.lineSequence()) {
+            if (line.startsWith("a=candidate:")) {
+                n++
+            }
+        }
+        return n
     }
 
     private fun awaitSetRemote(conn: PeerConnection, sdp: SessionDescription): Boolean =
@@ -404,7 +445,7 @@ internal class RtcVideo {
 
     private companion object {
         /** 等 ICE 候选收齐的上限。局域网 host 候选通常 50ms 内就齐了。 */
-        const val ICE_WAIT_MS = 1500L
+        const val ICE_WAIT_MS = 2500L
 
         const val SDP_TIMEOUT_MS = 4000L
 
