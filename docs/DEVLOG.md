@@ -13620,3 +13620,142 @@ prefs?.localAudio() == true || prefs?.browserMode() == true || link?.peerIsLocal
 
 真机验收：装上直接启动不应再闪退；开一次浏览器模式，日志里应是
 `I/RTC: WebRTC ready`。之后才是第 142 章之后要做的真正 RTC 链路。
+
+---
+
+## 第 143 章 浏览器模式第二轮：真 WebRTC、声音过通道、滑不动、地址
+
+用户实测反馈四条，全部在这一章处理：
+
+```
+① 帧率还是很低            → MJPEG 的天花板，换真 WebRTC（解码器 → 纹理 → 硬件编码）
+② 音频该送到浏览器        → 单路解码 + 输出抽头 + 本机静音
+③ 浏览器里只能点不能滑    → touch-action:none + 指针捕获 + 触摸改走 WebSocket
+④ 连了 WiFi 还显示 127.0.0.1 → 地址判据写反了（Car+ 恒为本机）
+```
+
+### 143.1 帧率：MJPEG 那道墙是固定的
+
+第 140 章选 MJPEG 时就把上限写进了注释：`PixelCopy` 把像素从 GPU 拷到 CPU，
+再 `Bitmap.compress(JPEG)` 压一遍。1920×880 下这两步就是几十毫秒 ——
+**10fps 是它的天花板，调参数只会让画质/带宽变差**。用户实测「帧率还是很低」，
+正好撞在这面墙上。
+
+换成全程不过 CPU 的路径：
+
+```
+MediaCodec ──► Surface(SurfaceTexture) ──► OES 纹理
+                                            │
+                                  VideoFrame（150 的 startListening 直接给）
+                                            │
+                            WebRTC 硬件 H.264 编码器（吃纹理）
+```
+
+细节与坑：
+
+- **不给主链路换 Surface**：浏览器模式下本机本来就不显示画面，所以只在那种模式下
+  把解码器的输出面换成纹理；投屏模式照旧解到 SurfaceView（零拷贝直显）。
+  第 132~135 章反复验证过「中途换 Surface 要重新等 IDR、还可能花屏」。
+- **分辨率用两次**：解码器启动前必须已经有输出面，所以先用 `plannedCastSize()`
+  （协商值，连接前就有）建纹理，等 SPS 到了再 `setTextureSize` 校正到真实值。
+- **帧必须 release**：`SurfaceTextureHelper` 的纹理是池化的（就那一两块），
+  `onFrameCaptured` 内部会 retain，之后必须 `frame.release()` —— 不还回去的表现是
+  「画面动两下就定住」，非常像编码器坏了。
+- 依赖已经进包（第 141 章），这次只是把媒体链路接上。
+
+### 143.2 声音：一路解码，两处输出
+
+原来的做法是「浏览器模式下本机也播」（V153），声音留在手机喇叭上 —— 而车机那边
+一点声音都没有。用户要的正好相反。
+
+直接「推原始 PCM 给页面」有个隐患：导航播报是通过 `NavMix` **混进主轨**的，
+在 `feed()` 那一端取就拿不到播报，结果「浏览器模式下车机听不到导航」。
+
+改成在**混音之后**抽一份：
+
+```kotlin
+// CarlifeAudio 写线程里，navMix.mixInto(...) 之后、write() 之前
+tap?.invoke(buf, 0, buf.size)     // 里面只是 WebBridge.pushAudio(入队)
+```
+
+配套两件事：
+
+- `audioPlayback()` 在浏览器模式下仍为 true（不解码就没东西可送），
+  区别只在「出来的声音去哪儿」。
+- 浏览器模式 + 「本机音频」关闭 → `AudioTrack.setVolume(0f)`：**静音但不拆轨**。
+  拆掉就没有解码、没有混音，也就没东西可送。用户打开「本机音频」就两处一起响。
+
+页面侧用 Web Audio 播：`createScriptProcessor`（车机 WebView 基本没有 AudioWorklet），
+自己维护一个 32768 的环形缓冲，攒超 250ms 就丢到 250ms（宁可断一下也不能越拖越晚）；
+采样率和 `AudioContext` 不一致时用线性插值重采样（`phase/step`）。
+
+**AudioContext 只能在用户手势里启动**，所以页面第一次被点/摸才建它，然后发 `S`
+告诉服务端「可以推音频了」—— 没人听的时候一个字节都不占带宽。
+
+### 143.3 只能点不能滑：三处一起坏
+
+现场日志里每条触摸都是 `DOWN` 紧接 `UP`、坐标几乎不动、**一条 MOVE 都没有**：
+
+```
+19:53:07.935 DOWN at (66,823)  19:53:08.022 UP at (66,823)
+```
+
+三个原因叠在一起：
+
+1. **没有 `touch-action`**。浏览器一旦判断这是「拖动滚动」，就会停止派发
+   `pointermove`，改发 `pointercancel` —— 手指一动就被打断，于是只剩「一次点击」。
+   页面加上 `touch-action:none`（含 `-ms-touch-action`）才是这块地归我们。
+2. **没有指针捕获**。手指滑出元素（或滑过黑边）之后 move 就不来了。`pointerdown`
+   里 `setPointerCapture` 一次即可。
+3. **触摸走的是一个个 GET**。`new Image().src` 每条事件一条 TCP 连接，
+   一秒几十条；现场还出现过 `UP` 比下一次 `DOWN` 更晚到（日志 28.603 / 28.604）——
+   对端看到的就是一次错乱的点击。
+
+改法：触摸改走 WebSocket 的一条长连接（`T <action> <x> <y>`，空格分隔不套 JSON），
+天然有序、没有建连开销。HTTP 的 `/touch` 保留作兜底（没有 WebSocket 的老浏览器）。
+
+顺带把移动事件打成汇总行（每 30 条一行），下一轮靠它区分「页面没发移动」
+和「发了但对端不认」。
+
+### 143.4 地址：判据写反了
+
+原来的第一判据是「车联连的是 127.0.0.1 → 就给 127.0.0.1」。
+
+**这个前提是错的**：Car+ 永远跑在同一台手机上（`peerIsLocal()` 恒为 true），
+而浏览器跑在**另一台设备**上，回环地址对它毫无意义。所以只要开着 Car+，
+地址永远是 `127.0.0.1` —— 与「有没有连 WiFi」无关。
+
+正确顺序按「这个地址给谁用」排：
+
+```
+开着热点（车机连我们的热点）  → AP 那块地址，如 192.168.43.1
+同一局域网                   → 本机 wlan 地址，如 192.168.1.23
+一个网卡都没有（极罕见）      → 127.0.0.1
+```
+
+热点优先：热点开着时往往还连着上级路由，两个地址都在，而车机只可能走热点那侧。
+地址不止一个时**全部列出来**（状态卡多行 + 弹窗里也列），用户照着能连通的那条试。
+
+### 143.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 50 kt → **138 classes**，OK |
+| `build-test.sh` | **455 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| dex 抽查 | `multipart/x-mixed-replace` / `touch-action:none` / `CFG ` / `Audio to browser: ` / `Browser drag: ` 各就位 |
+| APK | `lib/arm64-v8a/libjingle_peerconnection_so.so`（12,266,048B）在包里 |
+| `aapt2 dump badging` | `versionCode='154' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+| 产物 | `dist/CarLinkMonitor-0.3.0.apk`（7,468,451 字节） |
+
+真机验收（按顺序看）：
+
+1. 状态卡应显示 **`WebRTC（硬件编码）· 已连上`**；显示 `MJPEG（兜底）` 就说明
+   RTC 没建起来 —— 日志里 `RTC` 开头那几行会写原因。
+2. 画面帧率应该跟着编码器走（不再有 10fps 的上限）；`RTC Video path ready: WxH` 之后
+   不应出现 `Encoding a frame failed`。
+3. 车机上滑动应该能滚起来，日志里出现 `Browser drag: 30 moves so far, at (x,y)`。
+4. 声音：车机浏览器第一次点画面后开始播；本机喇叭静音（除非「本机音频」开着）。
+   日志每 5 秒一行 `Audio to browser: NKB sent, K page(s) playing`。
+5. 地址：连 WiFi 就应该是 `192.168.x.x`，开热点就是 `192.168.43.x`。
