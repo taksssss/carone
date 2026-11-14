@@ -266,13 +266,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var browserStatText: TextView? = null
 
     /**
-     * 浏览器页面报来的视口尺寸（**CSS 像素 = dp**），`0,0` = 没报过。
+     * 浏览器**全屏时**的尺寸（物理像素），`0,0` = 还没报过。
      *
-     * 它只提供**比例**，绝不参与编码尺寸的绝对长度 —— 车机屏物理 1272×2772，
-     * 页面报出来是 363×792，直接当成 `0x18007` 的值就会写出 `requested 362x624`
-     * 这种 dp 数字（现场日志里出现过，手机端只能退回它自己的档位）。
+     * 浏览器模式下这就是「车机那块屏有多大」：[encodeScreenSize] 直接返回它，
+     * 于是「屏幕分辨率」档就是浏览器全屏的原始尺寸、「缩放分辨率」档是它缩到长边
+     * 1920 —— 两档都跟着浏览器走，而不是跟着跑本应用那台设备的屏幕。
+     *
+     * 只认全屏那一份：不全屏时地址栏、标签栏还占着几百像素，拿它当基准的话
+     * 投屏画面会比窗口小一圈（用户报的「比例/分辨率不对」有一半是这个）。
+     * 页面报的是**物理像素**（自己乘过 devicePixelRatio），别再拿 dp 当像素用
+     * （第 150 章 362×624 那个事故）。
      */
-    private var browserViewport = intArrayOf(0, 0)
+    private var browserFull = intArrayOf(0, 0)
 
     /**
      * SurfaceView 的回调。
@@ -2657,10 +2662,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 pickOutputMode(anchor)
             }
 
-            override fun onToggleBrowser(v: View) {
-                toggleBrowserMode()
-            }
-
             override fun onAutoConnect(v: Boolean) {
                 setAutoConnect(v, "home")
             }
@@ -3766,6 +3767,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun stopConnect() {
         val lk = link ?: return
         linkWanted = false
+        // 断开 = 本轮会话结束：下一轮重新给 WebRTC 一次机会（理由同 reconnectImpl）
+        rtcGaveUp = false
         // 用户主动断开：保活通知一起撤。
         // 注意与「按 Home 回桌面」区分 —— 那条路不断链也不撤通知。
         KeepAliveService.stop(this)
@@ -4058,36 +4061,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
-    /**
-     * 首页那颗「浏览器模式」按钮：直接切换，打开时把地址报一遍。
-     *
-     * 与 [pickOutputMode] 是同一件事的两个入口 —— 那个藏在「输出方式」这一行里，
-     * 用户得先知道它在那儿；这个是一眼能看到、一下就点。两边写的是同一个偏好。
-     */
-    private fun toggleBrowserMode() {
-        val p = prefs ?: return
-        val on = !p.browserMode()
-        p.setBrowserMode(on)
-        AppLog.i(TAG, "Output mode -> "
-                + (if (on) "browser (home button)" else "cast screen (home button)"))
-        home?.setBrowserMode(on)
-        syncBrowserMode()
-        if (on) {
-            alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrls()
-                    + "\n\n本机不再显示投屏画面；触摸在浏览器里点，会回传到手机上。\n"
-                    + "声音从浏览器出，本机不再出声。")
-        } else {
-            hint("已改回投屏画面")
-        }
-    }
-
     /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
     private fun syncBrowserMode() {
         val want = prefs?.browserMode() == true
         if (!want) {
             // 视口尺寸只属于浏览器模式：退出时清掉，免得状态卡上还留着上一次的比例
-            val hadViewport = browserViewport[0] > 0
-            browserViewport = intArrayOf(0, 0)
+            val hadViewport = browserFull[0] > 0
+            browserFull = intArrayOf(0, 0)
             stopBrowser()
             hideBrowserOverlay()
             if (hadViewport) {
@@ -4181,19 +4161,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     ui.post { browserFallbackToMjpeg() }
                 }
 
-                override fun onViewport(w: Int, h: Int) {
-                    // 只进日志：视口是 CSS 像素（dp），跟编码尺寸之间没有可换算关系
-                    // （第 150 章把 363×792 当像素用过一次，手机端只能无视）
-                    if (w <= 0 || h <= 0) {
-                        return
-                    }
-                    if (browserViewport[0] == w && browserViewport[1] == h) {
-                        return
-                    }
-                    browserViewport = intArrayOf(w, h)
-                    AppLog.i("WEB", "Browser viewport " + w + "x" + h + " ("
-                            + String.format(java.util.Locale.ROOT, "%.2f", w.toDouble() / h)
-                            + ":1)")
+                override fun onViewport(w: Int, h: Int, full: Boolean) {
+                    ui.post { noteBrowserViewport(w, h, full) }
                 }
 
                 override fun onSizeMode(scaled: Boolean) {
@@ -4224,6 +4193,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         } else {
             attachPump()
         }
+        // 一句话交代这条会话走的是哪条路 —— 排查「WebRTC 没生效」时先看它
+        val rv = rtcVideo
+        AppLog.i("WEB", "Browser video path: " + (if (rv?.isRunning() == true) "WebRTC"
+                else "MJPEG (rtcVideo=" + (if (rv == null) "null" else "not running") + ")"))
     }
 
     /**
@@ -4244,6 +4217,37 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             restartVideo("browser-mjpeg")
         }
         AppLog.w("WEB", "Browser mode now uses MJPEG (WebRTC gave up for this session)")
+    }
+
+    /**
+     * 页面报来尺寸：只有**全屏**那一份会被采纳成「车机屏幕有多大」。
+     *
+     * 采纳之后两档自动跟着走（见 [encodeScreenSize]）：屏幕分辨率 = 全屏原尺寸，
+     * 缩放分辨率 = 长边 1920。**这里不自动重连** —— `0x18007` 不补发，
+     * 用户点页面上的「缩放分辨率 / 屏幕分辨率」时才走重连，那一步会带着新值。
+     */
+    private fun noteBrowserViewport(w: Int, h: Int, full: Boolean) {
+        if (w <= 0 || h <= 0) {
+            return
+        }
+        val ratio = String.format(java.util.Locale.ROOT, "%.2f", w.toDouble() / h)
+        if (!full) {
+            AppLog.i("WEB", "Browser viewport " + w + "x" + h + " (" + ratio
+                    + ":1, not fullscreen - not used as the encoder basis)")
+            return
+        }
+        if (browserFull[0] == w && browserFull[1] == h) {
+            return
+        }
+        val was = browserFull
+        browserFull = intArrayOf(w, h)
+        syncEncodeSize()
+        updateHomeRes()
+        val want = link?.encodeSize() ?: intArrayOf(0, 0)
+        AppLog.i("WEB", "Browser fullscreen " + w + "x" + h + " (" + ratio
+                + ":1) is now the encoder basis -> " + EncodeSize.label(want[0], want[1])
+                + (if (was[0] > 0) " (was " + was[0] + "x" + was[1] + ")" else "")
+                + "; takes effect on the next handshake")
     }
 
     /**
@@ -4290,17 +4294,27 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 不能等尺寸知道才建。
      */
     private fun ensureRtcVideo(): RtcVideo? {
+        // **每个 return null 都要说清为什么**：这条路曾经静默返回 null，
+        // 日志里只有「Frame pump started」，根本看不出 WebRTC 是被谁关掉的
         if (prefs?.browserMode() != true) {
+            AppLog.i("RTC", "WebRTC video path skipped: browser mode is off")
             return null
         }
         if (useM3 || rtcGaveUp) {
+            AppLog.w("RTC", "WebRTC video path skipped: "
+                    + (if (useM3) "media3 is driving the decoder" else "gave up earlier this session"))
             return null
         }
         val cur = rtcVideo
         if (cur != null && cur.isRunning()) {
             return cur
         }
-        if (!Rtc.ensure(this)) {
+        // 这里**不再调 Rtc.ensure**：startBrowser() 刚刚调过，重复调只会多一个
+        // 「它到底返回了什么」的不确定点（现场出现过一次静默失败，日志里连一行
+        // RTC 都没有，只能靠猜）。直接看 factory 在不在，判据更硬。
+        if (Rtc.factory() == null) {
+            AppLog.w("RTC", "WebRTC video path skipped: no PeerConnectionFactory ("
+                    + (Rtc.lastError ?: "init failed") + ")")
             return null
         }
         val pic = pictureSize()
@@ -4458,21 +4472,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
         box.addView(col, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.CENTER))
 
-        // 底部三个动作：断开 / 重连 / 退出。
+        // 底部四个动作：首页 / 断开 / 重连 / 退出。
         //
         // **在车机自己这块屏上，不在网页里**：网页上的按钮点下去会先被触摸转发
         // 吃掉一次（等于点了手机屏幕一下），而且车机浏览器里那些半透明小圆角
         // 本来就不好点。
         //
-        // 行为与调试栏里那三颗**完全一致**：断开 = [stopConnect]、重连 = [reconnect]、
-        // 退出 = [quit]。区别只是顺带告诉页面一声 —— 否则浏览器停在最后一帧不动，
-        // 用户不知道是断了还是卡了。
+        // 行为与调试栏里那几颗**完全一致**：首页 = [backToHome]、断开 = [stopConnect]、
+        // 重连 = [reconnect]、退出 = [quit]。区别只是顺带告诉页面一声 ——
+        // 否则浏览器停在最后一帧不动，用户不知道是断了还是卡了。
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER
         val barLp = FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.BOTTOM)
         barLp.bottomMargin = dp(30)
         box.addView(bar, barLp)
+        addBrowserAction(bar, "首页", false) {
+            // 链路不动、浏览器会话也不停：只是回去看首页（地址、状态、改设置）。
+            // 这也是调试栏那颗「首页」的语义。
+            backToHome()
+        }
         addBrowserAction(bar, "断开", false) {
             if (link == null) {
                 hint("还没连上，没有可断开的会话")
@@ -5176,6 +5195,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 只在建/转向/改设置时算，**只影响下一次握手**（见 [CarlifePlusLink.setCarScreen]）。
      */
     private fun encodeScreenSize(): IntArray {
+        // 浏览器模式下**「车机屏幕」就是浏览器全屏那块区域**（见 [browserFull]）：
+        // 于是「屏幕分辨率」= 浏览器全屏原始尺寸、「缩放分辨率」= 长边 1920，
+        // 两档都跟着浏览器走。方向也不重排 —— 全屏的宽高就是实际朝向。
+        val bf = browserFull
+        if (prefs?.browserMode() == true && bf[0] > 0 && bf[1] > 0) {
+            return EncodeSize.fit(bf[0], bf[1])
+        }
         val scr = screenSize()
         if (scr[0] <= 0 || scr[1] <= 0) {
             return scr
@@ -5503,6 +5529,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         reconnecting = true
         linkWanted = true
+        // **新一轮会话给 WebRTC 一次机会。**
+        //
+        // `rtcGaveUp` 是「本轮会话 RTC 已经明确失败过」的标记，只在 stopBrowser() 里清
+        // —— 而浏览器模式下重连/重开链路都不会走 stopBrowser。于是现场出现：
+        // 一次 ICE 失败之后，用户再怎么重连都只得到 MJPEG，看起来像「WebRTC 又不生效了」。
+        // 用户主动重连本来就意味着「按新的条件再谈一次」，这里必须清掉。
+        if (rtcGaveUp) {
+            rtcGaveUp = false
+            AppLog.i("RTC", "Reconnect: WebRTC gets another chance this session")
+            ui.post { syncBrowserMode() }
+        }
         syncEncodeSize()
         // 新一轮协商，无论清不清记忆都给「学到新档位后自动重握」留一次名额：
         // 对端若真改过档位（手动档换到另一个），这一轮就会学到它，得有人去用。

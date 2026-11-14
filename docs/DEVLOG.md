@@ -14841,3 +14841,106 @@ AUD: Audio health: … | volume 49/160 | local output MUTED | underruns 0 …
 3. 全屏后比例提示里点「缩放分辨率」/「屏幕分辨率」→ 日志出现
    `Browser asked for the scaled/screen size mode` + `Re-deriving the encoder size`。
 4. 首页那颗「浏览器模式」按钮：开着时点一下回投屏画面；关闭时点一下给地址。
+
+---
+
+## 第 153 章 「WebRTC 又不生效」其实是被自己上一轮的放弃标记卡住了
+
+用户三条反馈里，中间那条最要命：「这个版本 webrtc 又不生效了」。日志里连一行
+`I/RTC:` 都没有 —— 只有：
+
+```
+13:33:22.091 I/WEB: Browser mode: WebRTC ready
+13:33:22.091 I/WEB: Frame pump started: 10fps, max width 1920, jpeg quality 70
+```
+
+`WebRTC ready`（工厂建好了）和 `Frame pump started`（MJPEG 管线起来了）同时发生，
+中间没有任何 `Video path ready`、也没有 `Cannot use WebRTC` —— 说明
+`ensureRtcVideo()` 在 `r.start()` **之前**就 return null 了。
+
+三个 return null 的分支里，`browserMode` 是 true、`useM3` 是 false（日志里没有
+任何 media3 相关行）。只剩下一个：
+
+```kotlin
+if (useM3 || rtcGaveUp) { return null }
+```
+
+**`rtcGaveUp` 是第 148 章加的「本轮会话别再碰 RTC」标记，而它只在 `stopBrowser()`
+里清。** 浏览器模式下「重连」「断开」「切页面」都不走 `stopBrowser()` —— 于是一旦
+有一次 ICE 失败（上一次会话的 `172.19.0.1` 就是），这个标记就跟着进程活到下次冷启动，
+期间所有重连都只能得到 MJPEG。用户看到的就是「上一版 WebRTC 还能试，这一版彻底不生效」。
+
+修法：**用户主动重连 / 主动断开就是「按新的条件再谈一次」**，两处都把标记清掉
+（`reconnectImpl` / `stopConnect`），清完立刻 `syncBrowserMode()` 重建 RTC 通道。
+并且 `ensureRtcVideo()` 的每个 return null 都补一行日志 —— 这条路径曾经**静默**返回
+null，排查时只能靠猜，那是最坏的一种失败方式。
+
+### 153.1 首页那颗按钮放错地方了
+
+用户说的是「在 3 个按钮的基础上新增一个」——**浏览器浮层底部那三颗**（断开 / 重连 /
+退出），不是首页。他加的其实是第四颗「首页」（调试栏里那颗的对应物：链路不动、
+浏览会话也不停，只是回去看首页）。
+
+首页那颗按钮与它的 `Actions.onToggleBrowser`、`setBrowserMode()` 一起删掉。
+浮层现在是：**首页 · 断开 · 重连 · 退出**，行为与调试栏一一对应。
+
+### 153.2 两档的基准 = 浏览器**全屏**的物理像素
+
+`屏幕分辨率` / `缩放分辨率` 原来是按「跑本应用那台设备的屏幕」算的 —— 在浏览器模式
+下这没有意义，画面是铺在浏览器窗口里的。
+
+现在页面报自己有多大：
+
+```js
+var dpr = window.devicePixelRatio || 1;
+ws.send('VW ' + (innerWidth*dpr|0) + ' ' + (innerHeight*dpr|0) + ' ' + (fsElement()?1:0));
+```
+
+- **乘 dpr**：CSS 像素是 dp，第 150 章就是栽在这里（`362x624`）。
+- **只有 full=1 才被采纳**：不全屏时地址栏、标签栏还占着几百像素，拿它当基准，
+  投屏画面会比窗口小一圈。
+
+服务端收到就把它当成「车机屏幕有多大」（`browserFull`），`encodeScreenSize()` 在
+浏览器模式下直接返回它，于是两档自动跟着走：
+
+```
+屏幕分辨率    EncodeSize.fit(全屏尺寸)                  例：1292×914
+缩放分辨率    长边压到 1920，比例不变                    例：1920×1358
+```
+
+方向不重排 —— 全屏的宽高就是实际朝向。**这里不自动重连**：`0x18007` 不补发，
+用户点页面上那两个档位按钮时才重连，那一步会把新值带过去。
+
+### 153.3 静音这条已经能自证了
+
+上一版塞进健康行的 `local output MUTED` 这次出现了：
+
+```
+AUD: Audio health: … | volume 49/160 | local output MUTED | output speaker …
+```
+
+**本机这一路确实是 0 音量在跑。** 用户仍听到的声音来自 CarLife 手机端（Car+）的
+本地播放 —— 那是对端行为，车机侧没有协议手段关掉（`0x18028` 只关模块，不关对端
+本地外放）。这条边界写在这里，免得下一轮又当成我们的 bug 去改。
+
+### 153.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **471 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| 页面行为桩 | 14 项全过 |
+| dex 抽查 | `WebRTC video path skipped` / `Browser video path: ` / `Browser fullscreen ` / `another chance this session` 各就位 |
+| `aapt2 dump badging` | `versionCode='166' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. `WEB: Browser video path: WebRTC` —— 这一行是判断「RTC 到底起没起」的最快入口；
+   如果是 `MJPEG (rtcVideo=null)`，紧跟着的 `I/RTC: WebRTC video path skipped: …`
+   会说明是被哪个条件挡的。
+2. 点一次「重连」之后应该出现 `RTC: Reconnect: WebRTC gets another chance this session`。
+3. 浏览器**全屏**之后，日志里会出现 `Browser fullscreen WxH (…:1) is now the encoder basis -> …`；
+   这时点页面上的「屏幕分辨率」或「缩放分辨率」，`0x18007` 报的就该是这两个值之一。
+4. 浮层底部应该是四颗：首页 · 断开 · 重连 · 退出。

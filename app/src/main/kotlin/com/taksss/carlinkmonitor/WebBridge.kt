@@ -84,9 +84,13 @@ class WebBridge(
         fun onNeedMjpegFallback()
 
         /**
-         * 页面报来自己的视口尺寸（CSS 像素 = dp）。**只用于日志**，不参与编码尺寸。
+         * 页面报来自己的尺寸（**物理像素**，页面已经乘过 devicePixelRatio）。
+         *
+         * @param full 这个尺寸是不是**全屏时**测的。只有全屏那一份会被采纳为
+         *             「浏览器模式下车机屏幕有多大」—— 不全屏时地址栏、标签栏
+         *             还占着几百像素，拿它当基准，投屏画面会比窗口小一圈。
          */
-        fun onViewport(w: Int, h: Int)
+        fun onViewport(w: Int, h: Int, full: Boolean)
 
         /**
          * 页面要求换「投屏画面」尺寸档：`true` = 缩放分辨率，`false` = 屏幕分辨率。
@@ -610,15 +614,14 @@ class WebBridge(
                     AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
                     listener.onNeedMjpegFallback()
                 }
-                // 视口尺寸：`VW <w> <h>`。只用来打一行日志（排查比例/全屏问题时
-                // 能对上车机浏览器的窗口到底多大）—— **不参与编码尺寸**：
-                // CSS 像素是 dp，车机屏 1272×2772 报出来是 363×792（第 150 章的坑）。
+                // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
+                // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
                     val p = s.split(' ')
                     val vw = p.getOrNull(1)?.toIntOrNull() ?: return
                     val vh = p.getOrNull(2)?.toIntOrNull() ?: return
                     if (vw > 0 && vh > 0) {
-                        listener.onViewport(vw, vh)
+                        listener.onViewport(vw, vh, p.getOrNull(3) == "1")
                     }
                 }
                 // 换「投屏画面」档：`SZ 0` = 缩放分辨率，`SZ 1` = 屏幕分辨率
@@ -1257,9 +1260,14 @@ class WebBridge(
 
   function sendViewport(){
     if(!ws || ws.readyState!==1) return;
-    var w=window.innerWidth||0, h=window.innerHeight||0;
+    // **报物理像素**：CSS 像素是 dp，车机屏 1272×2772 报出来只有 363×792，
+    // 当尺寸用会发出一个量级错误的值（第 150 章 362×624 那个事故）
+    var dpr=window.devicePixelRatio||1;
+    var w=Math.round((window.innerWidth||0)*dpr);
+    var h=Math.round((window.innerHeight||0)*dpr);
     if(!w || !h) return;
-    ws.send('VW '+w+' '+h);
+    // 最后一位：1 = 全屏。服务端只采纳全屏那一份（不全屏时地址栏还占着几百像素）
+    ws.send('VW '+w+' '+h+' '+(fsElement()?1:0));
   }
 
   function hideAspect(){ if(aspEl) aspEl.style.display='none'; }
