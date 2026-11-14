@@ -15340,3 +15340,87 @@ VID: fed 8123 | rendered 8090 | skipped 33 | dropped 0 | resync 0 | decoder open
 2. 花屏如果还出现，先看 `VID:` 那行的 `resync` 是不是 0。
 3. 弱网/大动作场景下画面会**定格一下**（等下一个 IDR）而不是花掉 —— 这是这版
    刻意的取舍：宁可停一帧，也不给一张脏的图。
+
+---
+
+## 第 158 章 浏览器声音：主线程逐点重采样 + 永远在追的 nextAt
+
+日志先把「刚连上就卡」的账算清了 —— 那是上一章我自己的锅：
+
+```
+02:26:16.999 I/DEC: First key frame handed to the decoder (10289B ...)
+02:26:17.025 W/DEC: Backlog full (24 frames waiting): dropped the rest of this GOP
+02:26:19.109 I/DEC: First key frame handed to the decoder (140294B, 30 frames dropped before)
+```
+
+`needKey` 的闸门原来放在 `submit()`（解码线程），于是等关键帧的那两秒里，对端补发的
+P 图**照样往队列里排**，24 帧的队列一眨眼就满，直接触发「整段丢弃」的重同步 ——
+白等一个 IDR。闸门挪到 `feed()` 入口，这些帧连队都不排，刚连上不再黑两秒。
+
+### 158.1 声音的三个毛病，一个根
+
+页面原来的播放方式：主线程攒 4096 个采样 → **逐点**做重采样 → `createBufferSource`
+排到 `nextAt` 播。三个后果都能听出来：
+
+| 现象 | 原因 |
+|---|---|
+| 一卡一卡、有爆音 | 逐点换算跑在**主线程**上，而这个页面同时在收 WS、跑触摸、MJPEG 时还在解图 |
+| 声音越来越滞后于画面 | `nextAt` 被主线程拖慢一次，后面每一块都排得更晚，延迟只增不减 |
+| 跑十几分钟后开始跳/漏 | 没有时钟漂移修正，手机和浏览器两边晶振差几十 ppm |
+
+### 158.2 换成 AudioWorklet 环形缓冲播放器
+
+按 xcertplay（wheelplay）WebDisplays 那套改写：
+
+```
+主线程：整块 ArrayBuffer 直接 transfer 给音频线程（一个采样都不碰）
+音频线程：Float32 环形缓冲 + 目标水位 80ms
+          欠载过一次 → 目标加到 120/160/…最多 300ms
+          水位偏差 → ±1% 变速（不是跳采样，听不出来）
+          超过 600ms  → 直接跳到目标水位（切后台回来不补放旧声音）
+```
+
+目标水位与变速系数都照抄它的 `MIN=0.08 / MAX=0.3 / STEP=0.04 / LIMIT=0.6`、
+`speed = 1 + clamp(error*0.05, ±0.01)` —— 这几个数是它现场调出来的，没必要重调。
+
+`AudioWorklet` 起不来时（老 WebView）退回原来那套排期逻辑，至少还有声音。
+
+另外补了 `dropAudio()`：断开、退出、`ws.onclose` 都把环形缓冲清掉 ——
+不然下一次连上会先把上一次的旧声音放出来。
+
+### 158.3 xcertplay 的 WebDisplays：读了，暂时不全搬
+
+它比我们多走了一步：**不解码、不重编码**，把手机的压缩帧原样转给浏览器，浏览器用
+WebCodecs 解。我们这边是「解到纹理 → WebRTC 再编一次」，一次多余的重编码就是车机上
+那 10~13fps 的来源（同一份日志里 `outbound-rtp fps=13.0`，而渲染端是 21fps）。
+
+全搬要三样东西，都卡在现在的工程约束上：
+
+1. **HTTPS** —— WebCodecs 只在 secure context 可用。它自带 `web-display-tls.p12`
+   起 HTTPS，浏览器要先点一次「继续访问」。我们这套是明文 HTTP，一加证书，
+   用户每次换设备都要过一遍警告页。
+2. **NanoHTTPD / NanoWSD** —— 它的服务端建在这两个库上。这个工程没有 Gradle、
+   没有第三方依赖，只能用 `libs/jar` 里塞 jar 的方式引，等于给一个手写 HTTP
+   服务的项目再叠一层。
+3. **fMP4 封装** —— 不开 WebCodecs 就得走 MSE，页面里要现写 fMP4 分片（它写了 60 行）。
+
+所以这一版只搬了**不需要动传输层**的那一半（音频播放器），视频那条留到下一轮 ——
+要不要为它引入 HTTPS，得你点头。真要搬，顺序是：先 MSE（不需要证书，浏览器兼容性
+最好，代价是 200~300ms 延迟）→ 再 WebCodecs（要证书，延迟能压到 100ms 以内）。
+
+### 158.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **474 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过；行为桩 14 项全过（含 BYE/GO/SZ） |
+| dex 抽查 | `carlink-audio` / `registerProcessor` / `audioWorklet` 各就位 |
+| `aapt2 dump badging` | `versionCode='171' versionName='0.3.0'` |
+
+真机看点：
+
+1. 刚连上应该**不再黑两秒**：`Backlog full` 那条日志应该消失。
+2. 声音：连续放十几分钟不该越来越滞后；点遮罩开始出声后不该有「一顿一顿」。
+3. 若页面里 `AudioWorklet` 不可用，日志会走老路，声音质量回到上一版 —— 那时告诉我，
+   我改成「MSE 优先」的路线。

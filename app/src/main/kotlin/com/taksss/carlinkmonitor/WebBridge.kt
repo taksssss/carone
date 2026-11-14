@@ -955,14 +955,91 @@ class WebBridge(
   }
 
   // ---------------------------------------------------------------- 音频
-  // PCM 走 WebSocket 的二进制帧。**不用 ScriptProcessor**：它跑在主线程上，
-  // 而这个页面同时还在解 H.264 —— 主线程一忙，回调就迟到，声音就一顿一顿。
-  // 改成「攒一块 → createBufferSource 排到未来某个时刻播」：排好之后由音频线程
-  // 自己走，主线程卡 100ms 也不影响已经排进去的那几块。
-  var actx=null, asr=0;
-  var chunk=new Float32Array(4096), clen=0;
-  var nextAt=0, scheduled=0;
-  var phase=0, step=0, prev=0, havePrev=false;
+  // PCM 走 WebSocket 的二进制帧，播放交给 **AudioWorklet**。
+  //
+  // 以前是「主线程攒 4096 个采样 → 逐点重采样 → createBufferSource 排到未来某刻播」，
+  // 三个毛病全在声音里能听出来：
+  //   1. 逐点换算跑在**主线程**上，而这个页面同时在收画面/解触摸，主线程一卡就裂；
+  //   2. `nextAt` 一旦被主线程拖慢，后面每一块都会排得更晚 —— 延迟只增不减，
+  //      于是「声音越来越滞后于画面」，听起来像回声；
+  //   3. 没有时钟漂移修正：手机和浏览器两边的晶振差几十 ppm，
+  //      跑十分钟就攒出一整块的重放/漏播。
+  //
+  // 现在采样一个字节都不进主线程：整块 ArrayBuffer 直接 transfer 给 AudioWorklet，
+  // 环形缓冲 + 目标水位 80ms（欠载过就加到最多 300ms）+ ±1% 变速消除漂移，
+  // 超过 600ms 直接跳到目标水位（切后台回来不会补放几分钟的旧声音）。
+  // 这套是按 xcertplay（wheelplay）的 WebDisplays 播放器改的。
+  var actx=null, anode=null, legacy=0, asr=0;
+  var chunk=null, clen=0;            // 只有 AudioWorklet 不可用时的老路才用
+  var nextAt=0, phase=0, step=0, prev=0, havePrev=false;
+
+  var PLAYER=[
+    "const MIN_T=0.08,MAX_T=0.30,STEP_T=0.04,LIMIT=0.60;",
+    "registerProcessor('carlink-audio',class extends AudioWorkletProcessor{",
+    "  constructor(){super();this.s=null;this.port.onmessage=e=>this.recv(e.data);}",
+    "  recv(m){",
+    "    if(m.reset){this.s=null;return;}",
+    "    let s=this.s;",
+    "    if(!s||s.rate!==m.rate||s.ch!==m.ch){",
+    "      const cap=Math.ceil(m.rate*LIMIT*2);",
+    "      s={rate:m.rate,ch:m.ch,cap:cap,ring:new Float32Array(cap*m.ch),",
+    "         w:0,r:0,playing:false,target:MIN_T,starvedAt:-1};",
+    "      this.s=s;",
+    "    }",
+    "    const pcm=new Int16Array(m.pcm),frames=(pcm.length/s.ch)|0;",
+    "    for(let i=0;i<frames;i++){",
+    "      const at=((s.w+i)%s.cap)*s.ch;",
+    "      for(let c=0;c<s.ch;c++)s.ring[at+c]=pcm[i*s.ch+c]/32768;",
+    "    }",
+    "    s.w+=frames;",
+    "    if(s.w-s.r>s.rate*LIMIT)s.r=s.w-s.rate*s.target;",
+    "  }",
+    "  process(_,outputs){",
+    "    const out=outputs[0],n=out[0].length,s=this.s;",
+    "    if(!s)return true;",
+    "    let fill=s.w-s.r;",
+    "    if(!s.playing){",
+    "      if(fill<s.rate*s.target)return true;",
+    "      if(s.starvedAt>=0&&currentTime-s.starvedAt<0.5)s.target=Math.min(MAX_T,s.target+STEP_T);",
+    "      s.playing=true;",
+    "    }",
+    "    const err=fill/s.rate-s.target;",
+    "    const speed=1+Math.max(-0.01,Math.min(0.01,err*0.05));",
+    "    const stepS=s.rate/sampleRate*speed,C=s.ch;",
+    "    for(let i=0;i<n;i++){",
+    "      const index=Math.floor(s.r);",
+    "      if(index+1>=s.w){s.playing=false;s.starvedAt=currentTime;break;}",
+    "      const f=s.r-index,p=(index%s.cap)*C,q=((index+1)%s.cap)*C;",
+    "      for(let c=0;c<out.length;c++){",
+    "        const k=Math.min(c,C-1),a=s.ring[p+k];",
+    "        out[c][i]+=a+(s.ring[q+k]-a)*f;",
+    "      }",
+    "      s.r+=stepS;",
+    "    }",
+    "    return true;",
+    "  }",
+    "});"
+  ].join('\n');
+
+  function askSound(){
+    if(ws && ws.readyState===1) ws.send('S'); else pendingSound=1;
+  }
+
+  // 断开/重连时把环形缓冲清掉：留着它，下一次连上会先把上一次的旧声音放出来。
+  function dropAudio(){
+    if(anode){
+      try{ anode.port.postMessage({reset:true}); }catch(e){}
+    }
+    if(legacy){ clen=0; nextAt=0; phase=0; step=0; havePrev=false; }
+  }
+
+  // AudioWorklet 起不来时的退路：还是老的四千采样一块排期。质量差，但总比没声音强。
+  function legacyStart(){
+    legacy=1;
+    chunk=new Float32Array(4096);
+    clen=0;
+    askSound();
+  }
 
   function unlockAudio(){
     if(actx){
@@ -973,24 +1050,32 @@ class WebBridge(
     if(!AC) return;
     try{ actx=new AC(); }catch(e){ return; }
     asr=actx.sampleRate||48000;
-    nextAt=0;
-    if(ws && ws.readyState===1) ws.send('S'); else pendingSound=1;
+    if(actx.state==='suspended' && actx.resume) actx.resume();
+    if(!actx.audioWorklet){ legacyStart(); return; }
+    var url=null;
+    try{
+      url=URL.createObjectURL(new Blob([PLAYER],{type:'text/javascript'}));
+      actx.audioWorklet.addModule(url).then(function(){
+        try{
+          anode=new AudioWorkletNode(actx,'carlink-audio',{numberOfInputs:0,outputChannelCount:[2]});
+          anode.connect(actx.destination);
+        }catch(e){ anode=null; legacyStart(); }
+        try{ URL.revokeObjectURL(url); }catch(e){}
+        if(anode) askSound();
+      },function(){ try{ URL.revokeObjectURL(url); }catch(e){} legacyStart(); });
+    }catch(e){ legacyStart(); }
   }
 
+  // ---- 老路（只在拿不到 AudioWorklet 时用）----
   function schedule(buf){
     var t=nextAt;
-    if(t < actx.currentTime+0.02){
-      // 刚起播 / 欠载过：留 200ms 提前量，让后面几块能接上
-      t = actx.currentTime + 0.2;
-    }
+    if(t < actx.currentTime+0.02) t = actx.currentTime + 0.2;
     var src=actx.createBufferSource();
     src.buffer=buf;
     src.connect(actx.destination);
     try{ src.start(t); }catch(e){ return; }
     nextAt = t + buf.duration;
-    scheduled++;
   }
-
   function flushChunk(){
     if(!actx || clen<=0) return;
     var n=clen;
@@ -999,16 +1084,13 @@ class WebBridge(
     buf.getChannelData(0).set(chunk.subarray(0,n));
     schedule(buf);
   }
-
   function push(x){
     if(!actx) return;
     chunk[clen++]=x;
     if(clen>=chunk.length) flushChunk();
   }
-
   function feed(x){
     if(!asr || asr===rate){ push(x); return; }
-    // 采样率和 AudioContext 不一致（44100 vs 48000）：线性插值重采样
     if(step===0) step=asr/rate;
     if(!havePrev){ prev=x; havePrev=true; return; }
     while(phase<1){ push(prev+(x-prev)*phase); phase+=step; }
@@ -1016,7 +1098,12 @@ class WebBridge(
   }
 
   function onPcm(ab){
-    if(!actx) return;
+    // 正路：整块转交给音频线程，主线程一个采样都不碰
+    if(anode){
+      try{ anode.port.postMessage({rate:rate, ch:ch, pcm:ab}, [ab]); }catch(e){}
+      return;
+    }
+    if(!legacy || !actx) return;
     var i16=new Int16Array(ab), n=(i16.length/ch)|0;
     for(var k=0;k<n;k++){
       var v=0;
@@ -1189,6 +1276,7 @@ class WebBridge(
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上断开。\n到车机上点「重连」重新连接。';
       tip.style.display='block';
+      dropAudio();
       // 告诉服务端「我不占画面了」：否则这一路还挂在 videoClient 上，
       // 另一个浏览器连上来会被 BUSY 挡住，而屏幕上什么提示也没有
       try{ if(ws && ws.readyState===1) ws.send('IDLE'); }catch(ig){}
@@ -1203,6 +1291,7 @@ class WebBridge(
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上退出浏览器模式。';
       tip.style.display='block';
+      dropAudio();
       try{ window.close(); }catch(ign){}
     }
   }
@@ -1218,6 +1307,7 @@ class WebBridge(
     };
     ws.onclose=function(){
       ws=null;
+      dropAudio();
       if(!started){ startMjpeg(); }
       setTimeout(function(){ if(!ws) openWs(); },1500);
     };

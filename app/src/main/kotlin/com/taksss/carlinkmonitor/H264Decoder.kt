@@ -356,6 +356,21 @@ class H264Decoder(private val listener: Listener?) {
             // 而且一定要补上 SPS/PPS：对端只在视频初始化那一帧带参数集，之后每个 IDR
             // 都是裸的 type 5。日志里，带参数集的那一次出画了，裸的全都不吐帧。
             wakeAu = AvcStream.prependParams(au, sps, pps)
+        } else if (needKey) {
+            // **闸门放在入口，不是放在 submit。**
+            //
+            // 放在 submit 的话，等关键帧的那几秒里每一张 P 图都会先进队列 ——
+            // 刚连上时对端会补发一大串，队列（24）一眨眼就满，于是触发「整段丢弃」
+            // 的重同步，白等一个 IDR 周期。现场日志：
+            // ```
+            // 02:26:16.999 First key frame handed to the decoder
+            // 02:26:17.025 Backlog full (24 frames waiting): dropped the rest of this GOP
+            // 02:26:19.109 First key frame handed ... (30 frames dropped before)
+            // ```
+            // 刚连上就黑了 2 秒，肉眼就是「比以前更卡」。这些 P 图本来就不会被喂，
+            // 连队都不该排。
+            noKeySkipped++
+            return
         }
         lock.withLock {
             if (queue.size >= MAX_QUEUE) {
