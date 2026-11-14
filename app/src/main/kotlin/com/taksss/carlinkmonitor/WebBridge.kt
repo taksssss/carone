@@ -274,6 +274,30 @@ class WebBridge(
         longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey)
 
     /**
+     * 让页面把音频环形缓冲清掉，从下一个数据块重新锁相。
+     *
+     * **换采样率时必须做**：对端在切换前后会停发一秒多（日志里 tap 空了 1.5 秒），
+     * 页面那边的环形缓冲会先欠载、再被后来的突发灌一下 —— 于是声音要「卡几秒」才
+     * 回到正常。与其让它带着半截旧数据慢慢追，不如直接清干净从 80ms 水位重新起。
+     *
+     * 只在真的换了格式、或者 tap 断了很久时调；正常播放时调它会「咔」一下。
+     */
+    fun resetPageAudio(why: String) {
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        var n = 0
+        for (w in snapshot) {
+            if (!w.soundOn || w.blocked) {
+                continue
+            }
+            w.sendText("ARESET")
+            n++
+        }
+        if (n > 0) {
+            AppLog.i("WEB", "Asked " + n + " page(s) to reset their audio buffer (" + why + ")")
+        }
+    }
+
+    /**
      * 视频参数集（SPS/PPS）+ 画面尺寸。页面拿它建 fMP4 的 init segment。
      *
      * 只在 SPS 变化时调用；新页面连上来时会自动补发一份（见 `H` 的处理）。
@@ -1157,7 +1181,10 @@ class WebBridge(
   var nextAt=0, phase=0, step=0, prev=0, havePrev=false;
 
   var PLAYER=[
-    "const MIN_T=0.08,MAX_T=0.30,STEP_T=0.04,LIMIT=0.60;",
+    // LIMIT：攒到这么多就认为「落后了」，直接跳到目标水位。换采样率时对端会停发
+    // 一秒多，0.6s 会让它每次切换都跳一次（听感是「咔」一下 + 后面几秒不自然），
+    // 放到 1.5s 就能把这段空档吞掉。
+    "const MIN_T=0.08,MAX_T=0.30,STEP_T=0.04,LIMIT=1.50;",
     "registerProcessor('carlink-audio',class extends AudioWorkletProcessor{",
     "  constructor(){super();this.s=null;this.port.onmessage=e=>this.recv(e.data);}",
     "  recv(m){",
@@ -1473,7 +1500,7 @@ class WebBridge(
     stopMse();
     var src=new MS();
     mse={source:src, buffer:null, ready:false, seq:0, dts:0, lastAt:0,
-         queue:[], bytes:0, keys:[], t0:Date.now()};
+         queue:[], bytes:0, keys:[], fdur:0, t0:Date.now()};
     src.addEventListener('sourceopen', function(){
       if(!mse || mse.source!==src) return;
       var buf=null;
@@ -1504,7 +1531,17 @@ class WebBridge(
     }catch(e){ resetPlayback('起播失败'); }
   }
 
-  // 一帧到了：mse 还没 ready 就排队（排太多就丢掉、等关键帧）
+  // 一帧在时间轴上占多久（毫秒）。**输入是 Date.now() 的毫秒**，别在这里做
+  // 「微秒→90kHz 刻度」的换算（那是 `/10`，一秒会被算成 5ms），见下面 onVideoFrame 里的注释。
+  function frameDurationMs(now, last){
+    if(!last) return 33;
+    var d=now-last;
+    if(!(d>0)) return 5;
+    if(d<5) return 5;
+    if(d>100) return 100;
+    return d;
+  }
+
   function onVideoFrame(b){
     var key=(b[1]&1)===1;
     // init 之前只认关键帧，而且**只有真的收下了才清这个闸**：
@@ -1522,7 +1559,21 @@ class WebBridge(
     }
     if(key) vKeyOnly=0;
     var now=Date.now();
-    var dur=mse.lastAt ? Math.max(5,Math.min(100,Math.round((now-mse.lastAt)/10))) : 33;
+    // 每帧的时长就用「到上一帧的真实间隔」（毫秒，夹在 5..100ms）。
+    //
+    // **这里原来写的是 `(now-lastAt)/10`** —— 那个 /10 是把微秒换算成 90kHz 刻度的
+    // 写法（xcertplay 那边 `arrivalUs` 是微秒），而 `Date.now()` 是毫秒：33ms 的间隔
+    // 被算成 3，再被夹到 5ms。于是时间轴按 5ms/帧 前进，比真实快 6 倍多 ——
+    // 播放头一直跑在数据前面，每片新数据都落在播放头后面，Chrome 只能丢掉/从头解，
+    // 屏幕上是**疯狂花屏**。
+    // 单帧间隔只用来「估」：视频帧是从 WS 队列里成批出来的，到货间隔本身就有抖动。
+    // 直接把 5..100ms 的原始值写进时间轴，会让它忽快忽慢 —— 播放头和真实数据错位，
+    // 表现同样是花屏。所以夹住单帧、再做指数平滑，时间轴才是一条稳的线。
+    var raw=frameDurationMs(now, mse.lastAt);
+    mse.fdur = mse.fdur ? (mse.fdur*0.85 + raw*0.15) : raw;
+    var dur=Math.round(mse.fdur);
+    if(dur<5) dur=5;
+    if(dur>100) dur=100;
     mse.lastAt=now;
     // 记下每个关键帧在时间轴上的位置（秒）：seek 和「删旧缓冲」都只能落在关键帧上，
     // 落在 P 图上就是从一张没有参考的图开始解 —— 屏幕上是花屏，一直到下一个 IDR
@@ -1602,12 +1653,13 @@ class WebBridge(
     var lag=end-vv.currentTime;
     // 落后多了才跳，而且**跳到最近的关键帧**：跳到 P 图上，浏览器要么从头解、
     // 要么直接给你一张花的
+    // 落后到 0.8 秒才跳，**跳到缓冲末端**（不往回跳到 GOP 开头）：MSE 从缓冲里的
+    // 任意位置起播，浏览器自己会回退到它前面那个关键帧解码，而那个关键帧我们没删
+    // （删只删到 currentTime-2 之前的关键帧）。跳到 keyframe 上反而会重放几秒。
     if(vShown && lag>0.8){
-      var to=lastKeyBefore(end-0.15);
-      if(to===null || to<=vv.currentTime) to=Math.max(0,end-0.15);
-      try{ vv.currentTime=to; }catch(e){}
+      try{ vv.currentTime=Math.max(0,end-0.15); }catch(e){}
     }
-    var rate=lag>0.25?1.15:1;
+    var rate=lag>0.3?1.08:1;
     if(vv.playbackRate!==rate){ try{ vv.playbackRate=rate; }catch(e){} }
     if(vv.paused){ vv.play().catch(function(){}); }
     // 缓冲别无限长，但**只删到「当前播放位置之前最近的关键帧」**：
@@ -1647,6 +1699,11 @@ class WebBridge(
       } else {
         startMse();
       }
+    } else if(s==='ARESET'){
+      // 服务端说「音频换格式了 / 断了很久」：把环形缓冲清掉，从下一个数据块重新开始。
+      // 留着旧的那半截，播放头会一直在追一个已经不存在的时间轴 —— 听感就是
+      // 「切换采样率之后卡好几秒」。
+      dropAudio();
     } else if(s==='VRESET'){
       // 服务端那条链路跟不上，整段丢了视频：清掉缓冲，从下一个关键帧重来
       stopMse();

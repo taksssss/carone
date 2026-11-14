@@ -812,9 +812,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 页面那边就是「音频断了零点几秒」。这里把停顿量出来，
                 // 下次「切换 44.1/48 时卡顿」就能对上是哪一段。
                 val nowMs = System.currentTimeMillis()
-                if (lastTapAt != 0L && nowMs - lastTapAt > 300 && tapGaps++ < 5) {
-                    AppLog.w(TAG, "Browser audio: the tap paused for " + (nowMs - lastTapAt)
+                val gap = if (lastTapAt == 0L) 0L else nowMs - lastTapAt
+                if (gap > 300 && tapGaps++ < 5) {
+                    AppLog.w(TAG, "Browser audio: the tap paused for " + gap
                             + "ms (format switch / track rebuild?)")
+                }
+                if (gap > 600) {
+                    // 断了这么久，页面那边肯定已经欠载；清掉残留再从头锁相
+                    w.resetPageAudio("tap was silent for " + gap + "ms")
                 }
                 lastTapAt = nowMs
                 // **统一成 48kHz 双声道再送**。页面那边就不做任何重采样了 ——
@@ -2124,7 +2129,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                             + "), playing with " + a.format() + " for now")
                     return
                 }
-                a.configure(cfg[0], cfg[1], cfg[2])
+                if (a.configure(cfg[0], cfg[1], cfg[2])) {
+                    // 换了采样率：对端会停发一秒多，页面那边的环形缓冲必然欠载。
+                    // 直接让它清空重来，比让播放头去追一个断掉的时间轴干净
+                    // （这就是「切换采样率后卡几秒才恢复」的来路）。
+                    web?.resetPageAudio("audio format -> " + cfg[0] + "Hz "
+                            + cfg[1] + "ch")
+                }
                 return
             }
             if (f.messageId == CarlifeAudio.MSG_PCM) {
