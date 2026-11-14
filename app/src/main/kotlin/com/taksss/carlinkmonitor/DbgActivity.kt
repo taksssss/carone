@@ -1370,6 +1370,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun browserPass(): Boolean = prefs?.browserMode() == true && web != null
 
+    /**
+     * 让拼帧器丢掉半张图、等下一个关键帧重新对齐。
+     *
+     * **浏览器模式下直接不做**：本机没有解码器，页面是按「关键帧 → P 帧」自己起播的，
+     * 拼帧器这边「丢尾巴 + 关闸」只会让页面白等 1~2 秒（日志里那几行
+     * `Dropped a half frame` 就是它，每次 Surface 重建都会来一次）。
+     */
+    private fun resyncFraming() {
+        if (browserPass()) {
+            return
+        }
+        avc?.requestResync()
+    }
+
     /** 上一次推给页面的视频参数集尺寸（变了才重推）。 */
     private var videoCfgW = 0
     private var videoCfgH = 0
@@ -1570,7 +1584,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         AppLog.w(TAG, "Rebuilding SurfaceView: $why")
         stopDecoders()
         avc?.let {
-            it.requestResync()
+            resyncFraming()
             // 换 Surface 是最后一级自救：连旧关键帧也一起扔掉，别让它在下一轮重建时
             // 又把新解码器带进同一个坑。
             it.clearIdr()
@@ -1651,7 +1665,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 接到新引擎的第一帧上 —— 之后帧边界全错，画面永远黑。
         // 走 requestResync（不直接改状态）：喂帧在 VIDEO 读线程上，跨线程改状态会打架。
         avc?.let {
-            it.requestResync()
+            resyncFraming()
             // 换引擎这条路本来就不稳（硬解一建起来就可能哑），再叠上「重放一段可疑的
             // 旧关键帧」就是必黑。这里干脆把旧帧扔掉、只放行新的 IDR —— 多等 1~2 秒，
             // 换的是「一定能出画」。
@@ -1684,7 +1698,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 同上：换引擎必须请求重新对齐，否则半帧会接在新引擎的第一帧上。
         // 这里连旧关键帧一起扔掉 —— media3 就是喂了它之后一帧都不出的。
         avc?.let {
-            it.requestResync()
+            resyncFraming()
             it.clearIdr()
             it.awaitKeyframe()
         }
@@ -1818,7 +1832,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun retryWithFreshKey(why: String) {
         avc?.let {
             it.clearIdr()
-            it.requestResync()
+            resyncFraming()
             it.awaitKeyframe()
         }
         AppLog.w(TAG, "Recovery 1/2: dropping the cached key frame, resyncing, "
@@ -1861,7 +1875,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         stopDecoders()
         useM3 = true
         engBtn?.text = "解码:M3"
-        avc?.requestResync()
+        resyncFraming()
         val h = surfaceView?.holder
         if (surfaceReady && h != null && h.surface.isValid) {
             startDecoder(h, true)
@@ -2434,7 +2448,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 上一次 Surface 销毁时可能把一帧拆在一半，这里必须请求重新对齐
                 // （参数集保留）。注意走 requestResync：真正丢尾巴的动作要发生
                 // 在喂帧线程里，直接改内部状态会和读线程打架。
-                avc?.requestResync()
+                resyncFraming()
                 AppLog.i(TAG, "Surface ready, starting decoder (" + engineName()
                         + ", size " + videoW + "x" + videoH + ")")
                 // 从后台回来：**先看证据再动手**（见 CarlifeAudio.onSurfaceBack）。
@@ -2475,13 +2489,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     // media3 没有「换输出面」这种接口，只能停掉，回来重建
                     AppLog.i(TAG, "Surface destroyed: media3 has to restart")
                     stopDecoders()
-                    avc?.requestResync()
+                    resyncFraming()
                 } else {
                     // 本地解码：就地收尾。试过「不解码器、回来 setOutputSurface 改接」——
                     // 真机上 Surface 一销毁 Codec2 就进了 Released 终态（日志 01:37:45.400），
                     // 改接根本不可能成功，紧接着就是重建风暴 + 永远黑。
                     decoder?.onSurfaceGone()
-                    avc?.requestResync()
+                    resyncFraming()
                 }
             }
         }
@@ -3351,7 +3365,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         stopDecoders()
         avc?.let {
-            it.requestResync()
+            resyncFraming()
             it.clearIdr()
             it.awaitKeyframe()
         }
@@ -3888,7 +3902,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 留一个「挂着解码器但没有输出面」的实例在后台，下一轮起解码时
                 // 就会撞上它（黑屏的另一个来源）。
                 stopDecoders()
-                avc?.requestResync()
+                resyncFraming()
                 videoW = 0
                 videoH = 0
                 videoKnown = false
@@ -7264,7 +7278,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val v = bw.videoStats()
             AppLog.i("WEB", "VIDEO forward: seen " + v[0] + " | sent " + v[1]
                     + " | nobody " + v[2] + " | queue-dropped " + v[3]
-                    + " | key frames " + v[4] + " | config " + v[5])
+                    + " | key frames " + v[4] + " | config " + v[5]
+                    + " | max AU " + v[6] + "B")
             return
         }
         val d = decoder

@@ -247,6 +247,9 @@ class WebBridge(
             return
         }
         videoSeen++
+        if (au.size > videoMaxAu) {
+            videoMaxAu = au.size
+        }
         val w = videoClient
         if (w == null) {
             // 没有页面在占位：帧到了也没人收。这个数一直涨就说明「画面没人要」，
@@ -271,7 +274,8 @@ class WebBridge(
      * 出画面问题时分不清「没送出去」和「送出去解不开」—— 这五个数能一次分清。
      */
     fun videoStats(): LongArray =
-        longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey, videoCfgSent)
+        longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey, videoCfgSent,
+                videoMaxAu.toLong())
 
     /**
      * 让页面把音频环形缓冲清掉，从下一个数据块重新锁相。
@@ -649,8 +653,18 @@ class WebBridge(
                 droppedVideo++
                 return
             }
-            val buf = WebFrames.videoFrame(au, key) ?: return
-            val f = frameOf(OP_BIN, buf, 0, buf.size)
+            // 直接拼成一条完整的 WS 帧（头 + 类型字节 + 关键帧标志 + AU）。
+            //
+            // 以前是先让 WebFrames 拼一个 2+N 的 buf、再让 frameOf 把它整段拷进
+            // 「头+N」的新数组 —— 一张 1080p 大帧要额外拷一次两三百 KB。画面动得
+            // 快的时候帧率和大帧同时上来，这类拷贝是唯一会让我们读得比对方发得慢的
+            // 东西（读慢了对方就会自己丢帧，而它丢一帧 = 我们这边花到下一个 IDR）。
+            val head = wsHead(OP_BIN, 2 + au.size)
+            val f = ByteArray(head.size + 2 + au.size)
+            System.arraycopy(head, 0, f, 0, head.size)
+            f[head.size] = WebFrames.TYPE_VIDEO.toByte()
+            f[head.size + 1] = if (key) 1 else 0
+            System.arraycopy(au, 0, f, head.size + 2, au.size)
             synchronized(qLock) {
                 if (!alive) {
                     return
@@ -844,7 +858,16 @@ class WebBridge(
                     return
                 }
                 // 页面准备好了，要一份配置
-                s == "H2" -> {
+                s.startsWith("H2") -> {
+                    // 页面带的构建戳必须和本 APK 一致：浏览器里那个标签页跑的是打开时
+                    // 那份脚本，覆盖安装不会让它重载 —— 而页面协议每次都在动。
+                    val pageBuild = s.substring(2).trim()
+                    if (pageBuild != Ver.STAMP) {
+                        AppLog.w("WEB", "Page build \"" + pageBuild + "\" != app build \""
+                                + Ver.STAMP + "\", asking it to reload")
+                        sendText("GO")
+                        return
+                    }
                     val other = videoClient
                     if (other != null && other !== this) {
                         AppLog.w("WEB", "Rejecting a second browser: one is already playing")
@@ -935,19 +958,22 @@ class WebBridge(
         }
     }
 
+    /** WS 帧头（服务端帧不加掩码）。视频那条大帧路径也用它，省一次整帧拷贝。 */
+    private fun wsHead(op: Int, len: Int): ByteArray = when {
+        len < 126 -> byteArrayOf((0x80 or op).toByte(), len.toByte())
+        len < 65536 -> byteArrayOf(
+            (0x80 or op).toByte(), 126,
+            (len shr 8).toByte(), len.toByte()
+        )
+        else -> byteArrayOf(
+            (0x80 or op).toByte(), 127,
+            0, 0, 0, 0,
+            (len ushr 24).toByte(), (len shr 16).toByte(), (len shr 8).toByte(), len.toByte()
+        )
+    }
+
     private fun frameOf(op: Int, data: ByteArray, off: Int, len: Int): ByteArray {
-        val head: ByteArray = when {
-            len < 126 -> byteArrayOf((0x80 or op).toByte(), len.toByte())
-            len < 65536 -> byteArrayOf(
-                (0x80 or op).toByte(), 126,
-                (len shr 8).toByte(), len.toByte()
-            )
-            else -> byteArrayOf(
-                (0x80 or op).toByte(), 127,
-                0, 0, 0, 0,
-                (len ushr 24).toByte(), (len shr 16).toByte(), (len shr 8).toByte(), len.toByte()
-            )
-        }
+        val head = wsHead(op, len)
         val f = ByteArray(head.size + len)
         System.arraycopy(head, 0, f, 0, head.size)
         System.arraycopy(data, off, f, head.size, len)
@@ -981,6 +1007,15 @@ class WebBridge(
     private var videoCfgSent = 0L
 
     /**
+     * 见过的最大一个 AU（字节）。
+     *
+     * 「画面动得快就花」最可疑的就是大帧：它决定单条 WS 消息有多大。
+     * 和页面的 `T` 行（stall / buf 分段）一对，就能看出是不是大帧把链路顶住了。
+     */
+    @Volatile
+    private var videoMaxAu = 0
+
+    /**
      * 最近一次的「视频参数集 + 尺寸」帧（带类型字节的那个 ByteArray）。
      *
      * 新页面可能在 SPS 早就解析完之后才连上来，那时 [pushVideoConfig] 不会再被调用；
@@ -1007,9 +1042,9 @@ class WebBridge(
         private const val MAX_AUDIO_BACKLOG = 12
 
         /** 视频队列的预算：3MB ≈ 3 秒 1080p。超了就整段丢、等关键帧。 */
-        private const val MAX_VIDEO_BYTES = 3 * 1024 * 1024
+        private const val MAX_VIDEO_BYTES = 6 * 1024 * 1024
 
-        private const val MAX_VIDEO_FRAMES = 180
+        private const val MAX_VIDEO_FRAMES = 300
 
         /** 二进制帧的类型字节（定义见 [WebFrames]）。 */
         private const val TYPE_AUDIO: Byte = WebFrames.TYPE_AUDIO.toByte()
@@ -1831,7 +1866,10 @@ class WebBridge(
     ws.binaryType='arraybuffer';
     // `H2`：这一版页面的握手。服务端见到裸 `H` 就知道对面是旧页面（老版本只发 H），
     // 会回一条 GO 让它整页重载 —— 升级 App 之后浏览器里那个标签页就是这么自愈的。
-    ws.onopen=function(){ started=1; ws.send('H2'); };
+    // 握手带上**页面自己的构建戳**（编译时写死）。服务端拿它和 App 的构建戳比 ——
+    // 不一致就说明这个标签页跑的是更新前那份脚本（覆盖安装不会让页面重载），
+    // 回一条 GO 让它整页重来。靠「页面发不发 RTC/MJ」猜版本太脆，第 162 章栽过一次。
+    ws.onopen=function(){ started=1; ws.send('H2 ${Ver.STAMP}'); };
     ws.onmessage=function(e){
       if(typeof e.data==='string'){ onText(e.data); return; }
       // 二进制帧第一个字节是类型：0 = PCM，1 = 视频参数集，2 = 视频帧

@@ -16020,3 +16020,103 @@ JSON 里另外加了 `config N`（参数集推了几次）：它必须跟着关�
    因为浏览器模式下根本不建轨）；页面听到的只是那 1.5 秒的对端停顿。
 2. 日志里每 2 秒一行 `Page video:` —— 花屏时看 `buf` 的分段数和 `d=` 的丢帧数，
    这两个数能一次分清「我们造的花」还是「解码器/对端的花」。
+
+---
+
+## 第 165 章 页面一直是旧的 —— 握手带上构建戳
+
+### 165.1 上一章的视频改动根本没跑过
+
+这一版日志里**一行 `Page video:` 都没有**。那行是上一章刚加的自检，每 2 秒一条 ——
+它不在，只有一个解释：**浏览器里跑的不是这一版的页面**。
+
+再对一下时间线就更清楚了：`info.txt` 写着 build `05:28`（= 上一版），而上一版对
+画面的三处收紧（恒 1.0x、seek 门槛 2.0s、删缓冲只在播放超过 20 秒时）全在**页面脚本**里。
+也就是说，用户看到的「花屏概率低了」完全是音频那条改动带来的，
+**画面那三处一次都没生效**。
+
+这不是第一次栽在这上面（第 160 章、第 162 章各一次）。前两次靠「页面发不发
+`RTC`/`MJ`」「发不发 `H`」来猜，都只能覆盖一部分旧页面。
+
+### 165.2 这次改成对版本号
+
+页面脚本里写死自己的构建戳（编译期插值），握手时带上来：
+
+```js
+ws.onopen=function(){ started=1; ws.send('H2 ${Ver.STAMP}'); };
+```
+
+服务端拿它和本 APK 的 `Ver.STAMP` 比，不一致就回 `GO`（页面收到 `GO` 就是
+`location.reload()`）：
+
+```kotlin
+s.startsWith("H2") -> {
+    val pageBuild = s.substring(2).trim()
+    if (pageBuild != Ver.STAMP) {
+        AppLog.w("WEB", "Page build \"…\" != app build \"…\", asking it to reload")
+        sendText("GO")
+        return
+    }
+```
+
+从此**每次覆盖安装，浏览器里的页面都会自己重载一次**，日志里也留下了证据。
+这类「代码改了、跑的还是旧脚本」的问题不会再出现。
+
+### 165.3 顺手清掉「每次 Surface 重建都重同步一次拼帧器」
+
+日志开头有三行：
+
+```
+05:39:23.811 I/AVC: Dropped a half frame, resyncing at the next key frame
+05:39:25.003 I/AVC: Dropped a half frame, resyncing at the next key frame
+05:39:26.456 I/AVC: Dropped a half frame, resyncing at the next key frame
+     → 之后 Key frame arrived (dropped 28 / 38 frames meanwhile)
+```
+
+`requestResync()` 挂在「Surface ready」「重建 SurfaceView」「切引擎」「停链路」这些
+路径上 —— 全部是**本机解码器**的顾虑。浏览器模式下本机根本没有解码器，页面是按
+「关键帧 → P 帧」自己起播的；在这里丢半张图 + 关闸，只会让页面白等 1~2 秒
+（实测丢掉 28~38 帧）。
+
+现在统一走 `resyncFraming()`：浏览器模式直接 return。
+
+### 165.4 大帧少拷一次
+
+`sendVideo` 原来是「`WebFrames` 拼 2+N → `frameOf` 再整段拷进 头+N」，
+一张 1080p 大帧要白拷两三百 KB。画面动得快的时候帧率和大帧同时上来，这类拷贝是
+唯一可能让我们**读得比对方发得慢**的东西 —— 而读慢了对方就会自己丢帧，
+它丢一帧 = 我们这边花到下一个 IDR。
+
+现在直接拼成一条完整 WS 帧（头 + 类型字节 + 关键帧标志 + AU），一次分配。
+视频队列预算也放宽到 6MB / 300 帧（大动作时一帧能到几百 KB）。
+
+### 165.5 时间线证据（对端行为）
+
+```
+05:39:24.549  seen 27   sent 27   queue-dropped 0  key frames 1
+05:39:39.565  seen 639  sent 639  queue-dropped 0  key frames 12
+05:39:54.593  seen 1135 sent 1135 queue-dropped 0  key frames 21
+```
+
+`seen == sent`，一帧没丢；15 秒 500~600 帧（33~40fps）；IDR 间隔 1~4.4 秒。
+**发送侧是干净的** —— 所以花屏如果还在，只可能出在页面（解码/时间轴）或对端编码。
+下一份日志里的 `Page video:` 那行（`stall` / `d=总/丢` / `buf` 分段数）就能分开。
+
+### 165.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 54 kt → **146 classes**，OK |
+| `build-test.sh` | **489 通过 / 0 失败** |
+| fMP4 / 时间轴测试 | **26 通过 / 0 失败** |
+| 页面行为桩 | **16 项全过**（握手断言改为「带构建戳」） |
+| dex 抽查 | `H2 2026-11-15 …`（插值生效）/ `!= app build` / `max AU ` 各就位 |
+| `aapt2 dump badging` | `versionCode='179' versionName='0.3.0'` |
+
+真机看点：
+
+1. 升级后第一次打开浏览器页面，日志里应当出现一次
+   `Page build "…" != app build "…", asking it to reload` —— 那是它自己在换代。
+2. 之后每 2 秒应当有一行 `Page video:`。**这一行出现，才说明页面真的换上了。**
+3. 画面动得快时若还花，看那行里的 `buf=a-b/n`：`n>1` = 时间轴有洞；
+   `d=总/丢` 的丢弃数在涨 = 车机浏览器解码器跟不上。
