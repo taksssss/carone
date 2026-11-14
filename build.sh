@@ -56,8 +56,8 @@ VMINOR=3
 #
 # 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
 # 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
-VBASE=179
-VCODE=179
+VBASE=180
+VCODE=180
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 

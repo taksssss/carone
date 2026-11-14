@@ -814,11 +814,14 @@ class WebBridge(
                             + "RTC/MJPEG); asking it to reload")
                     sendText("GO")
                 }
-                // 页面自检：`T ready=1 ap=.. stall=.. seek=.. quota=.. reset=.. q=.. vw=.. t=.. buf=a-b/n`
+                // 页面自检：`P ready=1 ap=.. stall=.. seek=.. quota=.. reset=.. q=.. vw=.. t=.. buf=a-b/n`
                 //
                 // 画面出问题时最难分辨的是「数据没送出去」「送出去了页面没解」
                 // 「解了但播放器在停」——这几个数一次分开。
-                s.startsWith("T ") -> {
+                //
+                // **前缀是 `P` 不是 `T`**：`T ` 是触摸协议，撞上去会被当成坐标解析，
+                // 解析失败静默 return —— 之前那两轮日志就是这么白丢的。
+                s.startsWith("P ") -> {
                     if (pageStatLogs++ < 400) {
                         AppLog.i("WEB", "Page video: " + s.substring(2))
                     }
@@ -889,6 +892,17 @@ class WebBridge(
                     val cfg = videoConfig
                     if (cfg != null) {
                         sendBinary(cfg, 0, cfg.size)
+                    }
+                }
+                // 认不出的文本：**前 20 条打进日志**。
+                //
+                // 页面的指令都是「一个前缀 + 参数」，撞车（比如曾经的 `T`）或拼错
+                // 从外面完全看不出来 —— 服务端只是安静地不认。留这一行，下次五分钟
+                // 就能发现。
+                else -> {
+                    if (unknownTexts++ < 20) {
+                        AppLog.w("WEB", "Unrecognised message from the page: "
+                                + s.take(60).replace('\n', ' '))
                     }
                 }
             }
@@ -989,6 +1003,9 @@ class WebBridge(
 
     /** 页面自检行的日志次数上限（每 2 秒一条，一场看半小时就够）。 */
     private var pageStatLogs = 0
+
+    /** 认不出的页面消息计数（见 `onText` 的 `else`）。 */
+    private var unknownTexts = 0
 
     @Volatile
     private var videoSeen = 0L
@@ -1746,12 +1763,19 @@ class WebBridge(
     // 缓冲超过 20 秒才裁（live 只留最近 10 秒）
     if(vv.currentTime>20){ evictOld(10); }
     if(!vShown && end>0){ vShown=1; tip.style.display='none'; setTimeout(checkAspect,300); }
+    // 顺带报一次自检：**跟着「有数据」走**，不依赖定时器。个别车机 WebView 会把
+    // 后台页面的 setInterval 压到一分钟一次，那几次日志就白丢了。
+    if(!statAt || Date.now()-statAt>2000){ statAt=Date.now(); reportStat(); }
   }
 
   // ---------------------------------------------------------------- 页面自检
   // 每 2 秒把这些数报给服务端（它写进日志）：视频到底卡在哪一环，看这几个数就够。
+  //
+  // **前缀必须是 `P `，不能是 `T `** —— `T` 是触摸协议（`T <action> <x> <y>`），
+  // 撞上去之后服务端会把它当触摸去 `toIntOrNull()`，失败就 return，日志里什么都没有
+  // （第 166 章就是这样白丢了两轮日志）。
   // ap=追加次数 stall=播放器等数据 seek=我们跳了几次 quota=缓冲满 reset=重建 MSE
-  var stat={ap:0,stall:0,seek:0,quota:0,reset:0};
+  var stat={ap:0,stall:0,seek:0,quota:0,reset:0}, statAt=0;
   vv.addEventListener('waiting',function(){ stat.stall++; },false);
   function reportStat(){
     if(!ws || ws.readyState!==1) return;
@@ -1766,7 +1790,7 @@ class WebBridge(
       }
     }catch(e){}
     try{
-      ws.send('T ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
+      ws.send('P ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
         +' seek='+stat.seek+' quota='+stat.quota+' reset='+stat.reset
         +' q='+(mse?mse.queue.length:0)+' vw='+(vv.videoWidth||0)
         +' t='+(vv.currentTime||0).toFixed(2)+' d='+tf+'/'+df+' buf='+r);

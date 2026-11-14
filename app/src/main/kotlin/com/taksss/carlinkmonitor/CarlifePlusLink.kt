@@ -1595,6 +1595,14 @@ class CarlifePlusLink {
             val s = Socket()
             s.tcpNoDelay = true
             s.keepAlive = true
+            // **VIDEO 通道要预留足够大的接收缓冲。**
+            //
+            // 一路 1080p 的画面在快速变化时能跑到 40fps / 十几 Mbps，而我们对每一帧
+            // 还要做拼帧、拼 WS 帧、入队。只要这个读线程偶发地被拖慢几十毫秒，
+            // 内核缓冲一满，对端的 write() 就会阻塞 —— 而它对「写不出去」的处理是
+            // **丢掉这一帧继续跑**（实时优先）。它丢一帧，我们这边就花到下一个 IDR。
+            // 缓冲给足，这些抖动就被内核吃掉了，对端根本感觉不到。
+            s.receiveBufferSize = if (ch == CarlifeChannel.VIDEO) VIDEO_RCVBUF else DEFAULT_RCVBUF
             s.connect(InetSocketAddress(host, ch.port), connectTimeoutMs)
             adopt(ch, s, "connected")
             return true
@@ -2376,6 +2384,11 @@ class CarlifePlusLink {
 
         /** `CarlifeStatisticsInfo.versionCode` —— 只进统计，手机端不据此判定。 */
         const val RECEIVER_VERSION_CODE = 1
+
+        /** 视频通道的接收缓冲（内核侧）。见 [connect] 里那段注释。 */
+        private const val VIDEO_RCVBUF = 4 * 1024 * 1024
+
+        private const val DEFAULT_RCVBUF = 512 * 1024
 
         private const val RX_VERSION = 0x10002
         private const val RX_MD_INFO = 0x10004
