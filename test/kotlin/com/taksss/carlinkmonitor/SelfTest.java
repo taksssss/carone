@@ -143,6 +143,9 @@ public final class SelfTest {
         System.out.println("[29] 手动连接连谁：另一台设备优先，一台都没有就连本机自己");
         testPeerPick();
 
+        System.out.println("[30] 浏览器地址：类型按 framework/接口名判，Wi-Fi 排在热点前面");
+        testLanAddresses();
+
         System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
         if (fail > 0) {
             System.exit(1);
@@ -2449,6 +2452,50 @@ public final class SelfTest {
         check("空字符串不算命中", PeerPick.choose(false, blank) == null);
         check("空字符串不算命中（本机开着时退回本机）",
                 PeerPick.SELF.equals(PeerPick.choose(true, blank)));
+    }
+
+    // ------------------------------------------------------------ 浏览器地址
+
+    /**
+     * 地址判据（对齐 wheelplay）：framework transport 是权威，接口名只补它不报的那几类。
+     *
+     * <p>这几条钉住的是「给了一个车机连不上的地址」那类现场问题：热点当 Wi-Fi 报、
+     * VPN 排到第一、公网/链路本地地址混进候选、同一块网卡出现两次。
+     */
+    private static void testLanAddresses() {
+        check("wlan0 没有 transport 也是 Wi-Fi",
+                LanAddresses.classify("wlan0", null) == LanAddresses.Kind.WIFI);
+        check("ap0 是热点", LanAddresses.classify("ap0", null) == LanAddresses.Kind.HOTSPOT);
+        check("swlan0 是热点",
+                LanAddresses.classify("swlan0", null) == LanAddresses.Kind.HOTSPOT);
+        check("rndis0 是 USB 共享",
+                LanAddresses.classify("rndis0", null) == LanAddresses.Kind.USB);
+        check("p2p0 是 Wi-Fi 直连",
+                LanAddresses.classify("p2p0", null) == LanAddresses.Kind.P2P);
+        check("tun0 是 VPN", LanAddresses.classify("tun0", null) == LanAddresses.Kind.VPN);
+        check("rmnet_data0 是移动网络",
+                LanAddresses.classify("rmnet_data0", null) == LanAddresses.Kind.CELLULAR);
+        check("eth0 是网线", LanAddresses.classify("eth0", null) == LanAddresses.Kind.ETHERNET);
+        check("framework 说是 Wi-Fi，就算接口名叫 ap0 也按 Wi-Fi",
+                LanAddresses.classify("ap0", LanAddresses.Kind.WIFI) == LanAddresses.Kind.WIFI);
+        check("VPN 的 transport 压过接口名",
+                LanAddresses.classify("wlan0", LanAddresses.Kind.VPN) == LanAddresses.Kind.VPN);
+
+        List<LanAddresses.Entry> list = new ArrayList<LanAddresses.Entry>();
+        list.add(new LanAddresses.Entry("ap0", "192.168.43.1", LanAddresses.Kind.HOTSPOT, false));
+        list.add(new LanAddresses.Entry("wlan0", "192.168.31.23", LanAddresses.Kind.WIFI, true));
+        list.add(new LanAddresses.Entry("tun0", "10.8.0.2", LanAddresses.Kind.VPN, false));
+        list.add(new LanAddresses.Entry("wlan0", "192.168.31.23", LanAddresses.Kind.WIFI, true));
+        List<LanAddresses.Entry> ranked = LanAddresses.rank(list);
+        check("去重：同一块网卡同一个地址只留一条", ranked.size() == 3);
+        check("Wi-Fi 排在热点前面（与 wheelplay 一致）",
+                "wlan0".equals(ranked.get(0).getIface()));
+        check("热点排在 VPN 前面", "ap0".equals(ranked.get(1).getIface()));
+        check("VPN 垫底", "tun0".equals(ranked.get(2).getIface()));
+        check("展示用的来源带类型和接口名",
+                "Wi-Fi · wlan0".equals(ranked.get(0).getSource()));
+        check("回环兜底就是 127.0.0.1",
+                "127.0.0.1".equals(LanAddresses.loopbackOnly().getAddress()));
     }
 
     private static void check(String name, boolean ok) {        if (ok) {

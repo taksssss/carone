@@ -266,18 +266,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var browserStatText: TextView? = null
 
     /**
-     * 浏览器页面报来的视口尺寸（CSS 像素），`0,0` = 没报过。
+     * 浏览器页面报来的视口尺寸（**CSS 像素 = dp**），`0,0` = 没报过。
      *
-     * **浏览器模式下「车机屏幕」就是这个视口。** 画面是手机的镜像，手机屏幕比例和
-     * 浏览器窗口比例几乎不可能一样；按车机屏幕原尺寸去谈编码，画面就只能按 contain
-     * 铺，四周留黑边（车机大屏上能吃掉三分之一）。所以编码尺寸跟着视口走：
-     * [encodeScreenSize] 优先返回它，`syncEncodeSize()` / 首页那一行 / 触摸映射
-     * 全都自动一致（它们本来就都问同一个函数）。
-     *
-     * 只影响**下一次**握手（0x18007 不补发），所以用户点「按屏幕比例重设」时
-     * 才会走一次 [reconnect]。
+     * 它只提供**比例**，绝不参与编码尺寸的绝对长度 —— 车机屏物理 1272×2772，
+     * 页面报出来是 363×792，直接当成 `0x18007` 的值就会写出 `requested 362x624`
+     * 这种 dp 数字（现场日志里出现过，手机端只能退回它自己的档位）。
      */
-    private var browserAspect = intArrayOf(0, 0)
+    private var browserViewport = intArrayOf(0, 0)
 
     /**
      * SurfaceView 的回调。
@@ -787,15 +782,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // `syncBrowserMode()` 在启动时跑得比这里早，那时 `audio` 还是 null，
         // `audio?.setMuted(...)` 就静默没生效 —— 现场表现就是「浏览器模式开着，
         // 手机喇叭照样响」，日志里连一句 `Local output muted` 都没有。
-        //
-        // 但**不能**直接按「浏览器模式开 = 静音」落：本机打开的页面根本不出声，
-        // 那样就成了「一点声音都没有」。判据交给 [syncLocalAudioMute]。
         syncLocalAudioMute()
         au.tap = { b, off, len ->
+            // 浏览器模式下声音**全给浏览器**（车机那一路已静音，见 [syncLocalAudioMute]）。
+            // 本机打开网页也一样：同一份 PCM 只有一个播放器在放，才不会有回声
             val w = web
-            // 只往**远端**页面送：本机打开的页面不出声（同一对喇叭会播两遍，
-            // 听起来是循环回声），连计数也不该加 —— 否则日志里「送了 XX KB」是假的
-            if (prefs?.browserMode() == true && w != null && w.remoteClients() > 0) {
+            if (prefs?.browserMode() == true && w != null) {
                 w.pushAudio(b, off, len)
                 pageAudioBytes += len.toLong()
             }
@@ -3976,23 +3968,49 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * 用本机在局域网里的地址（不是 127.0.0.1）：浏览器跑在另一台设备上，
      * 回环地址对它没有意义。手动模式下本机就是车机侧，所以这个地址正是车机该访问的。
-     */
-    /**
-     * 车机浏览器该访问的主机部分。
      *
-     * 三种形态地址不一样，给错就打不开：
-     * ```
-     *   单机（车联也在这台手机上）→ 127.0.0.1
-     *   开着热点（车机连我们的热点）→ AP 那块地址，如 192.168.43.1
-     *   同一个局域网           → 本机 wlan 地址，如 192.168.1.23
-     * ```
-     * 判据顺序不能反：热点开着时 wlan 往往还连着上级路由，两个地址都在，
-     * 先取局域网地址就会给错。
+     * **排序交给 [LanAddresses]**（判据与 wheelplay 一致：framework transport 优先、
+     * 接口名兜底，只留私有地址）。这里只做「一块网卡都没有」的兜底。
      */
-    private fun browserHost(): String {
-        val first = browserHosts().firstOrNull() ?: return "127.0.0.1"
-        val i = first.indexOf('\u0000')
-        return if (i < 0) first else first.substring(0, i)
+    private fun browserEntries(): List<LanAddresses.Entry> = LanAddresses.discover(this)
+
+    private fun browserHost(): String = browserEntries().firstOrNull()?.address ?: "127.0.0.1"
+
+    /** 车机浏览器要打开的地址（首选那个）。 */
+    private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
+
+    /**
+     * 浮层上显示的那**一条**地址。
+     *
+     * 以前把三四个地址全列出来（热点 / 局域网 / 本机），用户要在车机上照着敲，
+     * 多一行就多一次选错的机会；而且状态卡被撑得很高。默认只给排在第一的那个，
+     * 想看全部点一下地址（[showBrowserAddresses]）。
+     */
+    private fun browserUrls(): String {
+        val e = browserEntries().firstOrNull()
+        val host = e?.address ?: "127.0.0.1"
+        val src = e?.source ?: "本机"
+        return "http://" + host + ":" + browserPort() + "（" + src + "）"
+    }
+
+    /** 点地址看全部候选 —— 默认那条不通时（换了网、热点刚开）用得上。 */
+    private fun showBrowserAddresses() {
+        val all = ArrayList<LanAddresses.Entry>(browserEntries())
+        if (all.isEmpty()) {
+            all.add(LanAddresses.loopbackOnly())
+        }
+        val sb = StringBuilder()
+        for (e in all) {
+            if (sb.isNotEmpty()) {
+                sb.append("\n")
+            }
+            sb.append("http://").append(e.address).append(":").append(browserPort())
+                .append("（").append(e.source).append("）")
+        }
+        AppLog.i("WEB", "Browser addresses: "
+                + all.joinToString(" / ") { it.address + " " + it.source })
+        alert("访问地址\n\n" + sb + "\n\n车机浏览器要能访问本机的私有网段地址；"
+                + "第一条是当前最可能通的那一个。")
     }
 
     /**
@@ -4012,71 +4030,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 热点优先：热点开着时往往同时还连着上级路由，两个地址都在，而车机只可能
      * 走热点那一侧。
      */
-    private fun browserHosts(): List<String> {
-        val out = ArrayList<String>(3)
-        val ap = LanPeers.hotspotV4()?.hostAddress
-        if (!ap.isNullOrEmpty()) {
-            out.add(ap + "\u0000" + "热点")
-        }
-        for (a in LanPeers.localV4()) {
-            if (a.isLoopbackAddress) {
-                continue
-            }
-            val host = a.hostAddress
-            if (!host.isNullOrEmpty() && !out.any { it.startsWith(host + "\u0000") }) {
-                out.add(host + "\u0000" + sourceOf(host))
-            }
-        }
-        if (out.isEmpty()) {
-            out.add("127.0.0.1\u0000" + "本机")
-        }
-        return out
-    }
-
-    /**
-     * 这个地址是「哪种网络」——用户要在车机上照着敲，得知道该选哪一条。
-     *
-     * 判据按网段走而不是按接口名：接口名各家 ROM 叫法不同（wlan0 / ap0 / swlan0…），
-     * 而网段是事实。常见软 AP 段：192.168.43.x（AOSP）、192.168.42.x、
-     * 172.20.10.x（iOS 热点）、192.168.137.x（Windows）。
-     */
-    private fun sourceOf(host: String): String = when {
-        host.startsWith("192.168.43.") || host.startsWith("192.168.42.")
-                || host.startsWith("172.20.10.") || host.startsWith("192.168.137.") -> "热点"
-        host.startsWith("10.") -> "局域网(10.x)"
-        host.startsWith("192.168.") -> "局域网"
-        host.startsWith("172.") -> "局域网(172.x)"
-        else -> "本机网卡"
-    }
-
-    /** `ip 来源` → 展示用的 `http://ip:port（来源）`。 */
-    private fun urlOf(entry: String): String {
-        val i = entry.indexOf('\u0000')
-        val host = if (i < 0) entry else entry.substring(0, i)
-        val src = if (i < 0) "" else entry.substring(i + 1)
-        val url = "http://" + host + ":" + browserPort()
-        return if (src.isEmpty()) url else url + "（" + src + "）"
-    }
-
-    /** 车机浏览器要打开的地址（首选那个）。 */
-    private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
-
-    /** 要展示给用户的地址列表：网卡不止一块时，让用户照着能连通的那条试。 */
-    private fun browserUrls(): String {
-        val hosts = browserHosts()
-        if (hosts.isEmpty()) {
-            return "http://127.0.0.1:" + browserPort()
-        }
-        val sb = StringBuilder()
-        for ((i, h) in hosts.withIndex()) {
-            if (i > 0) {
-                sb.append("\n")
-            }
-            sb.append(urlOf(h))
-        }
-        return sb.toString()
-    }
-
     private fun browserPort(): Int = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
 
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
@@ -4110,16 +4063,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun syncBrowserMode() {
         val want = prefs?.browserMode() == true
         if (!want) {
-            // 视口比例只属于浏览器模式：退出时要还给真实屏幕。不还的话，
-            // 之后投屏画面仍按浏览器那个比例去谈编码（竖着开过一次就永远竖着）
-            val hadAspect = browserAspect[0] > 0
-            browserAspect = intArrayOf(0, 0)
+            // 视口尺寸只属于浏览器模式：退出时清掉，免得状态卡上还留着上一次的比例
+            val hadViewport = browserViewport[0] > 0
+            browserViewport = intArrayOf(0, 0)
             stopBrowser()
             hideBrowserOverlay()
-            if (hadAspect) {
-                syncEncodeSize()
+            if (hadViewport) {
+                updateBrowserStat()
             }
-            // 退出浏览器模式：车机这一路必须恢复出声（它可能正为某个页面静音着）
+            // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着）
             syncLocalAudioMute()
             return
         }
@@ -4131,18 +4083,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 车机这一路（AudioTrack）该不该静音。
      *
-     * 判据只有一个：**有没有远端页面在放声音**。
-     *
-     * ```
-     * 有远端页面   → 静音车机。两边同时放同一份 PCM，差几十毫秒，听起来是回声
-     * 只有本机页面 → 不静音。本机页面根本不放声音（见 WebBridge.pushAudio），
-     *               静音了就是「浏览器模式开着、一点声音都没有」
-     * 没人在看     → 不静音（至少保留本机的声音，用户切回投屏页时是正常的）
-     * ```
-     *
-     * 以前写成「浏览器模式一开就静音」，那是按「页面上一定会出声」假设的；
-     * 本机打开网页那一路打破了这个假设 —— 用户报的「本地打开网页，声音混进车联
-     * 又从网页出来、循环播放」就是它。
+     * **浏览器模式下永远静音**：声音只走浏览器（页面 Web Audio）。以前试过「谁在放
+     * 就谁出声」的分工（按页面来源判断），结果是两头都不出声、或者两头都出声轮着来 ——
+     * 用户要的很直接：浏览器模式，车联小屏不出声。
      *
      * 静音**不拆轨**：拆掉就没有解码、没有混音，也就没东西可送出去了。
      * `setMuted` 自己会判断「没变就不动」，所以每秒调一次也不会刷日志。
@@ -4150,9 +4093,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun syncLocalAudioMute() {
         val p = prefs ?: return
         val au = audio ?: return
-        // 「本机音频」是用户显式要的：两处一起响，不拦
-        val want = p.browserMode() && p.localAudio() != true && (web?.remoteClients() ?: 0) > 0
-        au.setMuted(want)
+        // 「本机音频」是调试开关（默认关）：打开就两处一起响，用来验证音频链路
+        au.setMuted(p.browserMode() && p.localAudio() != true)
     }
 
     private fun startBrowser() {
@@ -4213,12 +4155,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     ui.post { browserFallbackToMjpeg() }
                 }
 
-                override fun onViewport(w: Int, h: Int, refit: Boolean) {
-                    ui.post { applyBrowserViewport(w, h, refit) }
-                }
-
-                override fun onBrowserAudioChanged() {
-                    ui.post { syncLocalAudioMute() }
+                override fun onViewport(w: Int, h: Int, refit: Boolean): String {
+                    // 纯计算，跑在 WS 线程上没问题（只读 prefs 和 EncodeSize）；
+                    // 要重连的那条路径必须回 UI 线程（见 applyBrowserViewport）
+                    val sug = applyBrowserViewport(w, h, refit)
+                    return "SUG " + sug[0] + " " + sug[1]
                 }
 
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
@@ -4262,63 +4203,89 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 浏览器页面报来视口尺寸，或者用户点了「按屏幕比例重设」。
+     * 按浏览器视口比例算出「建议的编码尺寸」。
      *
-     * **为什么编码尺寸要跟着浏览器视口走**：浏览器模式下画面是手机的镜像，铺在
-     * 浏览器窗口里。手机屏幕比例（比如 20:9）和车机浏览器窗口（16:9 或者更方）
-     * 几乎不可能一样，按车机屏幕原尺寸去谈编码，画面就只能按 contain 铺 ——
-     * 车机那块大屏上黑边能吃掉三分之一，看着像「画面很小」。
+     * ```
+     * 长度  长边一律 1920（= 「缩放分辨率」那一档，也是唯一不会把车机拖垮的量级）
+     * 比例  短边 = 1920 × 视口短边 / 视口长边
+     * 方向  **跟「屏幕方向」设置走**，不看视口方向 ——
+     *       设置横屏就给横的、设置竖屏就给竖的，浏览器里的横竖屏才和手机端一致
+     * ```
      *
-     * @param refit `false` = 常态上报，改的是**下一次**协商用的尺寸（页面 resize、
-     *              收起地址栏都会报，比例没怎么变就直接返回）；
-     *              `true` = 用户按了「按屏幕比例重设」，要**真的重连**才生效 ——
-     *              `0x18007` 不补发（见 [CarlifePlusLink.setCarScreen]），
-     *              不重连的话这一趟就只是把数字记下来了。
+     * 视口给的是 CSS 像素（dp），只能取比例：车机屏 1272×2772 物理像素对应
+     * 363×792 dp，直接当尺寸用就会得到 `362x624` 这种数字。
      */
-    private fun applyBrowserViewport(w: Int, h: Int, refit: Boolean) {
-        if (w <= 0 || h <= 0) {
-            return
+    private fun browserSuggestSize(vw: Int, vh: Int): IntArray {
+        val long = EncodeSize.SCALE_LONG_EDGE
+        if (vw <= 0 || vh <= 0) {
+            return intArrayOf(0, 0)
         }
+        val portrait = prefs?.orientation() == Prefs.ORIENT_PORTRAIT
+        val ratio = if (portrait) {
+            vw.toDouble() / vh
+        } else {
+            vh.toDouble() / vw
+        }
+        // 极端比例（超宽 / 超窄）夹一下：短边小于 320 的画面在车机上什么都看不清
+        val short = (long * ratio).toInt().coerceIn(EncodeSize.MIN_W, long)
+        return if (portrait) EncodeSize.fit(short, long) else EncodeSize.fit(long, short)
+    }
+
+    /**
+     * 页面报来视口尺寸：常态只记下来（返回建议尺寸给页面显示），
+     * `refit = true`（用户点了「切换比例并重连」）才真的改编码尺寸并重连。
+     *
+     * **为什么重设要重连**：`0x18007` 不补发（补发会重建对端编码器 → 帧刚来就断），
+     * 所以新尺寸只有下一轮握手才生效。
+     */
+    private fun applyBrowserViewport(vw: Int, vh: Int, refit: Boolean): IntArray {
+        val sug = browserSuggestSize(vw, vh)
+        if (sug[0] <= 0) {
+            return sug
+        }
+        val before = browserViewport
+        browserViewport = intArrayOf(vw, vh)
+        // 视口在地址栏收起、状态栏弹出时会连着变好几次：比例没怎么动就不打日志
+        val wasRatio = if (before[1] > 0) before[0].toDouble() / before[1] else 0.0
+        val nowRatio = vw.toDouble() / vh
+        val moved = wasRatio <= 0.0 || kotlin.math.abs(nowRatio - wasRatio) / wasRatio > 0.02
+        if (moved || refit) {
+            AppLog.i("WEB", "Browser viewport " + vw + "x" + vh + " -> suggest "
+                    + EncodeSize.label(sug[0], sug[1])
+                    + (if (refit) " (re-fit and reconnect)" else " (info only)"))
+        }
+        if (refit) {
+            ui.post { refitToBrowserSize(sug) }
+        }
+        return sug
+    }
+
+    /**
+     * 真的按浏览器比例改编码尺寸并重连。
+     *
+     * 顺序不能换：先清掉「对端自有档位」的记忆，`setCarScreen` 才不会无条件跟随
+     * 对端那一档；`relearnSize()` 内部会用真实屏幕重算一次，所以它必须排在
+     * `setCarScreen` **之前**，否则刚算好的尺寸当场被覆盖。
+     *
+     * `reconnect` 传 false —— relearn 上面已经做过，传 true 会再跑一遍
+     * `relearnSize()`，又把尺寸冲回屏幕原生那一档。
+     */
+    private fun refitToBrowserSize(sug: IntArray) {
         val lk = link ?: return
-        val before = browserAspect
-        // 比例差 2% 以内不折腾：浏览器地址栏收起、状态栏出来都会让视口变几十像素，
-        // 每次都重算一遍的话首页那一行会跟着跳
-        val same = before[0] > 0 && before[1] > 0 && run {
-            val a = before[0].toDouble() / before[1]
-            kotlin.math.abs(w.toDouble() / h - a) / a < 0.02
-        }
-        if (same && !refit) {
+        if (sug[0] <= 0 || sug[1] <= 0) {
             return
         }
-        browserAspect = intArrayOf(w, h)
-        val fit = EncodeSize.fit(w, h)
-        AppLog.i("WEB", "Browser viewport " + w + "x" + h + " -> encoder "
-                + EncodeSize.label(fit[0], fit[1])
-                + (if (refit) " (re-fit and reconnect)" else " (next handshake)"))
-        if (!refit) {
-            // 还没连上就直接按视口重算 —— 第一次连接就用对比例。
-            // **已经连着就不动链路**：`encodeSize` 会被 [pictureSize] 当兜底值用，
-            // 中途改它会让触摸映射和实际画面错开；下一次重连时自然生效。
-            if (lk.connectedCount() == 0) {
-                syncEncodeSize()
-                updateHomeRes()
-            }
-            return
-        }
-        // 重设前必须清掉「对端自有档位」的记忆：留着它，setCarScreen 会**无条件**
-        // 跟随对端那一档，我们算出来的比例根本发不出去（见 CarlifePlusLink.setCarScreen）
         prefs?.setPeerProfile(0, 0)
-        // relearnSize 内部会用真实屏幕尺寸重算一次，下面 syncEncodeSize 覆盖回来
         lk.relearnSize()
-        syncEncodeSize()
+        lk.setCarScreen(sug[0], sug[1])
         val got = lk.encodeSize()
         updateHomeRes()
+        val msg = "已按浏览器比例设成 " + got[0] + "×" + got[1]
         if (castingLive() || lk.connectedCount() > 0) {
-            hint("已按浏览器比例重设（" + got[0] + "×" + got[1] + "），正在重连…")
-            // relearn 上面已经做过了：这里传 false，免得 reconnectImpl 再用真实屏幕覆盖一遍
+            hint(msg + "，正在重连…")
             reconnect(false)
         } else {
-            hint("已按浏览器比例设成 " + got[0] + "×" + got[1] + "，下次连接生效")
+            hint(msg + "，下次连接生效")
         }
     }
 
@@ -4461,11 +4428,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         url.gravity = Gravity.CENTER
         col.addView(url)
         browserUrlText = url
+        // 默认只显示一条（见 [browserUrls]）；点一下看全部候选
+        url.setOnClickListener { showBrowserAddresses() }
 
         val tip = TextView(this)
         tip.text = "在车机的浏览器里打开上面的地址\n" +
                 "本机不显示画面，触摸在浏览器里点\n" +
-                "在这个屏上打开时声音由车机直接播放（网页不重复出声）"
+                "声音由浏览器播放（本机不再出声）"
         tip.setTextColor(Color.GRAY)
         tip.textSize = 13f
         tip.gravity = Gravity.CENTER
@@ -4488,7 +4457,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         //
         // **在车机自己这块屏上，不在网页里**：网页上的按钮点下去会先被触摸转发
         // 吃掉一次（等于点了手机屏幕一下），而且车机浏览器里那些半透明小圆角
-        // 本来就不好点。放到 App 上就是三个普通按钮，坏处一个都没有。
+        // 本来就不好点。
+        //
+        // 行为与调试栏里那三颗**完全一致**：断开 = [stopConnect]、重连 = [reconnect]、
+        // 退出 = [quit]。区别只是顺带告诉页面一声 —— 否则浏览器停在最后一帧不动，
+        // 用户不知道是断了还是卡了。
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER
@@ -4496,24 +4469,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         barLp.bottomMargin = dp(30)
         box.addView(bar, barLp)
         addBrowserAction(bar, "断开", false) {
-            val w = web
-            if (w == null || w.clientCount() == 0) {
-                hint("现在没有浏览器连着")
+            if (link == null) {
+                hint("还没连上，没有可断开的会话")
+                backToHome()
                 return@addBrowserAction
             }
-            w.broadcast("BYE")
-            hint("已让浏览器停下画面")
+            web?.broadcast("BYE")
+            stopConnect()
+            hint("已断开，回到首页")
         }
         addBrowserAction(bar, "重连", true) {
-            val w = web
-            if (w == null || w.clientCount() == 0) {
-                hint("现在没有浏览器连着")
-                return@addBrowserAction
-            }
-            w.broadcast("GO")
-            hint("正在让浏览器重新连接…")
+            web?.broadcast("GO")
+            reconnect()
         }
-        addBrowserAction(bar, "退出", false) { exitBrowserMode() }
+        addBrowserAction(bar, "退出", false) {
+            web?.broadcast("QUIT")
+            quit()
+        }
         return box
     }
 
@@ -4532,24 +4504,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         b.setOnClickListener { act() }
     }
 
-    /**
-     * 从车机上退出浏览器模式（浮层上的「退出」）。
-     *
-     * 顺序有讲究：先把 `QUIT` 发给页面、**过一会儿**再停服务 ——
-     * `broadcast` 只是入队，`stopBrowser()` 会立刻关掉所有 socket 并清队列，
-     * 紧接着停的话那条消息永远发不出去（页面会一直显示最后一帧）。
-     */
-    private fun exitBrowserMode() {
-        if (prefs?.browserMode() != true) {
-            return
-        }
-        prefs?.setBrowserMode(false)
-        AppLog.i(TAG, "Output mode -> cast screen (left browser mode from the car screen)")
-        home?.setOutput("投屏画面")
-        web?.broadcast("QUIT")
-        hint("已退出浏览器模式")
-        ui.postDelayed({ syncBrowserMode() }, 300)
-    }
 
     private fun showBrowserOverlay() {
         val layer = castLayer as? ViewGroup ?: return
@@ -4579,10 +4533,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val t = browserStatText ?: return
         val w = web ?: return
         val rtc = rtcVideo
-        // 只有本机页面时补一句「声音由车机出」：不然用户会以为浏览器模式没声音是坏了
-        val localOnly = w.clientCount() > 0 && w.remoteClients() == 0
-        val tail = if (localOnly) " · 本机打开，声音由车机直接播放"
-                   else if (w.audioClients() > 0) " · 声音" else ""
+        val tail = if (w.audioClients() > 0) " · 声音" else ""
         t.text = if (rtc != null && rtc.isRunning()) {
             "浏览器 " + w.clientCount() + " 个连接 · WebRTC（硬件编码）" +
                     (if (rtc.connectedAt > 0) " · 已连上" else " · 等待连接") + tail
@@ -4599,8 +4550,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private val browserTick = object : Runnable {
         override fun run() {
             updateBrowserStat()
-            // 每秒兜一次「谁在出声」：页面那侧的 'S'/'S0' 会立刻推，但 BUSY 变
-            // blocked、连接自然断开这些路径不一定都走到回调上
+            // 每秒兜一次静音状态：切模式、改「本机音频」都可能绕开 syncBrowserMode
             syncLocalAudioMute()
             // 每 5 秒报一次「送去浏览器多少音频字节」「几路在放」：
             // 用户报「浏览器没声音」时，靠这行区分「没送出去」和「送了但页面没放」
@@ -5221,14 +5171,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 只在建/转向/改设置时算，**只影响下一次握手**（见 [CarlifePlusLink.setCarScreen]）。
      */
     private fun encodeScreenSize(): IntArray {
-        // 浏览器模式下**编码尺寸跟着浏览器视口走**：页面报过尺寸就用它。
-        //
-        // 方向也不按「屏幕方向」重排 —— 浏览器是全屏竖着开还是横着开，它自己知道，
-        // 我们照它给的宽高报，画面比例才和浏览器一致（黑边就是这么消掉的）。
-        val ba = browserAspect
-        if (prefs?.browserMode() == true && ba[0] > 0 && ba[1] > 0) {
-            return EncodeSize.fit(ba[0], ba[1])
-        }
         val scr = screenSize()
         if (scr[0] <= 0 || scr[1] <= 0) {
             return scr

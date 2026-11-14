@@ -123,47 +123,6 @@ object LanPeers {
         return out
     }
 
-    /**
-     * 本机热点（AP）的地址，没开热点就是 null。
-     *
-     * 浏览器模式要把地址告诉用户，而「手机开热点、车机连上来」是最常见的一种：
-     * 这时该给的是 AP 那块的地址（一般是 `192.168.x.1`），不是 wlan 的客户端地址 ——
-     * 热点开着的手机 wlan 往往还连着上级路由，两个地址都在，给错了车机就打不开。
-     *
-     * 判定按接口名优先（`ap0` / `wlan1` / `swlan0` / `softap0` 这类各家叫法不一），
-     * 名字都不像就退回地址段：AOSP 默认热点网段是 `192.168.43.x`。
-     */
-    fun hotspotV4(): Inet4Address? {
-        var bySegment: Inet4Address? = null
-        try {
-            for (nif in NetworkInterface.getNetworkInterfaces()) {
-                if (!nif.isUp || nif.isLoopback || isCellular(nif.name)) {
-                    continue
-                }
-                val name = nif.name ?: continue
-                val apLike = name.startsWith("ap") || name.startsWith("wlan1")
-                        || name.startsWith("swlan") || name.startsWith("softap")
-                        || name.startsWith("wlan-ap")
-                for (a in nif.inetAddresses) {
-                    if (a !is Inet4Address || a.isLoopbackAddress) {
-                        continue
-                    }
-                    if (apLike) {
-                        return a
-                    }
-                    val host = a.hostAddress ?: continue
-                    if (host.startsWith("192.168.43.")) {
-                        bySegment = a
-                    }
-                }
-            }
-        } catch (e: Throwable) {
-            AppLog.w("LanPeers", "Cannot look for a hotspot interface: "
-                    + e.javaClass.simpleName)
-        }
-        return bySegment
-    }
-
     private fun isCellular(name: String?): Boolean {        val n = name ?: return false
         return n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp")
                 || n.startsWith("clat") || n.startsWith("dummy")

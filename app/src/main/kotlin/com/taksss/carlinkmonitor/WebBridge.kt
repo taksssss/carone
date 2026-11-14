@@ -84,27 +84,16 @@ class WebBridge(
         fun onNeedMjpegFallback()
 
         /**
-         * 页面报来自己的视口尺寸（CSS 像素）。
+         * 页面报来自己的视口尺寸（CSS 像素 = dp）。
          *
-         * **浏览器模式下「车机屏幕」就是这个视口**：画面是手机的镜像，手机屏幕比例
-         * 和浏览器窗口比例几乎不可能一样，按屏幕原尺寸去谈编码就必然留黑边 ——
-         * 黑边在车机那块大屏上能吃掉三分之一。所以把视口尺寸当成「屏幕有多大」
-         * 报给链路，比例才对得上。
+         * 它只提供**比例**，不是编码尺寸（dp 比物理像素小一个 density）。
+         * 服务端据此算出「长边 1920、方向跟设置一致」的建议尺寸，**原样返回给页面**
+         * （形如 `SUG 1920 880`），页面拿去写在提示条里；`refit` = true 表示用户
+         * 点了「切换比例并重连」，服务端会改编码尺寸并重连一次。
          *
-         * @param refit true = 用户点了「按屏幕比例重设」：不只是记下来，**还要重连一次**
-         *              才会真的按新比例重新协商（0x18007 不补发）
+         * @return 要回给该页面的指令，空串表示不回
          */
-        fun onViewport(w: Int, h: Int, refit: Boolean)
-
-        /**
-         * 「有谁在出声」这件事变了：页面开始/停止播放、页面连上/断开。
-         *
-         * 车机这一路该不该静音完全取决于它 —— 有人在页面上放声音时车机必须静音
-         * （否则同一份音频从两个播放器出来，差几十毫秒，听起来是回声），
-         * 没人放的时候（比如本机打开的页面根本不出声）车机必须照常放，
-         * 否则就是「浏览器模式开着，一点声音都没有」。
-         */
-        fun onBrowserAudioChanged()
+        fun onViewport(w: Int, h: Int, refit: Boolean): String
     }
 
     private var server: ServerSocket? = null
@@ -132,16 +121,6 @@ class WebBridge(
 
     /** 有几路 WebSocket 真的在放声音（页面点了画面之后才开）。 */
     fun audioClients(): Int = synchronized(wsClients) { wsClients.count { it.soundOn } }
-
-    /**
-     * 有几个**非本机**的页面连着。
-     *
-     * 它们才是「会让车机听到两份声音」的那一方：页面一出声，车机那一路就必须静音。
-     * 本机打开的页面不放声音（见 [pushAudio]），所以它不算 —— 把它算进来的话，
-     * 本机浏览器模式会变成「两边都不出声」。
-     */
-    fun remoteClients(): Int =
-        synchronized(wsClients) { wsClients.count { !it.localClient && !it.blocked } }
 
     fun isRunning(): Boolean = running.get()
 
@@ -213,15 +192,6 @@ class WebBridge(
                 continue
             }
             if (owner != null && w !== owner) {
-                continue
-            }
-            // **本机打开的页面一个字节都不发。**
-            //
-            // 这时车机和浏览器是同一台机器的同一对喇叭：AudioTrack 在放，
-            // 页面再用 Web Audio 放同一份 PCM，两个播放器差几十毫秒 —
-            // 听起来就是「网页声音混进车联、又从网页出来」的循环回声。
-            // 本机看画面时声音本来就该由车机那条 AudioTrack 直接出，页面不用管。
-            if (w.localClient) {
                 continue
             }
             w.sendBinary(pcm, off, len)
@@ -300,11 +270,7 @@ class WebBridge(
                     if (!handshake(input, out, key)) {
                         return
                     }
-                    // 回环来源 = 浏览器开在车机自己身上。这决定了两件事：
-                    // 不再给它推音频（否则同一对喇叭播两遍，听起来是回声），
-                    // 以及页面那边不建 AudioContext（见 CFG 的最后一位）
-                    val loop = sock.inetAddress?.isLoopbackAddress == true
-                    val w = Ws(sock, input, out, loop)
+                    val w = Ws(sock, input, out)
                     ws = w
                     synchronized(wsClients) { wsClients.add(w) }
                     w.run()
@@ -329,12 +295,6 @@ class WebBridge(
                 if (videoClient === ws) {
                     videoClient = null
                     AppLog.i("WEB", "The browser that was playing disconnected")
-                }
-                // 页面走了：车机这一路可能要重新出声（它原本是被这个页面「让」出去的）
-                try {
-                    listener.onBrowserAudioChanged()
-                } catch (t: Throwable) {
-                    AppLog.w("WEB", "onBrowserAudioChanged threw (" + t.javaClass.simpleName + ")")
                 }
             }
             synchronized(clients) { clients.remove(sock) }
@@ -501,9 +461,7 @@ class WebBridge(
     private inner class Ws(
         private val sock: Socket,
         private val input: InputStream,
-        private val out: OutputStream,
-        /** 这个连接是不是来自本机（127.0.0.1）。本机页面不参与音频播放。 */
-        val localClient: Boolean
+        private val out: OutputStream
     ) {
         private val qLock = Object()
         private val ctrl = ArrayDeque<ByteArray>()
@@ -628,11 +586,9 @@ class WebBridge(
                     soundOn = true
                     AppLog.i("WEB", "Page started audio playback ("
                             + listener.audioFormat().joinToString("/") + ")")
-                    listener.onBrowserAudioChanged()
                 }
                 s == "S0" -> {
                     soundOn = false
-                    listener.onBrowserAudioChanged()
                 }
                 // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
                 s == "MJ" -> {
@@ -650,9 +606,12 @@ class WebBridge(
                         return
                     }
                     val refit = p.getOrNull(3) == "1"
-                    AppLog.i("WEB", "Browser viewport " + vw + "x" + vh
-                            + (if (refit) " - user asked to re-fit the encoder to it" else ""))
-                    listener.onViewport(vw, vh, refit)
+                    // 服务端算建议尺寸（长边 1920 + 设置的方向），原样回给页面 ——
+                    // 页面自己算不出来，它不知道「屏幕方向」这个设置
+                    val reply = listener.onViewport(vw, vh, refit)
+                    if (reply.isNotEmpty()) {
+                        sendText(reply)
+                    }
                 }
                 // 页面自己停下了画面（车机那边按了「断开」）：把「当前在放画面的那一路」
                 // 让出来，不然下一个页面连上来会被 BUSY 挡住 —— 而用户看到的是
@@ -695,12 +654,9 @@ class WebBridge(
                     }
                     val fmt = listener.audioFormat()
                     val pic = listener.pictureSize()
-                    // 最后一位是「这个页面开在本机上」：页面据此**不建 AudioContext**，
-                    // 声音交给车机那条 AudioTrack 直接出，不然同一对喇叭会播两遍
                     sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
                             + " " + fmt.getOrElse(1) { 2 } + " "
-                            + (if (listener.rtcReady()) 1 else 0) + " "
-                            + (if (localClient) 1 else 0))
+                            + (if (listener.rtcReady()) 1 else 0))
                 }
             }
         }
@@ -849,7 +805,7 @@ class WebBridge(
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
   <div id="asp"><span id="aspText"></span><br>
-    <span class="b" id="aspFix">按屏幕比例重设</span><span class="b" id="aspNo">不再提醒</span>
+    <span class="b" id="aspFix">切换比例并重连</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
   </div>
 </div>
 <script>
@@ -861,11 +817,10 @@ class WebBridge(
 
   var ws=null, pc=null, mode='', rtcOk=0, picW=1920, picH=880;
   var rate=44100, ch=2, pendingSound=0, started=0, busyTries=0;
-  // localPage：这个页面就开在车机自己身上（服务端看来源地址是 127.0.0.1）。
-  // 那时**不能**在这里放声音 —— 车机的 AudioTrack 已经在放同一份 PCM，
-  // 再放一遍就是「网页声音混进车联、又从网页出来」的循环回声。
-  var localPage=0;
-  // noAspectTip：用户勾过「不再提醒」，记在本地（车机浏览器一般支持 localStorage）
+  // sugW/sugH：服务端按「长边 1920 + 屏幕方向设置」算出来的建议编码尺寸（SUG 指令）。
+  // 页面自己算不出来 —— 它不知道「屏幕方向」这个设置
+  var sugW=0, sugH=0;
+  // noAspectTip：用户点过「不再提醒」，记在本地（车机浏览器一般支持 localStorage）
   var noAspectTip=0, aspShown=0;
   try{ if(localStorage.getItem('cmNoAspectTip')==='1') noAspectTip=1; }catch(e){}
 
@@ -950,9 +905,6 @@ class WebBridge(
   var phase=0, step=0, prev=0, havePrev=false;
 
   function unlockAudio(){
-    // 本机打开的页面**不建 AudioContext**：车机那头已经在放同一份 PCM，
-    // 这里再放一遍就成了两个播放器差几十毫秒 —— 听起来是一圈一圈的回声
-    if(localPage) return;
     if(actx){
       if(actx.state==='suspended' && actx.resume) actx.resume();
       return;
@@ -1105,21 +1057,26 @@ class WebBridge(
 
   // ---------------------------------------------------------------- 控制通道
   function onText(s){
+    if(s.substring(0,4)==='SUG '){
+      // 服务端算的建议编码尺寸（长边 1920、方向跟车机上的「屏幕方向」设置一致）
+      var b=s.split(' ');
+      sugW=parseInt(b[1],10)||0; sugH=parseInt(b[2],10)||0;
+      // 收到 SUG 就重算一次：它是「视口变了」的服务端确认，不依赖
+      // fullscreenchange —— 个别车机 WebView 根本不发这个事件
+      checkAspect();
+      return;
+    }
     if(s.substring(0,3)==='CFG'){
       var a=s.split(' ');
       picW=parseInt(a[1],10)||1920; picH=parseInt(a[2],10)||880;
       rate=parseInt(a[3],10)||44100; ch=parseInt(a[4],10)||2;
       rtcOk=parseInt(a[5],10)||0;
-      localPage=parseInt(a[6],10)||0;
-      if(localPage){
-        // 服务端明确说了「这个页面在本机上」：把可能已经建好的音频关掉，
-        // 并且不再发 'S'（发了也不会收到 PCM，但省得两边都以为自己该出声）
-        if(actx){ try{ actx.close(); }catch(ig){} actx=null; }
-        pendingSound=0;
-      } else if(pendingSound && ws){
+      // 声音一律由这里放：车机那一路在浏览器模式下一律静音
+      // （同一份 PCM 两个播放器 = 几十毫秒的差 = 回声）
+      if(pendingSound && ws){
         ws.send('S'); pendingSound=0;
       }
-      // 首次把视口尺寸报上去：这是服务端决定「下次协商按多大编码」的依据
+      // 首次把视口尺寸报上去：服务端据此算建议尺寸，并回一条 SUG
       sendViewport(0);
       if(rtcOk && window.RTCPeerConnection) startRtc(); else startMjpeg();
     } else if(s.substring(0,4)==='ANS '){
@@ -1250,13 +1207,14 @@ class WebBridge(
   fsAuto();
 
   // ---------------------------------------------------------------- 比例与视口
-  // 画面是手机的镜像，浏览器窗口是车机那块屏 —— 两者比例几乎不可能一样。
-  // 比例对不上时画面按 contain 铺，四周留黑边（车机大屏上能吃掉三分之一）。
-  //
-  // 处理分两步：
-  //   1. 把视口尺寸报给服务端（`VW`）：它据此决定**下次协商**按什么比例编码
-  //   2. 差别够大才提示，用户点「按屏幕比例重设」才真的重连一次
-  //      （0x18007 不补发，不重连就只是记了个数字）
+  // 画面是手机的镜像，浏览器窗口是车机那块屏 —— 两者比例常常对不上，按 contain
+  // 铺就会留黑边。处理分两半：
+  //   服务端  按视口比例 + 车机的「屏幕方向」设置算建议尺寸（长边一律 1920），
+  //           回一条 `SUG <w> <h>`；用户点「切换比例并重连」时它才真的重连
+  //   页面    只**报比例**（VW 传的是 CSS 像素，比物理像素小一个 density，
+  //           绝不能当尺寸用），并在全屏之后才比对、才提示
+  // 提示**只在全屏时**出现：不全屏时视口还被地址栏占着，算出来更难看，而且用户
+  // 此刻还在挑地址、操作浏览器，弹这条只会碍事。
   var aspEl=document.getElementById('asp'), aspText=document.getElementById('aspText');
 
   function sendViewport(refit){
@@ -1266,52 +1224,69 @@ class WebBridge(
     ws.send('VW '+w+' '+h+(refit?' 1':' 0'));
   }
 
+  function hideAspect(){ if(aspEl) aspEl.style.display='none'; }
+
   function checkAspect(){
     if(noAspectTip) return;
-    if(!mode) return;              // 还没出画，比的是默认值，没意义
+    if(!fsElement()){ hideAspect(); return; }   // 只认全屏
+    if(!mode) return;                          // 还没出画，比的是默认值，没意义
     var fs=frameSize();
     if(!fs[0] || !fs[1]) return;
     var vw=window.innerWidth||0, vh=window.innerHeight||0;
     if(!vw || !vh) return;
     var ar=fs[0]/fs[1], br=vw/vh;
     // 相对差 5% 以内肉眼基本看不出黑边，不值得打扰用户
-    if(Math.abs(ar-br)/br < 0.05){
-      aspEl.style.display='none';
-      aspShown=0;                  // 比例又对上了：下次真不对时还允许再提示
-      return;
-    }
-    // 同一个视口只提示一次；全屏 / 转屏换了视口可以再提示一次
+    if(Math.abs(ar-br)/br < 0.05){ hideAspect(); aspShown=0; return; }
+    // 同一个视口只提示一次；转屏 / 重新进全屏换了视口可以再提示一次
     var key=vw+'x'+vh;
     if(aspShown===key) return;
     aspShown=key;
-    aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+'（'+ar.toFixed(2)+':1）与浏览器 '
-        + vw+'×'+vh+'（'+br.toFixed(2)+':1）比例不同，'
-        + (ar>br?'上下':'左右')+'会留黑边。';
+    // 方向都反了（画面横、浏览器竖）：改尺寸没用，根子在「屏幕方向」这个设置上
+    var flip=(ar>=1)!==(br>=1);
+    if(flip){
+      aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+' 与浏览器 '+vw+'×'+vh
+          + ' 方向相反，'+(ar>br?'上下':'左右')+'会留大片黑边。'
+          + '把车机上「屏幕方向」改成跟这个浏览器一致，重连后才铺得满。';
+    } else {
+      var sug=(sugW>0 && sugH>0) ? ('，可以改成 '+sugW+'×'+sugH) : '';
+      aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+'（'+ar.toFixed(2)+':1）与浏览器 '
+          + vw+'×'+vh+'（'+br.toFixed(2)+':1）比例不同，'
+          + (ar>br?'上下':'左右')+'会留黑边' + sug + '。';
+    }
     aspEl.style.display='block';
   }
 
   function aspFix(e){
     if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
     sendViewport(1);
-    aspText.innerHTML='已请求按浏览器比例重新协商，正在重连…';
+    aspText.innerHTML='已请车机按这个浏览器的比例重新协商'
+        + (sugW>0 ? ('（'+sugW+'×'+sugH+'）') : '') + '，正在重连…';
     // 服务端重连时链路会断，RTC 那边通常自己就 reload 了；这里兜一次底
     setTimeout(function(){ location.reload(); },9000);
+  }
+  function aspIgnore(e){
+    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+    // 只关掉这一次：同一个视口不再提，转屏 / 重新全屏（视口变了）还会提
+    hideAspect();
   }
   function aspNo(e){
     if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
     noAspectTip=1;
     try{ localStorage.setItem('cmNoAspectTip','1'); }catch(ig){}
-    aspEl.style.display='none';
+    hideAspect();
   }
   function aspStop(e){ if(e && e.stopPropagation) e.stopPropagation(); }
-  var aspFixEl=document.getElementById('aspFix'), aspNoEl=document.getElementById('aspNo');
+  var aspFixEl=document.getElementById('aspFix'),
+      aspIgEl=document.getElementById('aspIg'),
+      aspNoEl=document.getElementById('aspNo');
   aspEl.addEventListener('pointerdown',aspStop,false);
   aspEl.addEventListener('touchstart',aspStop,false);
   aspEl.addEventListener('mousedown',aspStop,false);
   aspFixEl.addEventListener('click',aspFix,false);
+  aspIgEl.addEventListener('click',aspIgnore,false);
   aspNoEl.addEventListener('click',aspNo,false);
 
-  // 全屏 / 转屏 / 缩放：视口一变就重新算一次（全屏前后比例差别很大）
+  // 全屏 / 转屏 / 缩放：视口一变就重新报一次，并重算提示
   function onViewportChanged(){
     sendViewport(0);
     setTimeout(checkAspect,350);

@@ -61,7 +61,7 @@ PY
 # 纯逻辑类：不碰 UI / Activity / media3 渲染器的一批
 LOGIC=(
   CarlifeChannel CarlifeFrame Pb Aes RsaKey CarlifePlusLink CarPlusLauncher CarlifeTouch TouchMap
-  LanPeers
+  LanPeers LanAddresses
   EncodeSize FpsHint
   LogPack
   AvcStream H264Sps CodecPicker CarlifeAudio LiveLoadControl PtsClock SpeedTrim
