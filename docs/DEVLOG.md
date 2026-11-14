@@ -14712,3 +14712,132 @@ au.setMuted(p.browserMode())      // 浏览器模式一律静音，没有例外
 3. `Remote candidate added`：页面 trickle 过来的候选有没有被加进去。
 4. 最好情况：`ICE CONNECTED` + `outbound-rtp fps=… sent=…KB` 一起出现。
 5. 最坏情况：`ICE FAILED` → `画面连接失败，正在切换到兼容模式` → 有画面（MJPEG）。
+
+---
+
+## 第 152 章 候选拿到了，地址却是 172.19.0.1
+
+上一章加的诊断行这次就派上用场了：
+
+```
+13:10:11.367 I/RTC: Offer received (5223B, 1 candidate(s) inside)
+13:10:11.367 I/RTC:   peer candidate: candidate:… udp 2113937151 172.19.0.1 48148 typ host …
+13:10:11.376 I/RTC: Remote candidate added from the queue: … 172.19.0.1 …
+13:10:11.510 I/RTC: Answer ready (2616B, 2 candidate(s), gathering COMPLETE)
+13:10:16.391 I/RTC: outbound-rtp fps=null target=0kbps sent=0KB
+13:10:33.109 I/RTC: ICE FAILED
+```
+
+**双向候选生效了**（offer 里有 1 条、trickle 也加进去了），但 ICE 还是 15 秒超时。
+原因写在那条候选里：`172.19.0.1`。
+
+这不是车机的局域网地址，也不是回环 —— 这是**虚拟网卡（VPN / TUN）的网关地址**，
+典型来源是设备上装着的代理软件（Clash 一类的 TUN 模式）。浏览器整条流量走 TUN，
+它报出来的 host candidate 就是 TUN 网关；而我们的 UDP 从普通网卡发出去，
+两边永远碰不到一起。**这不是代码能修的，是网络路径被 VPN 截了。**
+
+所以这一版的取向变了：**别再死等**。
+
+### 152.1 十秒收工，退回 MJPEG
+
+ICE 自己的超时是 15 秒，页面再重试一次又是 15 秒 —— 用户看到的是黑屏半分钟。
+局域网里 ICE 正常是几十毫秒，10 秒还没连上就是连不上了：
+
+```kotlin
+// ensureRtcVideo() 里，start() 成功之后
+ui.postDelayed({
+    if (rtcVideo === r && r.isRunning() && r.connectedAt <= 0L) {
+        browserFallbackToMjpeg()      // 解码器挪回 SurfaceView + 起帧泵
+        web?.broadcast("MJ")          // 页面立刻切过去
+    }
+}, RTC_GIVE_UP_MS)                    // 10 秒
+```
+
+页面收到 `MJ` 之后把 `rtcTries` 拉到 99 并关掉 PeerConnection —— **不许再抢回 RTC**。
+现场就是这样：服务端被 ICE 反复失败逼退到 MJPEG，页面又自己试一次 RTC，再黑十几秒，
+来回拉锯。
+
+MJPEG 只有 10fps，但至少是画面。**能看 > 好看。**
+
+给用户的行动建议也写在这里：车机（或跑本应用的那台设备）如果开着代理/VPN，
+WebRTC 的 UDP 基本走不通；关掉代理再开浏览器模式，或者接受 MJPEG。
+
+### 152.2 静音这条要能自证
+
+上一版的判据已经是 `setMuted(browserMode())`，日志里却看不到 `Local output muted`
+—— 用户中途清过一次日志，那条证据被一起清掉了。**一个状态只能在"变化的那一刻"
+打日志，靠它自证是不可靠的。**
+
+所以把状态挪进每秒一行的健康日志：
+
+```
+AUD: Audio health: … | volume 49/160 | local output MUTED | underruns 0 …
+```
+
+下一份日志只要看这一行：`MUTED` 就说明这台设备真的不出声了。
+如果那时用户**还是**听到声音，那就是 CarLife 手机端（Car+）在自己播 ——
+那是对端行为，车机侧没有协议手段关掉它（`0x18028` 只关模块，不关对端本地播放），
+只能从手机那边关。这条边界必须说清楚，否则会一直当成我们的 bug 修。
+
+### 152.3 比例按钮：别自己算尺寸，直接换档
+
+上一版按浏览器视口算「建议尺寸」（长边 1920）。这次日志里它算出了
+`suggest 1920×1920（1.00:1）` —— 视口是 914×1252（竖的）、设置是横屏，
+`vh/vw = 1.37`，短边算出来 2630，被夹到 1920，于是**建议了一个正方形**。
+
+用户的说法更直接：「切换比例的时候，直接改缩放分辨率跟屏幕分辨率。」
+
+对，编码尺寸本来就只有这两档是现场验证过的（`EncodeSize`）。按视口现算一个
+「1920×1298」发过去，手机端照样按自己的档位压回来 —— 白重连一次，画面没变，
+用户只会觉得按钮没用。
+
+所以：
+
+```
+删掉  browserSuggestSize() / applyBrowserViewport() / refitToBrowserSize() / SUG 指令
+新增  页面按钮「缩放分辨率」「屏幕分辨率」→ 发 `SZ 0` / `SZ 1`
+      服务端 applyBrowserSizeMode() 走与首页 pickResolution 完全相同的路径
+```
+
+`VW` 保留，但只写一行日志（视口多大、比例多少），不再参与任何计算。
+
+### 152.4 地址：还是全列出来
+
+「只显示一条 + 点击看全部」又失败了一次：用户反馈「还是只显示一个 IP 地址，
+需要像之前那样显示全」。那一行不通时，第二条的存在感等于零。
+
+改回多行（一行一个，带 `（Wi-Fi · wlan0）` 这样的来源）。地址通常 1~3 条，
+多两行不影响什么 —— **能让用户一眼挑到能通的那条，比"界面干净"重要。**
+
+### 152.5 首页加一颗按钮
+
+「输出方式」藏在下拉里，得先知道它在那儿。首页「屏幕」组下面加一颗胶囊按钮：
+
+```
+未开启：浏览器模式        点击 → 开启 + 弹窗给出全部地址
+已开启：关闭浏览器模式    点击 → 回到投屏画面
+```
+
+它和下拉里那一项写的是同一个 `Prefs.browserMode()`，两条入口不会打架。
+
+### 152.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **471 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| 页面行为桩 | **14 项**全过（含 `SZ 0` / `SZ 1`） |
+| dex 抽查 | `local output ` / `Browser asked for the ` / `No ICE connection in ` / `关闭浏览器模式` 各就位 |
+| `aapt2 dump badging` | `versionCode='165' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. `Audio health: … | local output MUTED` —— 有这一行就说明本机真静音了。
+   如果没有这一行、或者有声音，把日志发回来（那是另一条链）。
+2. 黑屏时长：最坏 10 秒后应该自己切到 MJPEG 出画（`No ICE connection in 10s`）。
+   如果 10 秒后仍是黑的，说明 `browserFallbackToMjpeg()` 这条换面路径有问题。
+3. 全屏后比例提示里点「缩放分辨率」/「屏幕分辨率」→ 日志出现
+   `Browser asked for the scaled/screen size mode` + `Re-deriving the encoder size`。
+4. 首页那颗「浏览器模式」按钮：开着时点一下回投屏画面；关闭时点一下给地址。
