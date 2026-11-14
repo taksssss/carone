@@ -1398,17 +1398,24 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
             }
             if (browserPass()) {
-                // 参数集只在尺寸变化时重发一次；页面靠它建 fMP4 的 init segment
+                // 参数集**每张关键帧都补发一次**（几秒才一次，几十字节）。
+                //
+                // 只发「尺寸变化那一次」的话，页面要是在那之前/之后才连上来、或者
+                // 建 MSE 失败重试一次，就再也拿不到参数集 —— 表现是「有声音没画面」。
+                // 页面侧对完全相同的一份参数集是幂等的（不会重建 MSE）。
                 val sps = avc?.sps()
                 val pps = avc?.pps()
-                if (wh != null && sps != null && pps != null
-                        && (wh[0] != videoCfgW || wh[1] != videoCfgH)
-                ) {
-                    videoCfgW = wh[0]
-                    videoCfgH = wh[1]
+                val key = AvcStream.startsWithIdr(au)
+                if (key && wh != null && sps != null && pps != null) {
+                    if (wh[0] != videoCfgW || wh[1] != videoCfgH) {
+                        videoCfgW = wh[0]
+                        videoCfgH = wh[1]
+                        AppLog.i("WEB", "Video config -> " + wh[0] + "x" + wh[1]
+                                + " (sps " + sps.size + "B, pps " + pps.size + "B)")
+                    }
                     web?.pushVideoConfig(wh[0], wh[1], sps, pps)
                 }
-                web?.pushVideo(au, AvcStream.startsWithIdr(au))
+                web?.pushVideo(au, key)
                 return
             }
             if (useM3) {
@@ -3896,6 +3903,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun ensureCastVideo() {
         if (quitting || page != PAGE_CAST) {
+            ensureSince = 0
+            return
+        }
+        // 浏览器模式下画面走压缩帧直传，本机**根本没有解码器**：
+        // 这个保持器会一直判「解码器没在跑」然后每 700ms 叫一次 startDecoder
+        // （现场日志里那串 `forwarding compressed frames` 就是它刷的）。
+        // 这里直接退出 —— 没有任何东西需要被「保持」。
+        if (browserPass()) {
+            ensureSince = 0
+            return
+        }
+        // 浏览器模式下画面走压缩帧直传，本机**根本没有解码器**：
+        // 这个保持器会一直判「解码器没在跑」然后每 700ms 叫一次 startDecoder
+        // （现场日志里那串 `forwarding compressed frames` 就是它刷的）。
+        // 这里直接退出 —— 没有任何东西需要被「保持」。
+        if (browserPass()) {
             ensureSince = 0
             return
         }
@@ -7196,6 +7219,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         lastVideoStatAt = now
+        val bw = web
+        if (browserPass() && bw != null) {
+            val v = bw.videoStats()
+            AppLog.i("WEB", "VIDEO forward: seen " + v[0] + " | sent " + v[1]
+                    + " | nobody " + v[2] + " | queue-dropped " + v[3]
+                    + " | key frames " + v[4])
+            return
+        }
         val d = decoder
         if (d != null && !useM3) {
             AppLog.i(TAG, "VID: fed " + d.fed() + " | rendered " + d.rendered()

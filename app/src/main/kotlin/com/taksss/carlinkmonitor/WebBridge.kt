@@ -246,12 +246,32 @@ class WebBridge(
         if (au == null || au.size < 5) {
             return
         }
-        val w = videoClient ?: return
+        videoSeen++
+        val w = videoClient
+        if (w == null) {
+            // 没有页面在占位：帧到了也没人收。这个数一直涨就说明「画面没人要」，
+            // 而不是「送出去了但页面解不开」—— 两者排查方向完全不同。
+            videoNoClient++
+            return
+        }
         if (w.blocked) {
+            videoNoClient++
             return
         }
         w.sendVideo(au, key)
+        videoSent++
+        if (key) {
+            videoKey++
+        }
     }
+
+    /**
+     * 视频直传的三个计数：`[收到的 AU, 真送出去的, 没人在收的, 视频队列丢的, 关键帧]`。
+     *
+     * 出画面问题时分不清「没送出去」和「送出去解不开」—— 这五个数能一次分清。
+     */
+    fun videoStats(): LongArray =
+        longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey)
 
     /**
      * 视频参数集（SPS/PPS）+ 画面尺寸。页面拿它建 fMP4 的 init segment。
@@ -747,6 +767,32 @@ class WebBridge(
                 s == "S0" -> {
                     soundOn = false
                 }
+                // **老页面在用已经删掉的那两条路。**
+                //
+                // 改协议之后，浏览器里可能还跑着更新前就打开着的那个页面（页面是内存里
+                // 的脚本，App 更新不会让它重载）。它会先发 `RTC <offer>`，再发 `MJ`，
+                // 而这两条在服务端已经不存在了 —— 表现就是「只有声音、没有画面，
+                // 还弹了一句切兼容模式」。
+                //
+                // 页面认识 `GO`（= 整页重载），发它一条就自愈了。
+                s.startsWith("RTC ") || s == "MJ" -> {
+                    AppLog.w("WEB", "This page is from an older build (it still speaks "
+                            + "RTC/MJPEG); asking it to reload")
+                    sendText("GO")
+                }
+                // **老页面在用已经删掉的那两条路。**
+                //
+                // 改协议之后，浏览器里可能还跑着更新前就打开着的那个页面（页面是内存里
+                // 的脚本，App 更新不会让它重载）。它会先发 `RTC <offer>`，再发 `MJ`，
+                // 而这两条在服务端已经不存在了 —— 表现就是「只有声音、没有画面，
+                // 还弹了一句切兼容模式」。
+                //
+                // 页面认识 `GO`（= 整页重载），发它一条就自愈了。
+                s.startsWith("RTC ") || s == "MJ" -> {
+                    AppLog.w("WEB", "This page is from an older build (it still speaks "
+                            + "RTC/MJPEG); asking it to reload")
+                    sendText("GO")
+                }
                 // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
                 // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
@@ -885,6 +931,18 @@ class WebBridge(
     private var droppedAudio = 0L
 
     private var droppedVideo = 0L
+
+    @Volatile
+    private var videoSeen = 0L
+
+    @Volatile
+    private var videoSent = 0L
+
+    @Volatile
+    private var videoNoClient = 0L
+
+    @Volatile
+    private var videoKey = 0L
 
     /**
      * 最近一次的「视频参数集 + 尺寸」帧（带类型字节的那个 ByteArray）。
@@ -1653,6 +1711,12 @@ class WebBridge(
     ws.onerror=function(){};
   }
 
+  function sameBytes(a,b){
+    if(!a || !b || a.length!==b.length) return false;
+    for(var i=0;i<a.length;i++) if(a[i]!==b[i]) return false;
+    return true;
+  }
+
   // 视频参数集：`[1][w:2][h:2][spsLen:2][sps][ppsLen:2][pps]`
   function onVideoConfig(b){
     if(b.length<8) return;
@@ -1665,6 +1729,11 @@ class WebBridge(
     if(pn<=0 || at+2+pn>b.length) return;
     var pps=b.subarray(at+2,at+2+pn);
     picW=w; picH=h;
+    // 服务端每张关键帧都会补发一次参数集；**完全一样就别重建 MSE**
+    // （重建会把正在放的画面清掉，看起来就是「每隔几秒黑一下」）
+    if(vcfg && vcfg.w===w && vcfg.h===h && sameBytes(vcfg.sps,sps) && sameBytes(vcfg.pps,pps)){
+      return;
+    }
     vcfg={w:w,h:h,sps:sps,pps:pps,
           codec:'avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]),
           avcc:avcC(sps,pps)};
