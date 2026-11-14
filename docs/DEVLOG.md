@@ -14579,3 +14579,136 @@ classify(name,t)   VPN 先判（transport 可能是 WIFI/CELLULAR），再 p2p�
    `切换比例并重连` 会走 `Browser viewport … (re-fit and reconnect)` + `Re-deriving the encoder size`。
 4. 浮层底部三颗按钮 = 调试栏那三颗（断开回首页、重连重新握手、退出关掉应用）。
 5. 地址只剩一条；点一下能看到全部候选，顺序应该是 Wi-Fi 在前、热点在后。
+
+---
+
+## 第 151 章 黑屏是 ICE 一次都没连上；静音是我不该给调试开关留例外
+
+### 151.1 先看那串 ICE 状态
+
+```
+11:54:06.578 I/RTC: Decoder output -> WebRTC texture (true)
+11:54:11.444 I/RTC: ICE CHECKING
+11:54:11.591 I/RTC: Answer ready (2691B, 3 candidate(s), gathering COMPLETE)
+11:54:16.449 I/RTC: outbound-rtp fps=null target=0kbps limit=bandwidth sent=0KB
+11:54:26.590 I/RTC: ICE FAILED          ← 15 秒超时
+11:54:28.959 I/RTC: Answer ready (2796B, 4 candidate(s), gathering COMPLETE)
+11:54:43.994 I/RTC: ICE FAILED          ← 又是 15 秒
+```
+
+对比 10:43 那次能出画的会话：
+
+```
+10:43:31.689 I/RTC: ICE CHECKING
+10:43:31.734 I/RTC: Answer ready (2582B, 2 candidate(s), gathering COMPLETE)
+10:43:31.749 I/RTC: ICE CONNECTED       ← 15 毫秒
+```
+
+**CHECKING → FAILED，从来到不了 CONNECTED。** `sent=0KB` 也一直不动 —— 编码器根本没被
+要求发数据，所以浏览器那侧是一片黑（不是"花了""卡了"，是一个字节都没到）。
+
+### 151.2 我们只做了单向的候选
+
+第 147 章修的是「answer 里没有 `a=candidate` 就别发」——那只保证**浏览器知道我们在哪**。
+反方向一直是赌：赌页面那份 offer 里带了自己的候选。
+
+这次日志里 answer 有 3~5 个候选（我们这边 gathering 是好的），但 ICE 还是不通，
+那就只剩一种解释：**我们不知道浏览器在哪** —— offer 里一个候选都没有，或者候选是
+`<uuid>.local` 这种我们解析不了的名字。
+
+于是补上反方向：
+
+```
+页面  pc.onicecandidate → ws.send('IC <mid>|<mline>|<candidate>')
+服务端 addCandidate()   → 建好 PeerConnection 之前先排队，建好后 flush
+```
+
+排队是必须的：页面 gather 完就立刻逐条发，而 offer 还在等 `waitIce` ——
+候选比 offer 先到是常态。（这一点第一版还写错了：`answer()` 开头就 `closePeer()`，
+而 `closePeer()` 会清队列，等于把刚接住的候选全扔了。现在的顺序是「先接住快照 →
+closePeer → 建 PC → 放回快照 → flush」。）
+
+同时把 `waitIce` 的上限从 2 秒压到 600 毫秒：候选改成逐条送以后，"集齐再发"没有意义，
+那 2 秒纯粹是用户点开浏览器后的黑屏时间。
+
+### 151.3 把 mDNS 写进日志，别再靠猜
+
+如果候选真是 `<uuid>.local`，native WebRTC 解析不了（`rtc_use_mdns` 在 Android SDK 里
+默认不开），那这条路**只能**退回 MJPEG。但这一版没有任何证据能区分「没有候选」和
+「候选是 mDNS」，所以加了这一行：
+
+```
+RTC: Offer received (3128B, 3 candidate(s) inside)
+RTC:   peer candidate: candidate:1 1 udp 2122260223 192.168.31.23 51234 typ host ...
+```
+
+下次日志里看到 `xxxx.local` 就锁定是它，看到真实 IP 就是别的原因。**先能判断，再动手改。**
+
+### 151.4 黑屏半分钟：失败要快
+
+`FAILED` 之前那段 15 秒是 ICE 自己的超时，页面干等；三次重试就是 45 秒以上黑屏。
+现在三层一起收：
+
+```
+页面看门狗   4 秒没出画就自己判失败（局域网正常建链是几十毫秒）
+服务端        ICE FAILED 立刻 broadcast("ERR ice-failed")，别让页面等超时
+重试次数      3 次 → 1 次，然后直接切 MJPEG
+```
+
+界面上的差别是「黑 3 秒」还是「黑半分钟」。退到 MJPEG 之后至少能看到画面（10fps），
+它在浏览器模式下必须由服务端先把解码器挪回 SurfaceView（`browserFallbackToMjpeg()`，
+第 148 章的教训），这条没动。
+
+`FAILED` 和 `DISCONNECTED` 也分开了：后者可能只是切后台抖一下，拿它去切 MJPEG
+会把本来能恢复的画面扔掉 —— 只有 FAILED 是不可逆的。
+
+### 151.5 静音：不给调试开关留例外
+
+用户连着两轮说同一件事，第二次说得很准：「**不是静音车机端，是静音手机端**」。
+
+日志证明这台设备一直在出声（`AudioTrack opened … output speaker`、`playing`），
+而且**没有** `AUD: Local output muted` —— 说明 `setMuted(true)` 根本没被调用。
+
+原因是判据里那个例外：`browserMode() && localAudio() != true`。`localAudio` 是调试栏
+「本机音频」那颗开关，用户以前调试时打开过、持久化留成了 true，于是浏览器模式下
+"要不要静音"永远算成 false。日志被清过一次，那颗按钮的点击记录也就没了 ——
+**一个调试开关能静默改变正式行为，这本身就是错的**。
+
+改成：
+
+```kotlin
+au.setMuted(p.browserMode())      // 浏览器模式一律静音，没有例外
+```
+
+「本机音频」只在投屏模式（浏览器模式关着）下有意义；在浏览器模式下点它会给出
+明确提示「这台设备始终静音，声音从浏览器出」，而不是让用户以为点开了就该有声音。
+
+### 151.6 地址：一条 + 可点
+
+功能上一版就有了（点击弹全部候选），但用户看不到 —— 那一行地址长得跟普通文字一样。
+这次给它加下划线（`Paint.UNDERLINE_TEXT_FLAG`），提示区也写一行「点地址可看全部候选」。
+**没有视觉线索的交互等于没有。**
+
+### 151.7 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **471 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| 页面行为桩 | 12 项全过 |
+| dex 抽查 | `peer candidate` / `Offer received` / `Remote candidate added` / `ice-failed` / `点地址可看全部候选` 各就位 |
+| `aapt2 dump badging` | `versionCode='164' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点（下一份日志按这个顺序看）：
+
+1. `AUD: Local output muted` 必须出现 —— 出现就说明这台设备真的不出声了。
+2. `RTC: Offer received (…, N candidate(s) inside)` 和随后的 `peer candidate:` 那几行：
+   - `N = 0` → 页面的 gathering 没跑，靠 trickle 补；
+   - 地址是 `xxxx.local` → mDNS，RTC 这条路走不通，只能 MJPEG（那时我们应该在
+     `ICE FAILED` 后 3 秒内切过去，屏幕上能看到画面）；
+   - 地址是真实 IP → 那就不是候选的问题，继续往上查。
+3. `Remote candidate added`：页面 trickle 过来的候选有没有被加进去。
+4. 最好情况：`ICE CONNECTED` + `outbound-rtp fps=… sent=…KB` 一起出现。
+5. 最坏情况：`ICE FAILED` → `画面连接失败，正在切换到兼容模式` → 有画面（MJPEG）。
