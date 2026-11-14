@@ -94,6 +94,19 @@ class WebBridge(
          * @return 要回给该页面的指令，空串表示不回
          */
         fun onViewport(w: Int, h: Int, refit: Boolean): String
+
+        /**
+         * 页面 trickle 过来的一条 ICE 候选。
+         *
+         * 方向必须是双向的：answer 里内联我们的候选，只保证浏览器知道我们在哪；
+         * 页面那份 offer 里**可能一个候选都没有**（个别车机 WebView 的 gathering
+         * 不跑），那时 ICE 只能一路 CHECKING 到 15 秒超时，画面永远是黑的。
+         *
+         * @param mid       SDP 里的 media id
+         * @param index     m-line index
+         * @param candidate 形如 `candidate:1 1 udp 2130706431 192.168.31.23 51234 typ host`
+         */
+        fun onRtcCandidate(mid: String, index: Int, candidate: String)
     }
 
     private var server: ServerSocket? = null
@@ -622,6 +635,16 @@ class WebBridge(
                         AppLog.i("WEB", "Browser stopped playing on request, the slot is free")
                     }
                 }
+                // trickle 候选：`IC <mid>|<mline index>|<candidate>`。
+                // 用竖线分隔是因为 candidate 本身带空格（`typ host generation 0`）。
+                s.startsWith("IC ") -> {
+                    val p = s.substring(3).split('|', limit = 3)
+                    if (p.size < 3) {
+                        return
+                    }
+                    val index = p[1].toIntOrNull() ?: 0
+                    listener.onRtcCandidate(p[0], index, p[2])
+                }
                 // RTC 信令：`RTC <offer sdp 原文>`
                 s.startsWith("RTC ") -> {
                     val offer = s.substring(4)
@@ -980,6 +1003,7 @@ class WebBridge(
     try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ startMjpeg(); return; }
     try{ pc.addTransceiver('video',{direction:'recvonly'}); }catch(e){}
     pc.ontrack=function(ev){
+      if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
       var st=(ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
       try{ vv.srcObject=st; }catch(e){}
       if(vv.play) vv.play();
@@ -992,19 +1016,35 @@ class WebBridge(
       if(st!=='failed' && st!=='closed') return;
       rtcFail();
     };
+    // **候选必须双向走**：offer 里带候选只在我们这边 gathering 正常时才成立，
+    // 个别车机 WebView 的 gathering 直接不跑，那份 offer 一个候选都没有，
+    // 服务端就永远不知道浏览器的地址 —— 表现是「打开后一直黑屏」（第 151 章）。
+    // 所以每条候选单独送一份，服务端缓存着等 PeerConnection 建好再加。
+    pc.onicecandidate=function(ev){
+      if(!ev || !ev.candidate) return;
+      var c=ev.candidate;
+      try{
+        ws.send('IC '+(c.sdpMid||'0')+'|'+(c.sdpMLineIndex==null?0:c.sdpMLineIndex)
+                +'|'+c.candidate);
+      }catch(e){}
+    };
     pc.createOffer().then(function(o){
       return pc.setLocalDescription(o);
     }).then(function(){
       waitIce(0);
     }).catch(function(){ startMjpeg(); });
-    // 兜底：20 秒还没出画就退回 MJPEG（既不报错也不连上的极端情况）
-    setTimeout(function(){ if(mode==='') startMjpeg(); },20000);
+    // **看门狗**：4 秒还没出画就自己判失败。ICE 从连不上到超时是 15 秒，
+    // 干等就是半分钟黑屏（现场日志里就是这样：11:54:11 开始、11:54:26 才 FAILED）；
+    // 局域网里建链正常只要几十毫秒，4 秒还没起来基本就是起不来了。
+    if(rtcWatch){ clearTimeout(rtcWatch); }
+    rtcWatch=setTimeout(function(){ rtcWatch=0; if(mode!=='rtc') rtcFail(); },4000);
   }
-  var rtcTries=0;
+  var rtcTries=0, rtcWatch=0;
   function closePc(){ if(pc){ try{ pc.close(); }catch(e){} pc=null; } }
-  // 连不上先自己重试几次，**不整页刷新** —— 刷新会把 AudioContext 一起丢了，
-  // 声音就得再点一次才回来。只有「已经出过画再断」才值得整页重来。
+  // 连不上先自己重试**一次**就退回 MJPEG —— 再多的重试也只是让黑屏时间翻倍。
+  // 只有「已经出过画再断」才值得整页重来（那样才可能恢复硬件直通）。
   function rtcFail(){
+    if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
     if(mode==='rtc'){
       closePc();
       tip.textContent='连接断开，正在重连…';
@@ -1014,8 +1054,8 @@ class WebBridge(
     }
     closePc();
     rtcTries++;
-    if(rtcTries<=3){
-      tip.textContent='正在连接…（第 '+rtcTries+' 次）';
+    if(rtcTries<=1){
+      tip.textContent='正在连接…';
       tip.style.display='block';
       setTimeout(startRtc,250);
     } else {
@@ -1025,14 +1065,16 @@ class WebBridge(
       tip.textContent='画面连接失败，正在切换到兼容模式…';
       tip.style.display='block';
       try{ if(ws && ws.readyState===1) ws.send('MJ'); }catch(err){}
-      setTimeout(function(){ startMjpeg(); },1500);
+      setTimeout(function(){ startMjpeg(); },800);
     }
   }
   function AppLogLine(s){ /* 页面没有日志面板，占位保持语义清晰 */ }
 
   function waitIce(n){
     if(!pc) return;
-    if(pc.iceGatheringState==='complete' || n>40){
+    // 最多等 600ms：候选已经改成逐条 trickle（见 pc.onicecandidate），
+    // 没必要为了「集齐再发」白等两秒 —— 用户看到的是「点开浏览器两秒黑屏」。
+    if(pc.iceGatheringState==='complete' || n>12){
       try{ ws.send('RTC '+(pc.localDescription?pc.localDescription.sdp:'')); }
       catch(e){ startMjpeg(); }
       return;

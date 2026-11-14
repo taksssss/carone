@@ -203,6 +203,26 @@ internal class RtcVideo {
             lastError = "video track is not ready"
             return null
         }
+        // offer 里带几个候选是「ICE 能不能通」的第一手证据：0 个就意味着页面
+        // 的 gathering 没跑起来（个别车机 WebView 会这样），那条路只能靠页面
+        // 后续的 trickle 补（见 [addCandidate]）。
+        //
+        // **地址也打出来**：Chrome/WebView 会把 host 候选的 IP 换成
+        // `<uuid>.local`（mDNS 隐私保护），而 native WebRTC 解不了这种名字 ——
+        // 那时 ICE 会一路 CHECKING 到超时，日志里只有这一行能证明是它。
+        val inside = offerCandidates(offer)
+        AppLog.i("RTC", "Offer received (" + offer.length + "B, "
+                + inside.size + " candidate(s) inside)")
+        for (c in inside.take(3)) {
+            AppLog.i("RTC", "  peer candidate: " + c)
+        }
+        // 候选可能比 offer 先到（页面 gather 完就先发了小包，而 offer 还在等
+        // waitIce 的那 600ms）—— closePeer 会清队列，所以先接住，建好 PC 再放回去
+        val early = ArrayList<IceCandidate>()
+        synchronized(pending) {
+            early.addAll(pending)
+            pending.clear()
+        }
         closePeer()
         try {
             val cfg = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>())
@@ -222,6 +242,9 @@ internal class RtcVideo {
                 lastError = "setRemoteDescription failed (the offer is malformed?)"
                 return null
             }
+            // 页面在 offer 之后陆续 trickle 过来的候选，这一刻之前只能排队
+            synchronized(pending) { pending.addAll(early) }
+            flushPending(conn)
             val answerSdp = awaitAnswer(conn) ?: run {
                 lastError = "createAnswer failed"
                 return null
@@ -354,8 +377,7 @@ internal class RtcVideo {
     }
 
     /** 等 ICE 候选收齐（最多 [ICE_WAIT_MS]），然后取 localDescription。 */
-    private fun waitCandidates(conn: PeerConnection): String? {
-        val deadline = System.currentTimeMillis() + ICE_WAIT_MS
+    private fun waitCandidates(conn: PeerConnection): String? {        val deadline = System.currentTimeMillis() + ICE_WAIT_MS
         while (System.currentTimeMillis() < deadline) {
             if (conn.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
                 break
@@ -376,6 +398,17 @@ internal class RtcVideo {
             }
         }
         return n
+    }
+
+    /** SDP 里的候选原文（去掉 `a=` 前缀），诊断 mDNS / 不可达地址时直接看这一行。 */
+    private fun offerCandidates(sdp: String): List<String> {
+        val out = ArrayList<String>(8)
+        for (line in sdp.lineSequence()) {
+            if (line.startsWith("a=candidate:")) {
+                out.add(line.substring(2))
+            }
+        }
+        return out
     }
 
     private fun awaitSetRemote(conn: PeerConnection, sdp: SessionDescription): Boolean =
@@ -433,9 +466,12 @@ internal class RtcVideo {
                 // （现场表现就是「一开始糊/卡，过十几秒才清楚」）。
                 applyBitrate(sender)
                 onState?.invoke("connected")
-            } else if (state == PeerConnection.IceConnectionState.FAILED
-                || state == PeerConnection.IceConnectionState.DISCONNECTED
-            ) {
+            } else if (state == PeerConnection.IceConnectionState.FAILED) {
+                // **FAILED 和 DISCONNECTED 要分开**：DISCONNECTED 可能只是抖一下
+                // （切后台、对端短暂丢包），这时切 MJPEG 会把本来能恢复的画面扔掉；
+                // FAILED 是不可逆的，继续等只会让用户对着黑屏多站十几秒。
+                onState?.invoke("failed")
+            } else if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
                 onState?.invoke("lost")
             }
         }
@@ -453,6 +489,66 @@ internal class RtcVideo {
         override fun onTrack(p0: RtpTransceiver?) = Unit
     }
 
+    // ------------------------------------------------------------ trickle
+    //
+    // 非 trickle（answer 里内联候选）只解决了「浏览器拿不到我们的地址」。反方向没有解：
+    // 页面那份 offer 里若一个 `a=candidate` 都没有，我们永远不知道浏览器监听在哪个
+    // 地址上，ICE 只能一路 CHECKING 到 15 秒超时 —— 现场就是「打开后一直黑屏」，
+    // 日志里 `outbound-rtp sent=0KB`、`ICE FAILED` 各来一遍（第 151 章）。
+    //
+    // 所以候选改成**双向**：页面 offer 照旧（快路径），同时把每个候选单独送过来。
+    // 这里要缓存 —— 候选可能在 PeerConnection 建好之前就到达（页面先发 offer 再 gather）。
+
+    private val pending = ArrayList<IceCandidate>()
+
+    /**
+     * 收一条页面 trickle 过来的候选。
+     *
+     * @param cand 形如 `candidate:1 1 udp 2130706431 192.168.31.23 51234 typ host`
+     */
+    fun addCandidate(mid: String, index: Int, cand: String) {
+        if (cand.isEmpty()) {
+            return
+        }
+        val c = IceCandidate(mid, index, cand)
+        val conn = pc
+        if (conn == null) {
+            synchronized(pending) {
+                if (pending.size < MAX_PENDING_CANDIDATES) {
+                    pending.add(c)
+                }
+            }
+            return
+        }
+        try {
+            conn.addIceCandidate(c)
+            AppLog.i("RTC", "Remote candidate added (" + mid + "/" + index + ") " + cand)
+        } catch (t: Throwable) {
+            AppLog.w("RTC", "Cannot add the remote candidate ("
+                    + t.javaClass.simpleName + ") " + cand)
+        }
+    }
+
+    private fun flushPending(conn: PeerConnection) {
+        val list: List<IceCandidate>
+        synchronized(pending) {
+            list = ArrayList(pending)
+            pending.clear()
+        }
+        for (c in list) {
+            try {
+                conn.addIceCandidate(c)
+                AppLog.i("RTC", "Remote candidate added from the queue: " + c.sdp)
+            } catch (t: Throwable) {
+                AppLog.w("RTC", "Cannot add a queued candidate ("
+                        + t.javaClass.simpleName + ")")
+            }
+        }
+        if (list.isNotEmpty()) {
+            AppLog.i("RTC", "Flushed " + list.size + " candidate(s) that arrived early")
+        }
+    }
+
     fun closePeer() {
         try {
             pc?.close()
@@ -462,6 +558,8 @@ internal class RtcVideo {
         pc = null
         sender = null
         connectedAt = 0L
+        // 旧连接的候选对新连接没用，留着只会在下一轮被加到一个无关的 PC 上
+        synchronized(pending) { pending.clear() }
     }
 
     fun stop() {
@@ -515,5 +613,8 @@ internal class RtcVideo {
         const val MAX_BITRATE_BPS = 12_000_000
         const val MIN_BITRATE_BPS = 2_500_000
         const val MAX_FPS = 30
+
+        /** 提前到达的候选最多排这么多（一台机器通常 3~8 条，不会更多）。 */
+        const val MAX_PENDING_CANDIDATES = 32
     }
 }

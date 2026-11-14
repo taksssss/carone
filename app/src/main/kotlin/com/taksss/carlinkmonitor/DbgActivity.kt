@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -2529,14 +2530,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val on = !p.localAudio()
             p.setLocalAudio(on)
             (v as Button).text = if (on) "本机音频:开" else "本机音频:关"
-            // 静音与否重新算一遍：这颗开关就是判据之一（见 [syncLocalAudioMute]）
+            // 静音重新算一遍：浏览器模式下这一路始终是静音的（见 [syncLocalAudioMute]）
             syncLocalAudioMute()
             AppLog.w(TAG, if (on)
                 "Local audio playback forced ON (debug): this device's own CarLife audio will be "
                         + "decoded and played here, and the tunnel-audio reminder is suppressed"
             else "Local audio playback back to default: a self-connection leaves audio to the car "
                     + "head unit and only counts the bytes")
-            hint(if (on) "本机音频已打开：连接本机时也由这里出声（下一次连接生效）" else "本机音频已关闭：本机自连仍由车机出声")
+            hint(if (on) {
+                if (prefs?.browserMode() == true) {
+                    "已打开本机音频，但浏览器模式下这台设备始终静音（声音从浏览器出）"
+                } else {
+                    "本机音频已打开：连接本机时也由这里出声（下一次连接生效）"
+                }
+            } else {
+                "本机音频已关闭：本机自连仍由车机出声"
+            })
         }
         bar.addView(localAudioBtn, smallLp())
 
@@ -4083,9 +4092,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /**
      * 车机这一路（AudioTrack）该不该静音。
      *
-     * **浏览器模式下永远静音**：声音只走浏览器（页面 Web Audio）。以前试过「谁在放
-     * 就谁出声」的分工（按页面来源判断），结果是两头都不出声、或者两头都出声轮着来 ——
-     * 用户要的很直接：浏览器模式，车联小屏不出声。
+     * **浏览器模式下永远静音，连调试开关「本机音频」也不看。**
+     *
+     * 用户连着两轮提同一件事：先是「本机打开网页，声音混进车联又从网页出来、
+     * 循环播放」，再是「浏览器模式，手机端还是有声音」。两次实测都指向同一个事实 ——
+     * 只要这台设备在出声，用户听到的就是它，而不是浏览器。所以浏览器模式下
+     * 声音**只从浏览器出**，这里没有例外。
+     *
+     * 「本机音频」那颗调试开关只在投屏模式下有意义（浏览器模式关着时）。
      *
      * 静音**不拆轨**：拆掉就没有解码、没有混音，也就没东西可送出去了。
      * `setMuted` 自己会判断「没变就不动」，所以每秒调一次也不会刷日志。
@@ -4093,8 +4107,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun syncLocalAudioMute() {
         val p = prefs ?: return
         val au = audio ?: return
-        // 「本机音频」是调试开关（默认关）：打开就两处一起响，用来验证音频链路
-        au.setMuted(p.browserMode() && p.localAudio() != true)
+        au.setMuted(p.browserMode())
     }
 
     private fun startBrowser() {
@@ -4160,6 +4173,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     // 要重连的那条路径必须回 UI 线程（见 applyBrowserViewport）
                     val sug = applyBrowserViewport(w, h, refit)
                     return "SUG " + sug[0] + " " + sug[1]
+                }
+
+                override fun onRtcCandidate(mid: String, index: Int, candidate: String) {
+                    // 页面 trickle 的候选：offer 里没有 a=candidate 的那类浏览器
+                    // 只能靠这条路把地址送过来（见 WebBridge.Listener）
+                    rtcVideo?.addCandidate(mid, index, candidate)
                 }
 
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
@@ -4318,6 +4337,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val r = RtcVideo()
         r.onState = { st ->
             AppLog.i("RTC", "Browser video: " + st)
+            // ICE FAILED 是不可逆的：**立刻**让页面别再等（它自己等 15 秒超时），
+            // 好尽快退回 MJPEG —— 用户看到的差别是「黑 3 秒」还是「黑半分钟」
+            if (st == "failed") {
+                web?.broadcast("ERR ice-failed")
+            }
             ui.post { updateBrowserStat() }
         }
         if (!r.start(plan[0], plan[1])) {
@@ -4426,13 +4450,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         url.setTextColor(Ui.PRIMARY)
         url.textSize = 18f
         url.gravity = Gravity.CENTER
+        // 下划线 = 「这里能点」：默认只显示一条（见 [browserUrls]），点开才看全部候选。
+        // 不给任何视觉线索的话，用户根本不会去点那一行地址
+        url.paintFlags = url.paintFlags or Paint.UNDERLINE_TEXT_FLAG
         col.addView(url)
         browserUrlText = url
-        // 默认只显示一条（见 [browserUrls]）；点一下看全部候选
+        // 默认只显示一条；点一下看全部候选
         url.setOnClickListener { showBrowserAddresses() }
 
         val tip = TextView(this)
         tip.text = "在车机的浏览器里打开上面的地址\n" +
+                "点地址可看全部候选\n" +
                 "本机不显示画面，触摸在浏览器里点\n" +
                 "声音由浏览器播放（本机不再出声）"
         tip.setTextColor(Color.GRAY)
