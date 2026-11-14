@@ -15424,3 +15424,86 @@ WebCodecs 解。我们这边是「解到纹理 → WebRTC 再编一次」，一�
 2. 声音：连续放十几分钟不该越来越滞后；点遮罩开始出声后不该有「一顿一顿」。
 3. 若页面里 `AudioWorklet` 不可用，日志会走老路，声音质量回到上一版 —— 那时告诉我，
    我改成「MSE 优先」的路线。
+
+---
+
+## 第 159 章 浏览器画面：不再重编码，也不再解本机的码
+
+上一条留下的判断是「浏览器这条路多了一次硬件重编码」。这一章把它拆掉。
+
+### 159.1 为什么重编码是死路
+
+同一份日志里两个数字放一起就够了：
+
+```
+02:26:20.942 I/RTC: outbound-rtp fps=13.0 target=5247kbps
+02:26:29.901 I/DBG: VID: fed 796 | rendered 747 | ... 21fps
+```
+
+解码端 21fps，编码端 13fps —— **瓶颈在重编码**，不在链路也不在解码器。
+而重编码唯一的作用是「让浏览器能通过 WebRTC 收到画面」，可我们要的画面本来就是
+对端编好的那一份。所以最省的那一步是**一个字都不改地转出去**。
+
+### 159.2 现在的链路
+
+```
+手机（对端） → VIDEO 通道 → AvcStream（拼帧） → WebSocket → 浏览器 MediaSource
+                                    ↓
+                        （本机不再解码、不再编码、不再抓帧）
+```
+
+- 服务端 `pushVideo(au, key)`：AU 原样入队，二进制帧 `[2][flags][annex-b]`
+- 参数集 `pushVideoConfig(w,h,sps,pps)`：`[1][w:2][h:2][spsLen:2][sps][ppsLen:2][pps]`，
+  新页面连上（`H`）时自动补发一份
+- 页面：`toAvcc()` 把 Annex-B 改写成 4 字节长度前缀 → 封装成 fMP4 分片 → `appendBuffer`
+- 音频帧也带上类型头（`[0][pad]`，补成 2 字节是为了让页面用 `Int16Array(buf,2)` 直接套在 PCM 上，不复制）
+
+`startBrowser()` 里那句 `Rtc.ensure()` / `ensureRtcVideo()` 一起删了 —— 不再加载
+webrtc 的 so、不再建 PeerConnection、不再有 ICE（VPN 环境下必挂的那条路整个不存在了）。
+
+### 159.3 视频队列的丢法
+
+视频不能像音频那样「丢最旧的」：丢一张 P 图，页面解出来就是花屏（第 157 章的老账）。
+所以 `Ws.sendVideo` 有自己的预算：
+
+```
+字节预算 3MB / 180 帧；超了 → 队列清空 + videoKeyOnly = true + 发一条 VRESET
+页面收到 VRESET → 清 MediaSource，等下一个关键帧重新起步
+```
+
+### 159.4 MJPEG 整条删掉
+
+页面里的 `startMjpeg` / `/stream` 拉流 / `MJ` 指令 / 面板里的「视频通道」全删了。
+目标浏览器都是 Chromium 内核，MSE 一定支持；真不支持时页面会说清
+「这个浏览器没有 Media Source，放不了画面」——比给一条 10fps 的糊图强。
+
+服务端 `FramePump` 也不再启动（`startBrowser()` 里那句 `attachPump()` 拿掉），
+少一条 PixelCopy + JPEG 的常驻线程。
+
+### 159.5 44.1kHz：把归一化挪到我们这边
+
+用户的原话是「音频还是只有 48kHz 的正常」。播放器本身是按源采样率算的，
+但「源采样率」这个变量一旦和对端实际送来的不一致，声音就会变调/变速 ——
+而这种错在车机上没法现场判断。
+
+所以 tap 出去之前先归一化（`tapNormalize`）：不是 48k/立体声就用
+`Resample.Stream` 转成 48k/立体声；已经是就**原样透传**（不复制、不重采样）。
+页面拿到的永远是 48000，`step = 1`，页面上不再有任何重采样。
+
+### 159.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **474 通过 / 0 失败** |
+| fMP4 封装测试（`.tmp/mse_test.js`，新） | **21 通过 / 0 失败** —— 递归校验每个 box 的长度自洽、avcC 布局、AVCC 改写 |
+| 页面行为桩（`.tmp/pageharness.js`，扩写） | **15 项全过** —— 桩里补了 MediaSource/SourceBuffer，现在真的会走「参数集 → init → 关键帧 → updateend → 出画 → 比例提示」 |
+| dex 抽查 | `MediaSource` / `avc1.` / `VRESET` / `H.264 直传` 各就位 |
+| `aapt2 dump badging` | `versionCode='172' versionName='0.3.0'` |
+
+真机看点：
+
+1. 日志里不会再出现 `outbound-rtp` —— 那意味着这条路真的不编码了。
+2. 画面延迟应该明显下降（少了一次解码 + 一次编码）；帧率跟着对端走（通常 30）。
+3. 万一浏览器不支持 MSE，页面会直接说明原因，不再有 10fps 的糊图。
+4. 44.1kHz 的对端：日志里会出现一行 `Browser audio: 44100Hz/2ch -> 48000Hz/2ch`。

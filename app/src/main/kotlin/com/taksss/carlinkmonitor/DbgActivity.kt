@@ -808,8 +808,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 本机打开网页也一样：同一份 PCM 只有一个播放器在放，才不会有回声
             val w = web
             if (prefs?.browserMode() == true && w != null) {
-                w.pushAudio(b, off, len)
-                pageAudioBytes += len.toLong()
+                // **统一成 48kHz 双声道再送**。页面那边就不做任何重采样了 ——
+                // 44.1kHz 那种「只有 48k 正常」的现场，重采样这一步放在我们这边
+                // （[Resample.Stream] 是已经在导航链路上验证过的），页面的播放器
+                // 只负责「按 48k 往外放」，少一个会错的环节。
+                val out = tapNormalize(b, off, len)
+                if (out != null) {
+                    w.pushAudio(out, 0, out.size)
+                    pageAudioBytes += out.size.toLong()
+                }
             }
         }
         au.start()
@@ -1338,6 +1345,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun peerMode(): Boolean = prefs?.connMode() == Prefs.MODE_PEER
 
+    /**
+     * 浏览器模式下画面走「压缩帧直传」：本机不解码，页面用 MSE 解。
+     *
+     * 判据是「浏览器模式 + WebBridge 起来了」—— 服务没起来时没有接收方，
+     * 那时仍然要正常解码，不然本机也黑。
+     */
+    private fun browserPass(): Boolean = prefs?.browserMode() == true && web != null
+
+    /** 上一次推给页面的视频参数集尺寸（变了才重推）。 */
+    private var videoCfgW = 0
+    private var videoCfgH = 0
+
     /** 一帧（按时戳/切片头拼好的）到了：先读 SPS 定尺寸，再交给解码器。 */
     private fun onAccessUnit(au: ByteArray, ts: Long, chunks: Int) {
         if (au.size < 5) {
@@ -1378,6 +1397,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     updateHomeRes()
                 }
             }
+            if (browserPass()) {
+                // 参数集只在尺寸变化时重发一次；页面靠它建 fMP4 的 init segment
+                val sps = avc?.sps()
+                val pps = avc?.pps()
+                if (wh != null && sps != null && pps != null
+                        && (wh[0] != videoCfgW || wh[1] != videoCfgH)
+                ) {
+                    videoCfgW = wh[0]
+                    videoCfgH = wh[1]
+                    web?.pushVideoConfig(wh[0], wh[1], sps, pps)
+                }
+                web?.pushVideo(au, AvcStream.startsWithIdr(au))
+                return
+            }
             if (useM3) {
                 m3?.feed(au)
             } else {
@@ -1414,6 +1447,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
+        if (browserPass()) {
+            // **浏览器模式下本机不解码。**
+            //
+            // 画面走「压缩帧直传 + 页面 MSE」：手机只管把对端的 H.264 原样转发出去。
+            // 以前是「解到纹理 → WebRTC 再编一次」，那次重编码就是日志里
+            // `outbound-rtp fps=13` 的来源（解码端明明是 21fps）。省掉它，CPU、
+            // 发热、延迟一起降。
+            decodeOnRtc = false
+            AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
+            return
+        }
         if (useM3) {
             // media3 的输出面在它自己手里，我们拿不到 —— 浏览器模式只能走 MJPEG
             decodeOnRtc = false
@@ -4105,6 +4149,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (hadViewport) {
                 updateBrowserStat()
             }
+            // 浏览器模式下本机压根没起解码器（画面是压缩帧直传给页面的），
+            // 退回投屏画面时得把它挂回来，否则本机是一块黑
+            val sv = surfaceView
+            if (sv != null && sv.holder.surface.isValid) {
+                startDecoder(sv.holder, false)
+            }
             // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着）
             syncLocalAudioMute()
             return
@@ -4112,6 +4162,52 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
+    }
+
+    /** 浏览器音频归一化的目标格式。页面那边不再做重采样，全靠这个值。 */
+    private val TAP_RATE = 48000
+
+    /** 归一化用的状态化重采样器（对端不是 48k 立体声时才建）。 */
+    private var tapRs: Resample.Stream? = null
+    private var tapSrcRate = 0
+    private var tapSrcCh = 0
+
+    /**
+     * 浏览器这一路的 PCM 归一化：不管对端是 44.1k 还是 48k、单声道还是双声道，
+     * 出去的一律是 **48kHz / 双声道 / 16bit**。
+     *
+     * 为什么要在这里归一：用户现场「只有 48kHz 的正常，44.1kHz 的不正常」。
+     * 页面的播放器本来也能按源采样率放，但那条路上多一个「源采样率」变量，
+     * 一旦它和对端实际送来的不一致，声音就是变调/变速 —— 而这种错在车机上
+     * 根本没法现场判断。归一化之后页面只做一件事：按 48k 往外放。
+     *
+     * 48k 双声道时**直接透传**（不复制、不重采样），这条是最常见的路径。
+     */
+    private fun tapNormalize(b: ByteArray, off: Int, len: Int): ByteArray? {
+        if (len <= 0) {
+            return null
+        }
+        val parts = audio?.format()?.split('x')
+        val r = parts?.getOrNull(0)?.toIntOrNull() ?: TAP_RATE
+        val c = parts?.getOrNull(1)?.toIntOrNull() ?: 2
+        if (r == TAP_RATE && c == 2) {
+            if (tapRs != null) {
+                tapRs = null
+                tapSrcRate = 0
+                tapSrcCh = 0
+            }
+            return if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
+        }
+        val rs = tapRs
+        if (rs == null || tapSrcRate != r || tapSrcCh != c) {
+            tapRs = Resample.Stream(r, c, TAP_RATE, 2)
+            tapSrcRate = r
+            tapSrcCh = c
+            AppLog.i(TAG, "Browser audio: " + r + "Hz/" + c + "ch -> " + TAP_RATE + "Hz/2ch")
+        }
+        val src = if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
+        val out = tapRs?.convert(src) ?: return null
+        return if (out.isEmpty()) null else out
     }
 
     /**
@@ -4136,12 +4232,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun startBrowser() {
-        // WebRTC 单例先建起来：它的成败决定浏览器页面走 WebRTC 还是退回 MJPEG，
-        // 所以要在页面被打开之前就知道结果（页面靠 CFG 帧读）。
-        val rtcOk = Rtc.ensure(this)
-        AppLog.i("WEB", "Browser mode: WebRTC " + (if (rtcOk) "ready" else "unavailable ("
-                + (Rtc.lastError ?: "unknown") + "), falling back to MJPEG"))
-        ensureRtcVideo()
+        // **不再初始化 WebRTC。** 画面改成「压缩帧直传 + 页面 MSE」之后，
+        // 手机这边既不解码也不编码：省掉一次硬件编码、省掉 ICE（VPN 环境下必挂），
+        // 也省掉加载 webrtc 那套 so 的时间。
         var w = web
         if (w == null) {
             val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
@@ -4178,13 +4271,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
 
                 override fun audioFormat(): IntArray {
-                    // CarlifeAudio.format() 就是 "44100x2x16"，直接用它的真相来源，
-                    // 免得这里再维护一份「猜的采样率」
-                    val parts = audio?.format()?.split('x')
-                    val r = parts?.getOrNull(0)?.toIntOrNull() ?: 44100
-                    val c = parts?.getOrNull(1)?.toIntOrNull() ?: 2
-                    val b = parts?.getOrNull(2)?.toIntOrNull() ?: 16
-                    return intArrayOf(r, c, b)
+                    // 这是**送给浏览器的格式**，不是对端的格式：tap 出去之前已经
+                    // 归一化成 48kHz/双声道/16bit 了（见 [tapNormalize]），
+                    // 页面的播放器就按这个值往外放，不再做任何重采样。
+                    return intArrayOf(TAP_RATE, 2, 16)
                 }
 
                 override fun rtcReady(): Boolean = rtcVideo?.isRunning() == true
@@ -4212,23 +4302,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             w.start()
             web = w
         }
-        // 走 RTC 时画面不再上本机的 SurfaceView，抓帧只会抓到黑的 —— 别再白烧一遍
-        // PixelCopy + JPEG 的 CPU（那也是「帧率上不去」的一半原因）
-        if (rtcVideo?.isRunning() == true) {
-            pump?.stop()
-            pump = null
-            // 解码器还在往 SurfaceView 解的话，WebRTC 那边一帧都收不到 ——
-            // 必须重启一次把它挪到纹理上。已经在纹理上就别动，免得每次翻页都要等 IDR
-            if (page == PAGE_CAST && !decodeOnRtc) {
-                restartVideo("browser-on")
-            }
-        } else {
-            attachPump()
-        }
-        // 一句话交代这条会话走的是哪条路 —— 排查「WebRTC 没生效」时先看它
-        val rv = rtcVideo
-        AppLog.i("WEB", "Browser video path: " + (if (rv?.isRunning() == true) "WebRTC"
-                else "MJPEG (rtcVideo=" + (if (rv == null) "null" else "not running") + ")"))
+        // 帧泵（PixelCopy → JPEG）也一起关掉：页面既不看 MJPEG，本机也不解码，
+        // 留着它只是白烧 CPU
+        pump?.stop()
+        pump = null
+        AppLog.i("WEB", "Browser video path: compressed frames forwarded to the page (MSE)")
     }
 
     /**

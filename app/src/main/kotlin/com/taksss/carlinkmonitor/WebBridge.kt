@@ -61,6 +61,12 @@ class WebBridge(
         /**
          * 浏览器发来的 SDP offer → 返回 answer（含内联 ICE 候选）。
          *
+         * **页面已经不用这条路了**（改成压缩帧直传 + MSE），保留是为了 RtcVideo
+         * 那套代码还能单独验证；没有任何调用点。
+         *
+         * **页面已经不用这条路了**（改成压缩帧直传 + MSE），保留是为了 RtcVideo
+         * 那套代码还能单独验证；没有任何调用点。
+         *
          * 返回 null 表示这条路当前走不通，页面会退回 MJPEG。
          * **可能阻塞一两秒**（等候选收齐），所以只在 WS 读线程上调用。
          */
@@ -77,6 +83,12 @@ class WebBridge(
 
         /**
          * 页面说「这一轮 RTC 建不起来，请把我切成 MJPEG」。
+         *
+         * **也已无人调用**（页面不再有 MJPEG 这条路）。保留签名，免得 RtcVideo
+         * 相关的回归排查少一个入口。
+         *
+         * **也已无人调用**（页面不再有 MJPEG 这条路）。保留签名，免得 RtcVideo
+         * 相关的回归排查少一个入口。
          *
          * 服务端要先做一步真事：把解码器从 RTC 纹理挪回 SurfaceView、起帧泵 ——
          * 否则 `/stream` 抓到的是一块黑，页面切过去照样没画面。
@@ -199,6 +211,10 @@ class WebBridge(
         if (len <= 0) {
             return
         }
+        // 二进制帧统一带类型头：0 = PCM，1 = 视频参数集，2 = 视频帧。
+        // **补成 2 字节**是为了对齐：页面拿 `Int16Array(buf, 2)` 直接套在 PCM 上，
+        // 省一次 3KB 的拷贝（Int16Array 的字节偏移必须是偶数）。
+        val head = ByteArray(2)
         // **只有「正在看画面」的那一路拿音频。**
         //
         // 以前凡是 `soundOn` 的都发：本地浏览器多开一个标签页时，第二页虽然被 BUSY
@@ -213,8 +229,55 @@ class WebBridge(
             if (owner != null && w !== owner) {
                 continue
             }
-            w.sendBinary(pcm, off, len)
+            w.sendTyped(TYPE_AUDIO, head, pcm, off, len)
         }
+    }
+
+    /**
+     * 浏览器视频直传：把手机的压缩帧**原样**交给页面，由页面用 MSE 解。
+     *
+     * 为什么不走 WebRTC 了：那条路要「解到纹理 → 硬件 H.264 再编一次」，
+     * 编出来的帧率就是现场日志里的 `outbound-rtp fps=13`，而解码端明明是 21fps ——
+     * 车机上多一次重编码纯属自找卡顿。直传之后手机这边**连解码都不用做**。
+     *
+     * 从 VIDEO 通道的读线程调用，只入队。
+     */
+    fun pushVideo(au: ByteArray?, key: Boolean) {
+        if (au == null || au.size < 5) {
+            return
+        }
+        val w = videoClient ?: return
+        if (w.blocked) {
+            return
+        }
+        w.sendVideo(au, key)
+    }
+
+    /**
+     * 视频参数集（SPS/PPS）+ 画面尺寸。页面拿它建 fMP4 的 init segment。
+     *
+     * 只在 SPS 变化时调用；新页面连上来时会自动补发一份（见 `H` 的处理）。
+     */
+    fun pushVideoConfig(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
+        if (w <= 0 || h <= 0 || sps == null || sps.isEmpty() || pps == null || pps.isEmpty()) {
+            return
+        }
+        val b = ByteArray(8 + sps.size + pps.size)
+        b[0] = TYPE_CONFIG
+        b[1] = (w ushr 8).toByte()
+        b[2] = w.toByte()
+        b[3] = (h ushr 8).toByte()
+        b[4] = h.toByte()
+        b[5] = (sps.size ushr 8).toByte()
+        b[6] = sps.size.toByte()
+        System.arraycopy(sps, 0, b, 7, sps.size)
+        var at = 7 + sps.size
+        b[at++] = (pps.size ushr 8).toByte()
+        b[at++] = pps.size.toByte()
+        System.arraycopy(pps, 0, b, at, pps.size)
+        videoConfig = b
+        val cur = videoClient ?: return
+        cur.sendBinary(b, 0, b.size)
     }
 
     /**
@@ -485,6 +548,18 @@ class WebBridge(
         private val qLock = Object()
         private val ctrl = ArrayDeque<ByteArray>()
         private val audio = ArrayDeque<ByteArray>()
+        private val video = ArrayDeque<ByteArray>()
+
+        /** 视频队列里压着的字节数（比帧数更能反映「这条链路还跟得上吗」）。 */
+        private var videoBytes = 0
+
+        /**
+         * 刚从队列里丢过东西：接下来的 P 帧一个都不能发。
+         *
+         * 视频帧和音频不一样 —— 丢一张 P 图，后面的每一张都少了参考，页面那边
+         * 解出来就是花屏，一直到下一个 IDR。所以「过载」只能整段丢、等关键帧重来。
+         */
+        private var videoKeyOnly = false
 
         @Volatile
         var soundOn = false
@@ -508,6 +583,8 @@ class WebBridge(
             synchronized(qLock) {
                 ctrl.clear()
                 audio.clear()
+                video.clear()
+                videoBytes = 0
                 qLock.notifyAll()
             }
             closeQuietly(sock)
@@ -520,6 +597,60 @@ class WebBridge(
 
         fun sendBinary(b: ByteArray, off: Int, len: Int) {
             enqueue(audio, frameOf(OP_BIN, b, off, len))
+        }
+
+        /** 带类型字节的二进制帧（音频走这条，类型=0）。 */
+        fun sendTyped(type: Byte, head: ByteArray, b: ByteArray, off: Int, len: Int) {
+            head[0] = type
+            val buf = ByteArray(head.size + len)
+            System.arraycopy(head, 0, buf, 0, head.size)
+            System.arraycopy(b, off, buf, head.size, len)
+            enqueue(audio, frameOf(OP_BIN, buf, 0, buf.size))
+        }
+
+        /**
+         * 推一帧压缩视频。经过 WS 队列，但**有字节预算**：
+         *
+         * 链路跟不上时宁可整段丢掉、等下一个关键帧，也不能一张张挤 ——
+         * 挤的结果是延迟越堆越长，最后花屏 + 声画不同步。
+         */
+        fun sendVideo(au: ByteArray, key: Boolean) {
+            if (videoKeyOnly && !key) {
+                droppedVideo++
+                return
+            }
+            val buf = ByteArray(2 + au.size)
+            buf[0] = TYPE_VIDEO
+            buf[1] = if (key) 1 else 0
+            System.arraycopy(au, 0, buf, 2, au.size)
+            val f = frameOf(OP_BIN, buf, 0, buf.size)
+            synchronized(qLock) {
+                if (!alive) {
+                    return
+                }
+                if (videoBytes + f.size > MAX_VIDEO_BYTES || video.size > MAX_VIDEO_FRAMES) {
+                    // 整段丢：让页面清掉缓冲，从下一个关键帧重新起步
+                    droppedVideo += video.size + 1L
+                    video.clear()
+                    videoBytes = 0
+                    videoKeyOnly = true
+                    sendTextLocked("VRESET")
+                    if (!key) {
+                        qLock.notifyAll()
+                        return
+                    }
+                }
+                videoKeyOnly = false
+                video.addLast(f)
+                videoBytes += f.size
+                qLock.notifyAll()
+            }
+        }
+
+        /** 在持有 [qLock] 时入一条控制帧（`sendText` 会自己再加锁，这里不能重入）。 */
+        private fun sendTextLocked(t: String) {
+            val b = t.toByteArray(Charsets.UTF_8)
+            ctrl.addLast(frameOf(OP_TEXT, b, 0, b.size))
         }
 
         private fun enqueue(q: ArrayDeque<ByteArray>, f: ByteArray) {
@@ -543,12 +674,19 @@ class WebBridge(
                 while (alive) {
                     val f: ByteArray?
                     synchronized(qLock) {
-                        if (ctrl.isEmpty() && audio.isEmpty()) {
+                        if (ctrl.isEmpty() && audio.isEmpty() && video.isEmpty()) {
                             qLock.wait(500)
                         }
                         f = when {
                             ctrl.isNotEmpty() -> ctrl.removeFirst()
+                            // 音频排在视频前面：一帧音频只有 3KB，让它插在 30KB 的
+                            // 视频帧后面等，声音就会一顿一顿
                             audio.isNotEmpty() -> audio.removeFirst()
+                            video.isNotEmpty() -> {
+                                val v = video.removeFirst()
+                                videoBytes -= v.size
+                                v
+                            }
                             else -> null
                         }
                     }
@@ -609,11 +747,6 @@ class WebBridge(
                 s == "S0" -> {
                     soundOn = false
                 }
-                // 页面重试用尽，请求切 MJPEG（服务端会把解码器和帧泵换回来）
-                s == "MJ" -> {
-                    AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
-                    listener.onNeedMjpegFallback()
-                }
                 // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
                 // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
@@ -638,35 +771,6 @@ class WebBridge(
                         AppLog.i("WEB", "Browser stopped playing on request, the slot is free")
                     }
                 }
-                // trickle 候选：`IC <mid>|<mline index>|<candidate>`。
-                // 用竖线分隔是因为 candidate 本身带空格（`typ host generation 0`）。
-                s.startsWith("IC ") -> {
-                    val p = s.substring(3).split('|', limit = 3)
-                    if (p.size < 3) {
-                        return
-                    }
-                    val index = p[1].toIntOrNull() ?: 0
-                    listener.onRtcCandidate(p[0], index, p[2])
-                }
-                // RTC 信令：`RTC <offer sdp 原文>`
-                s.startsWith("RTC ") -> {
-                    val offer = s.substring(4)
-                    val ans = try {
-                        listener.onRtcOffer(offer)
-                    } catch (t: Throwable) {
-                        AppLog.w("WEB", "RTC signalling failed: " + t.javaClass.simpleName)
-                        null
-                    }
-                    if (ans != null) {
-                        videoClient = this
-                        sendText("ANS " + ans)
-                    } else {
-                        // MJ = 「这台机器这一轮只能走 MJPEG 了」。服务端会同时把解码器
-                        // 挪回 SurfaceView 并起帧泵，所以页面切过去**真的能看到画面**，
-                        // 而不是对着一块黑 <img> 等。
-                        sendText("MJ")
-                    }
-                }
                 // 页面准备好了，要一份配置
                 s == "H" -> {
                     val other = videoClient
@@ -678,11 +782,19 @@ class WebBridge(
                         sendText("BUSY")
                         return
                     }
+                    // 画面改成「压缩帧直传 + MSE」之后，占位不再由 RTC 那条路认领 ——
+                    // 页面一开口就把它给它，后面的页面照旧拿 BUSY。
+                    videoClient = this
                     val fmt = listener.audioFormat()
                     val pic = listener.pictureSize()
                     sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
-                            + " " + fmt.getOrElse(1) { 2 } + " "
-                            + (if (listener.rtcReady()) 1 else 0))
+                            + " " + fmt.getOrElse(1) { 2 } + " 1")
+                    // 参数集可能早就算出来了（SPS 在页面连上之前就解析过），补发一份；
+                    // 页面靠它建 fMP4 的 init segment，没有它就解不出一帧。
+                    val cfg = videoConfig
+                    if (cfg != null) {
+                        sendBinary(cfg, 0, cfg.size)
+                    }
                 }
             }
         }
@@ -772,6 +884,17 @@ class WebBridge(
 
     private var droppedAudio = 0L
 
+    private var droppedVideo = 0L
+
+    /**
+     * 最近一次的「视频参数集 + 尺寸」帧（带类型字节的那个 ByteArray）。
+     *
+     * 新页面可能在 SPS 早就解析完之后才连上来，那时 [pushVideoConfig] 不会再被调用；
+     * 所以这里留一份，`H` 时补发。
+     */
+    @Volatile
+    private var videoConfig: ByteArray? = null
+
     companion object {
         /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。 */
         const val DEFAULT_PORT = 8099
@@ -788,6 +911,16 @@ class WebBridge(
 
         /** 音频队列上限（帧）。每帧约 23ms，12 帧 ≈ 0.3 秒的余量。 */
         private const val MAX_AUDIO_BACKLOG = 12
+
+        /** 视频队列的预算：3MB ≈ 3 秒 1080p。超了就整段丢、等关键帧。 */
+        private const val MAX_VIDEO_BYTES = 3 * 1024 * 1024
+
+        private const val MAX_VIDEO_FRAMES = 180
+
+        /** 二进制帧的类型字节。 */
+        private const val TYPE_AUDIO: Byte = 0
+        private const val TYPE_CONFIG: Byte = 1
+        private const val TYPE_VIDEO: Byte = 2
 
         /** 单个 WS 帧上限。SDP 也就几 KB，1MB 已经非常宽松。 */
         private const val MAX_FRAME = 1 shl 20
@@ -865,8 +998,7 @@ class WebBridge(
   <div id="gear">⚙</div>
   <div id="cfg">
     <div class="r"><span class="k">自动全屏</span><span class="v tap" id="cfgFs">开</span></div>
-    <div class="r"><span class="k">视频通道</span><span class="v tap" id="cfgCh">自动</span></div>
-    <div class="r"><span class="k">编码格式</span><span class="v" id="cfgCodec">H.264</span></div>
+    <div class="r"><span class="k">编码格式</span><span class="v" id="cfgCodec">H.264 直传</span></div>
     <div class="r"><span class="k">实测帧率</span><span class="v" id="cfgFps">—</span></div>
   </div>
   <div id="tap"><div>点一下开启声音和全屏<em>画面会照常播放，声音要一次点击才能放</em></div></div>
@@ -878,7 +1010,7 @@ class WebBridge(
       v=document.getElementById('v'),
       tip=document.getElementById('tip');
 
-  var ws=null, pc=null, mode='', rtcOk=0, picW=1920, picH=880;
+  var ws=null, picW=1920, picH=880;
   var rate=44100, ch=2, pendingSound=0, started=0, busyTries=0;
   // noAspectTip：用户点过「不再提醒」，记在本地（车机浏览器一般支持 localStorage）
   var noAspectTip=0, aspShown=0;
@@ -887,8 +1019,8 @@ class WebBridge(
   // ---------------------------------------------------------------- 坐标换算
   // 画面按 object-fit:contain 铺，左右/上下会有黑边，那部分不算画面
   function frameSize(){
-    if(mode==='rtc' && vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
-    if(mode!=='rtc' && v.naturalWidth) return [v.naturalWidth, v.naturalHeight];
+    // MSE 起播前 videoWidth 是 0；参数集里的宽高同样是「对端编了多大」，够用
+    if(vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
     return [picW, picH];
   }
   function pos(e){
@@ -986,7 +1118,7 @@ class WebBridge(
     "         w:0,r:0,playing:false,target:MIN_T,starvedAt:-1};",
     "      this.s=s;",
     "    }",
-    "    const pcm=new Int16Array(m.pcm),frames=(pcm.length/s.ch)|0;",
+    "    const pcm=new Int16Array(m.pcm, m.off||0),frames=(pcm.length/s.ch)|0;",
     "    for(let i=0;i<frames;i++){",
     "      const at=((s.w+i)%s.cap)*s.ch;",
     "      for(let c=0;c<s.ch;c++)s.ring[at+c]=pcm[i*s.ch+c]/32768;",
@@ -1098,13 +1230,15 @@ class WebBridge(
   }
 
   function onPcm(ab){
+    // 二进制帧头 2 字节是类型 + 对齐填充（见服务端 pushAudio），PCM 从偏移 2 开始
+    if(ab.byteLength<=2) return;
     // 正路：整块转交给音频线程，主线程一个采样都不碰
     if(anode){
-      try{ anode.port.postMessage({rate:rate, ch:ch, pcm:ab}, [ab]); }catch(e){}
+      try{ anode.port.postMessage({rate:rate, ch:ch, pcm:ab, off:2}, [ab]); }catch(e){}
       return;
     }
     if(!legacy || !actx) return;
-    var i16=new Int16Array(ab), n=(i16.length/ch)|0;
+    var i16=new Int16Array(ab, 2), n=(i16.length/ch)|0;
     for(var k=0;k<n;k++){
       var v=0;
       for(var c=0;c<ch;c++) v+=i16[k*ch+c];
@@ -1112,115 +1246,315 @@ class WebBridge(
     }
   }
 
-  // ---------------------------------------------------------------- 画面
-  function startMjpeg(){
-    if(mode==='mjpeg') return;
-    mode='mjpeg';
-    if(pc){ try{ pc.close(); }catch(e){} pc=null; }
-    vv.style.display='none';
-    v.style.display='block';
-    v.src='/stream?t='+Date.now();
-    tip.textContent='正在连接…';
+  // ---------------------------------------------------------------- 画面（压缩帧直传 + MSE）
+  //
+  // 服务端把手机那路 H.264 **原样**转发过来，这里用 Media Source 解。
+  //
+  // 以前是 WebRTC：先解到纹理、再硬件编码一次、走 ICE 建链 —— 车机上白白多一次
+  // 重编码（日志里 `outbound-rtp fps=13`，而解码端 21fps），还要赌 ICE 能不能通
+  // （VPN 环境下候选是 172.19.0.1，必挂）。现在手机那边连解码都不做。
+  var vcfg=null;          // {w,h,codec,avcc} —— 视频参数集，页面靠它建 init segment
+  var blobUrl=null;       // 当前 <video> 的 blob URL（换源时要 revoke，否则越积越多）
+  var mse=null;           // {source,buffer,ready,seq,dts,lastAt,queue,bytes}
+  var vKeyOnly=1;         // 还没遇到关键帧（新的 init 之后必须从 IDR 起步）
+  var vFrames=0, vFps=0, vShown=0;
+
+  function hex2(n){ n=n&255; return (n<16?'0':'')+n.toString(16); }
+
+  // Annex-B → AVCC（4 字节长度前缀）。MSE 只吃 AVCC。
+  //
+  // 这一步必须做对：混进一个没改写长度的 NAL，整个 sample 就废了，
+  // MediaSource 不报错、只是不出画（和硬解「安静地不吐帧」一个脾气）。
+  function toAvcc(b){
+    var starts=[], i=0, n=b.length;
+    while(i+3<n){
+      if(b[i]===0 && b[i+1]===0){
+        if(b[i+2]===1){ starts.push(i+3); i+=3; continue; }
+        if(b[i+3]===1){ starts.push(i+4); i+=4; continue; }
+      }
+      i++;
+    }
+    if(!starts.length) return null;
+    var total=0, k, s0, e0;
+    // 重来一遍，这次把「起始码的开始位置」也记住，边界就用它
+    var at=[], p=0;
+    while(p+3<n){
+      if(b[p]===0 && b[p+1]===0){
+        if(b[p+2]===1){ at.push([p,3]); p+=3; continue; }
+        if(b[p+3]===1){ at.push([p,4]); p+=4; continue; }
+      }
+      p++;
+    }
+    if(!at.length) return null;
+    total=0;
+    for(k=0;k<at.length;k++){
+      s0=at[k][0]+at[k][1];
+      e0=(k+1<at.length)?at[k+1][0]:n;
+      if(e0>s0) total+=4+(e0-s0);
+    }
+    var out=new Uint8Array(total);
+    var w=0;
+    for(k=0;k<at.length;k++){
+      s0=at[k][0]+at[k][1];
+      e0=(k+1<at.length)?at[k+1][0]:n;
+      if(e0<=s0) continue;
+      var len=e0-s0;
+      out[w++]=(len>>>24)&255; out[w++]=(len>>>16)&255; out[w++]=(len>>>8)&255; out[w++]=len&255;
+      out.set(b.subarray(s0,e0), w); w+=len;
+    }
+    return out;
   }
-  function startRtc(){
-    if(mode==='rtc' || pc) return;
-    try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ startMjpeg(); return; }
-    try{ pc.addTransceiver('video',{direction:'recvonly'}); }catch(e){}
-    pc.ontrack=function(ev){
-      if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
-      var st=(ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-      try{ vv.srcObject=st; }catch(e){}
-      if(vv.play) vv.play();
-      mode='rtc';
-      vv.style.display='block'; v.style.display='none';
+
+  // avcC 的内容（不含 box 头）：SPS/PPS 各一份，长度前缀 4 字节
+  function avcC(sps,pps){
+    var out=new Uint8Array(11+sps.length+pps.length);
+    var a=0;
+    out[a++]=1;                 // configurationVersion
+    out[a++]=sps[1];            // AVCProfileIndication
+    out[a++]=sps[2];            // profile_compatibility
+    out[a++]=sps[3];            // AVCLevelIndication
+    out[a++]=0xff;              // 111111 + lengthSizeMinusOne=3
+    out[a++]=0xe1;              // 111 + numOfSPS=1
+    out[a++]=(sps.length>>8)&255; out[a++]=sps.length&255;
+    out.set(sps,a); a+=sps.length;
+    out[a++]=1;                 // numOfPPS
+    out[a++]=(pps.length>>8)&255; out[a++]=pps.length&255;
+    out.set(pps,a);
+    return out;
+  }
+
+  // ---- 极简 fMP4 封装（一个视频轨、一帧一个 fragment）----
+  var ascii=function(t){ var o=new Uint8Array(t.length); for(var i=0;i<t.length;i++)o[i]=t.charCodeAt(i); return o; };
+  function concat(parts){
+    var n=0,i; for(i=0;i<parts.length;i++)n+=parts[i].length;
+    var o=new Uint8Array(n), at=0;
+    for(i=0;i<parts.length;i++){ o.set(parts[i],at); at+=parts[i].length; }
+    return o;
+  }
+  function uint(bytes,value){
+    var o=new Uint8Array(bytes);
+    for(var i=bytes-1;i>=0;i--){ o[i]=value%256; value=Math.floor(value/256); }
+    return o;
+  }
+  var u8=function(v){return uint(1,v);}, u16=function(v){return uint(2,v);},
+      u24=function(v){return uint(3,v);}, u32=function(v){return uint(4,v);},
+      u64=function(v){return uint(8,v);}, zero=function(n){return new Uint8Array(n);};
+  function box(type){
+    var parts=[],i;
+    for(i=1;i<arguments.length;i++)parts.push(arguments[i]);
+    var body=concat(parts);
+    return concat([u32(body.length+8), ascii(type), body]);
+  }
+  function fullBox(type,version,flags){
+    var parts=[u8(version),u24(flags)],i;
+    for(i=3;i<arguments.length;i++)parts.push(arguments[i]);
+    return box.apply(null,[type].concat(parts));
+  }
+
+  function initSegment(cfg){
+    var matrix=[0x10000,0,0,0,0x10000,0,0,0,0x40000000], m=[],i;
+    for(i=0;i<matrix.length;i++)m.push(u32(matrix[i]));
+    var entry=box('avc1', zero(6), u16(1), zero(16), u16(cfg.w), u16(cfg.h),
+      u32(0x480000), u32(0x480000), u32(0), u16(1), zero(32), u16(0x18), u16(0xffff),
+      box('avcC', cfg.avcc));
+    var stbl=box('stbl', fullBox('stsd',0,0,u32(1),entry),
+      fullBox('stts',0,0,u32(0)), fullBox('stsc',0,0,u32(0)),
+      fullBox('stsz',0,0,u32(0),u32(0)), fullBox('stco',0,0,u32(0)));
+    var minf=box('minf', fullBox('vmhd',0,1,zero(8)),
+      box('dinf', fullBox('dref',0,0,u32(1),fullBox('url ',0,1))), stbl);
+    var mdia=box('mdia',
+      fullBox('mdhd',0,0,u32(0),u32(0),u32(90000),u32(0),u16(0x55c4),u16(0)),
+      fullBox('hdlr',0,0,u32(0),ascii('vide'),zero(12),ascii('VideoHandler'),u8(0)), minf);
+    var trak=box('trak',
+      fullBox('tkhd',0,3,u32(0),u32(0),u32(1),u32(0),u32(0),zero(8),
+        u16(0),u16(0),u16(0),u16(0), m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],
+        u32(cfg.w*65536), u32(cfg.h*65536)), mdia);
+    var moov=box('moov',
+      fullBox('mvhd',0,0,u32(0),u32(0),u32(1000),u32(0),u32(0x10000),u16(0x100),zero(10),
+        m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],zero(24),u32(2)),
+      trak, box('mvex', fullBox('trex',0,0,u32(1),u32(1),u32(0),u32(0),u32(0))));
+    return concat([box('ftyp', ascii('isom'), u32(0x200), ascii('isom'), ascii('iso6'), ascii('mp41')), moov]);
+  }
+
+  function mediaSegment(seq,data,key,dts,dur){
+    function moof(off){
+      return box('moof', fullBox('mfhd',0,0,u32(seq)),
+        box('traf', fullBox('tfhd',0,0x020000,u32(1)),
+          fullBox('tfdt',1,0,u64(dts)),
+          fullBox('trun',0,0x000701,u32(1),u32(off),u32(dur),u32(data.length),
+            u32(key?0x02000000:0x01010000))));
+    }
+    return concat([moof(moof(0).length+8), box('mdat', data)]);
+  }
+
+  // ---- 播放 ----
+  function stopMse(){
+    if(mse && mse.source){
+      try{ if(mse.source.readyState==='open') mse.source.endOfStream(); }catch(e){}
+    }
+    try{ vv.pause(); }catch(e){}
+    try{ vv.removeAttribute('src'); vv.load(); }catch(e){}
+    if(blobUrl){
+      try{ URL.revokeObjectURL(blobUrl); }catch(e){}
+      blobUrl=null;
+    }
+    mse=null;
+    vShown=0;
+    vKeyOnly=1;
+  }
+
+  function startMse(){
+    if(!vcfg) return;
+    var MS=window.ManagedMediaSource||window.MediaSource;
+    if(!MS){
+      tip.textContent='这个浏览器没有 Media Source，放不了画面。\n请用 Chromium 内核的浏览器。';
+      tip.style.display='block';
+      return;
+    }
+    var mime='video/mp4; codecs="'+vcfg.codec+'"';
+    var ok=false;
+    try{ ok=MS.isTypeSupported(mime); }catch(e){ ok=false; }
+    if(!ok){
+      tip.textContent='这个浏览器解不了 '+vcfg.codec+'（'+vcfg.w+'×'+vcfg.h+'）。\n请换 Chromium 内核的浏览器。';
+      tip.style.display='block';
+      return;
+    }
+    stopMse();
+    var src=new MS();
+    mse={source:src, buffer:null, ready:false, seq:0, dts:0, lastAt:0,
+         queue:[], bytes:0, t0:Date.now()};
+    src.addEventListener('sourceopen', function(){
+      if(!mse || mse.source!==src) return;
+      var buf=null;
+      try{ buf=src.addSourceBuffer(mime); }catch(e){}
+      if(!buf){
+        tip.textContent='这个浏览器开不了视频缓冲（'+mime+'）。';
+        tip.style.display='block';
+        return;
+      }
+      mse.buffer=buf;
+      buf.mode='segments';
+      // 直播流没有「总时长」：不设成 Infinity，部分 Chromium 版本会把
+      // buffered.end 当成结尾，追直播边缘那一步直接跳过
+      try{ src.duration=Infinity; }catch(e){}
+      buf.addEventListener('updateend', onAppended, false);
+      buf.addEventListener('error', function(){ resetPlayback('缓冲出错'); }, false);
+      try{ buf.appendBuffer(initSegment(vcfg)); }catch(e){ resetPlayback('初始化失败'); }
+      vKeyOnly=1;
+      vv.style.display='block';
+      v.style.display='none';
       tip.style.display='none';
-    };
-    pc.onconnectionstatechange=function(){
-      var st=pc && pc.connectionState;
-      if(st!=='failed' && st!=='closed') return;
-      rtcFail();
-    };
-    // **候选必须双向走**：offer 里带候选只在我们这边 gathering 正常时才成立，
-    // 个别车机 WebView 的 gathering 直接不跑，那份 offer 一个候选都没有，
-    // 服务端就永远不知道浏览器的地址 —— 表现是「打开后一直黑屏」（第 151 章）。
-    // 所以每条候选单独送一份，服务端缓存着等 PeerConnection 建好再加。
-    pc.onicecandidate=function(ev){
-      if(!ev || !ev.candidate) return;
-      var c=ev.candidate;
-      try{
-        ws.send('IC '+(c.sdpMid||'0')+'|'+(c.sdpMLineIndex==null?0:c.sdpMLineIndex)
-                +'|'+c.candidate);
-      }catch(e){}
-    };
-    pc.createOffer().then(function(o){
-      return pc.setLocalDescription(o);
-    }).then(function(){
-      waitIce(0);
-    }).catch(function(){ startMjpeg(); });
-    // **看门狗**：4 秒还没出画就自己判失败。ICE 从连不上到超时是 15 秒，
-    // 干等就是半分钟黑屏（现场日志里就是这样：11:54:11 开始、11:54:26 才 FAILED）；
-    // 局域网里建链正常只要几十毫秒，4 秒还没起来基本就是起不来了。
-    if(rtcWatch){ clearTimeout(rtcWatch); }
-    rtcWatch=setTimeout(function(){ rtcWatch=0; if(mode!=='rtc') rtcFail(); },4000);
-  }
-  var rtcTries=0, rtcWatch=0;
-  function closePc(){ if(pc){ try{ pc.close(); }catch(e){} pc=null; } }
-  // 连不上先自己重试**一次**就退回 MJPEG —— 再多的重试也只是让黑屏时间翻倍。
-  // 只有「已经出过画再断」才值得整页重来（那样才可能恢复硬件直通）。
-  function rtcFail(){
-    if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
-    if(mode==='rtc'){
-      closePc();
-      tip.textContent='连接断开，正在重连…';
-      tip.style.display='block';
-      setTimeout(function(){ location.reload(); },1500);
-      return;
-    }
-    closePc();
-    rtcTries++;
-    if(rtcTries<=1){
-      tip.textContent='正在连接…';
-      tip.style.display='block';
-      setTimeout(startRtc,250);
-    } else {
-      // 重试用尽：请服务端把解码器挪回 SurfaceView 并起帧泵，然后再切 MJPEG。
-      // 直接 `startMjpeg()` 会是一块黑 —— 浏览器模式下解码器解在纹理上，
-      // SurfaceView 什么都没有，`/stream` 抓到的自然是黑帧（用户报的「有时黑屏」）。
-      tip.textContent='画面连接失败，正在切换到兼容模式…';
-      tip.style.display='block';
-      try{ if(ws && ws.readyState===1) ws.send('MJ'); }catch(err){}
-      setTimeout(function(){ startMjpeg(); },800);
-    }
-  }
-  function AppLogLine(s){ /* 页面没有日志面板，占位保持语义清晰 */ }
-
-  function waitIce(n){
-    if(!pc) return;
-    // 最多等 600ms：候选已经改成逐条 trickle（见 pc.onicecandidate），
-    // 没必要为了「集齐再发」白等两秒 —— 用户看到的是「点开浏览器两秒黑屏」。
-    if(pc.iceGatheringState==='complete' || n>12){
-      try{ ws.send('RTC '+(pc.localDescription?pc.localDescription.sdp:'')); }
-      catch(e){ startMjpeg(); }
-      return;
-    }
-    setTimeout(function(){ waitIce(n+1); },50);
-  }
-  function applyAnswer(sdp){
-    if(!pc) return;
+    }, false);
+    src.addEventListener('error', function(){ resetPlayback('MediaSource 出错'); }, false);
     try{
-      pc.setRemoteDescription(new RTCSessionDescription({type:'answer',sdp:sdp}))
-        .catch(function(){ startMjpeg(); });
-    }catch(e){ startMjpeg(); }
+      blobUrl=URL.createObjectURL(src);
+      vv.src=blobUrl;
+      vv.play().catch(function(){});
+    }catch(e){ resetPlayback('起播失败'); }
   }
 
-  v.onload=function(){
-    if(mode!=='rtc'){
-      mjFrames++;
-      v.style.display='block'; tip.style.display='none';
-      // MJPEG 这条路没有 loadedmetadata，尺寸要等这张图真正解出来
-      setTimeout(checkAspect,300);
+  // 一帧到了：mse 还没 ready 就排队（排太多就丢掉、等关键帧）
+  function onVideoFrame(b){
+    var key=(b[1]&1)===1;
+    if(vKeyOnly){
+      // init segment 之后第一帧必须是关键帧，否则 MediaSource 直接把这个片段丢掉
+      if(!key) return;
+      vKeyOnly=0;
     }
-  };
+    if(!mse || !mse.ready){
+      if(mse && mse.queue.length<120 && mse.buffer){
+        // 缓冲建好之前就到的帧：先存在队列里，init 的 updateend 之后一起塞
+        var au=b.subarray(2);
+        var avcc=toAvcc(au);
+        if(avcc) mse.queue.push([avcc,key]);
+      }
+      return;
+    }
+    if(vKeyOnly && !key) return;
+    var now=Date.now();
+    var dur=mse.lastAt ? Math.max(5,Math.min(100,Math.round((now-mse.lastAt)/10))) : 33;
+    mse.lastAt=now;
+    var avcc=toAvcc(b.subarray(2));
+    if(!avcc) return;
+    var frag=mediaSegment(++mse.seq, avcc, key, mse.dts, dur*90);
+    mse.dts += dur*90;
+    enqueueFrag(frag);
+  }
+
+  function enqueueFrag(frag){
+    if(!mse || !mse.buffer) return;
+    mse.queue.push(frag);
+    mse.bytes+=frag.length;
+    if(mse.bytes>6*1024*1024){
+      // 攒太多说明这条链路跟不上：丢掉、等下一个关键帧重来
+      mse.queue.length=0;
+      mse.bytes=0;
+      vKeyOnly=1;
+      try{ if(ws && ws.readyState===1) ws.send('K'); }catch(e){}
+    }
+    pumpMse();
+  }
+
+  function pumpMse(){
+    if(!mse || !mse.buffer || mse.buffer.updating) return;
+    if(!mse.queue.length) return;
+    var items=mse.queue;
+    mse.queue=[];
+    mse.bytes=0;
+    var parts=[];
+    for(var i=0;i<items.length;i++) parts.push(items[i]);
+    try{
+      mse.buffer.appendBuffer(concat(parts));
+    }catch(e){
+      mse.queue=items.concat(mse.queue);
+      resetPlayback('append 失败');
+    }
+  }
+
+  function onAppended(){
+    if(!mse || !mse.buffer) return;
+    if(!mse.ready){
+      mse.ready=true;
+      // init 进去了：把缓冲期间攒的帧一次性补上
+      var q=mse.queue;
+      mse.queue=[];
+      for(var i=0;i<q.length;i++){
+        var it=q[i];
+        var frag=mediaSegment(++mse.seq, it[0], it[1], mse.dts, 33*90);
+        mse.dts+=33*90;
+        mse.queue.push(frag);
+      }
+    }
+    pumpMse();
+    updateLiveEdge();
+  }
+
+  // 追直播边缘：落后多了跳一下，落后一点就用 1.15 倍速追（不跳，画面不断）
+  function updateLiveEdge(){
+    if(!mse || !mse.buffer) return;
+    var b=vv.buffered;
+    if(!b || !b.length) return;
+    var end=b.end(b.length-1);
+    var lag=end-vv.currentTime;
+    if(vShown && lag>0.8){
+      try{ vv.currentTime=Math.max(0,end-0.15); }catch(e){}
+    }
+    var rate=lag>0.25?1.15:1;
+    if(vv.playbackRate!==rate){ try{ vv.playbackRate=rate; }catch(e){} }
+    if(vv.paused){ vv.play().catch(function(){}); }
+    // 缓冲别无限长：留最近 8 秒
+    if(b.length && vv.currentTime-b.start(0)>8){
+      try{ mse.buffer.remove(0, vv.currentTime-4); }catch(e){}
+    }
+    if(!vShown && end>0){ vShown=1; tip.style.display='none'; setTimeout(checkAspect,300); }
+  }
+
+  function resetPlayback(why){
+    stopMse();
+    tip.textContent='画面中断（'+why+'），正在重连…';
+    tip.style.display='block';
+    setTimeout(function(){ if(!mse) startMse(); },800);
+  }
 
   // ---------------------------------------------------------------- 控制通道
   function onText(s){
@@ -1228,7 +1562,6 @@ class WebBridge(
       var a=s.split(' ');
       picW=parseInt(a[1],10)||1920; picH=parseInt(a[2],10)||880;
       rate=parseInt(a[3],10)||44100; ch=parseInt(a[4],10)||2;
-      rtcOk=parseInt(a[5],10)||0;
       // 声音一律由这里放：车机那一路在浏览器模式下一律静音
       // （同一份 PCM 两个播放器 = 几十毫秒的差 = 回声）
       if(pendingSound && ws){
@@ -1236,27 +1569,19 @@ class WebBridge(
       }
       // 首次把视口尺寸报上去（只进日志，服务端不用它算尺寸）
       sendViewport();
-      if(forceMj){
-        // 面板里选了「只用 MJPEG」：让服务端先把解码器挪回 SurfaceView 再拉流
-        try{ if(ws && ws.readyState===1) ws.send('MJ'); }catch(ig){}
-        startMjpeg();
-      } else if(rtcOk && window.RTCPeerConnection){
-        startRtc();
+      // 画面不在这里起：等二进制「视频参数集」帧到了才建 MSE
+      // （没有 SPS/PPS 就没有 init segment，建了也是一块黑）
+      if(!vcfg){
+        tip.textContent='正在连接…';
+        tip.style.display='block';
       } else {
-        startMjpeg();
+        startMse();
       }
-    } else if(s.substring(0,4)==='ANS '){
-      applyAnswer(s.substring(4));
-    } else if(s.substring(0,4)==='ERR '){
-      rtcFail();
-    } else if(s.substring(0,2)==='MJ'){
-      // 服务端已经把画面挪回 MJPEG 了（解码器换输出面 + 帧泵），直接切过去。
-      // **切过去之后别再自己试 RTC**：服务端是被 ICE 反复失败逼过来的，
-      // 页面再抢一次只会又黑十几秒（现场：RTC 候选是 VPN 的 172.19.0.1，永远不通）
-      rtcTries=99;
-      if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
-      closePc();
-      startMjpeg();
+    } else if(s==='VRESET'){
+      // 服务端那条链路跟不上，整段丢了视频：清掉缓冲，从下一个关键帧重来
+      stopMse();
+      vKeyOnly=1;
+      if(vcfg) startMse();
     } else if(s.substring(0,4)==='BUSY'){
       // 同一时刻只允许一个浏览器：另一个页面在放画面
       busyTries++;
@@ -1271,8 +1596,7 @@ class WebBridge(
       }
     } else if(s==='BYE'){
       // 车机（手机端）那块屏上按了「断开」
-      closePc();
-      mode='';
+      stopMse();
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上断开。\n到车机上点「重连」重新连接。';
       tip.style.display='block';
@@ -1286,8 +1610,7 @@ class WebBridge(
       try{ location.reload(); }catch(err){ try{ location.href=location.href; }catch(ig){} }
     } else if(s==='QUIT'){
       // 车机那边退出浏览器模式了：画面留着也没意义
-      closePc();
-      mode='';
+      stopMse();
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上退出浏览器模式。';
       tip.style.display='block';
@@ -1296,22 +1619,56 @@ class WebBridge(
     }
   }
   function openWs(){
-    if(!window.WebSocket){ startMjpeg(); return; }
+    if(!window.WebSocket){
+      tip.textContent='这个浏览器没有 WebSocket，用不了。';
+      tip.style.display='block';
+      return;
+    }
     try{ ws=new WebSocket('ws://'+location.host+'/ws'); }
-    catch(e){ ws=null; startMjpeg(); return; }
+    catch(e){
+      ws=null;
+      tip.textContent='连不上车机，正在重试…';
+      tip.style.display='block';
+      setTimeout(function(){ if(!ws) openWs(); },1500);
+      return;
+    }
     ws.binaryType='arraybuffer';
     ws.onopen=function(){ started=1; ws.send('H'); };
     ws.onmessage=function(e){
-      if(typeof e.data==='string') onText(e.data);
-      else onPcm(e.data);
+      if(typeof e.data==='string'){ onText(e.data); return; }
+      // 二进制帧第一个字节是类型：0 = PCM，1 = 视频参数集，2 = 视频帧
+      var b=new Uint8Array(e.data);
+      if(b.length<1) return;
+      if(b[0]===0) onPcm(e.data);
+      else if(b[0]===1) onVideoConfig(b);
+      else if(b[0]===2) onVideoFrame(b);
     };
     ws.onclose=function(){
       ws=null;
       dropAudio();
-      if(!started){ startMjpeg(); }
+      // 链路断了画面也断了：清掉缓冲，重连后从头再来
+      stopMse();
       setTimeout(function(){ if(!ws) openWs(); },1500);
     };
     ws.onerror=function(){};
+  }
+
+  // 视频参数集：`[1][w:2][h:2][spsLen:2][sps][ppsLen:2][pps]`
+  function onVideoConfig(b){
+    if(b.length<8) return;
+    var w=(b[1]<<8)|b[2], h=(b[3]<<8)|b[4];
+    var sn=(b[5]<<8)|b[6];
+    if(sn<=0 || 7+sn+2>b.length) return;
+    var sps=b.subarray(7,7+sn);
+    var at=7+sn;
+    var pn=(b[at]<<8)|b[at+1];
+    if(pn<=0 || at+2+pn>b.length) return;
+    var pps=b.subarray(at+2,at+2+pn);
+    picW=w; picH=h;
+    vcfg={w:w,h:h,sps:sps,pps:pps,
+          codec:'avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]),
+          avcc:avcC(sps,pps)};
+    startMse();
   }
 
   // ---------------------------------------------------------------- 全屏
@@ -1412,7 +1769,8 @@ class WebBridge(
   function checkAspect(){
     if(noAspectTip) return;
     if(!fsElement()){ hideAspect(); return; }   // 只认全屏
-    if(!mode) return;                          // 还没出画，比的是默认值，没意义
+    // 还没出画时比的是默认值，没意义：`vShown` 在首帧真正上屏时置位
+    if(!vShown) return;
     var fs=frameSize();
     if(!fs[0] || !fs[1]) return;
     var vw=window.innerWidth||0, vh=window.innerHeight||0;
@@ -1507,17 +1865,14 @@ class WebBridge(
   // 对端编的就是 H.264，`0x18007` 里也没有编解码协商位，给个 H.265 选项只会
   // 变成「选了没反应」——不如把真实情况写出来。
   var gearEl=document.getElementById('gear'), cfgEl=document.getElementById('cfg');
-  var cfgFsEl=document.getElementById('cfgFs'), cfgChEl=document.getElementById('cfgCh'),
-      cfgFpsEl=document.getElementById('cfgFps');
-  var autoFs=1, forceMj=0, mjFrames=0, fpsMark=0, fpsShown=0, fpsAt=0;
+  var cfgFsEl=document.getElementById('cfgFs'), cfgFpsEl=document.getElementById('cfgFps');
+  var autoFs=1, fpsMark=0, fpsShown=0, fpsAt=0;
   try{
     autoFs = localStorage.getItem('cmAutoFs')==='0' ? 0 : 1;
-    forceMj = localStorage.getItem('cmForceMj')==='1' ? 1 : 0;
   }catch(ig){}
 
   function cfgPaint(){
     if(cfgFsEl){ cfgFsEl.innerHTML = autoFs ? '开' : '关'; }
-    if(cfgChEl){ cfgChEl.innerHTML = forceMj ? '只用 MJPEG' : '自动'; }
   }
   function cfgToggle(e){
     if(e){ if(e.stopPropagation) e.stopPropagation(); }
@@ -1532,14 +1887,6 @@ class WebBridge(
     try{ localStorage.setItem('cmAutoFs', autoFs?'1':'0'); }catch(ig){}
     cfgPaint();
   }
-  function cfgChannel(e){
-    if(e){ if(e.stopPropagation) e.stopPropagation(); }
-    forceMj = forceMj ? 0 : 1;
-    try{ localStorage.setItem('cmForceMj', forceMj?'1':'0'); }catch(ig){}
-    cfgPaint();
-    // 换通道整页重来最干净：SDP、PeerConnection、采集全重建
-    setTimeout(function(){ location.reload(); }, 250);
-  }
   if(gearEl){
     gearEl.addEventListener('pointerdown',function(e){
       if(e && e.stopPropagation) e.stopPropagation();
@@ -1552,7 +1899,6 @@ class WebBridge(
     },false);
   }
   if(cfgFsEl){ cfgFsEl.addEventListener('click',cfgAutoFs,false); }
-  if(cfgChEl){ cfgChEl.addEventListener('click',cfgChannel,false); }
   cfgPaint();
 
   // 实测帧率：**这是判断「卡在浏览器还是编码」的那把尺**。
@@ -1562,12 +1908,10 @@ class WebBridge(
   function tickFps(){
     var now=Date.now();
     var n=0;
-    if(mode==='rtc'){
-      if(vv.getVideoPlaybackQuality){
-        n=vv.getVideoPlaybackQuality().totalVideoFrames;
-      }
-    } else if(mode==='mjpeg'){
-      n=mjFrames;
+    if(vv.getVideoPlaybackQuality){
+      n=vv.getVideoPlaybackQuality().totalVideoFrames||0;
+    } else if(vv.webkitDecodedFrameCount){
+      n=vv.webkitDecodedFrameCount;
     }
     if(fpsAt>0 && now>fpsAt){
       var dt=(now-fpsAt)/1000;
@@ -1583,8 +1927,13 @@ class WebBridge(
 
   bindTouch();
   openWs();
-  // 控制通道 2 秒没起来就先上 MJPEG，别让用户对着黑屏等
-  setTimeout(function(){ if(!started && mode==='') startMjpeg(); },2000);
+  // 看门狗：8 秒还没有参数集就明说卡在哪，别让用户对着黑屏猜
+  setTimeout(function(){
+    if(!vcfg && !mse){
+      tip.textContent='还没收到画面参数 —— 确认车机上正在投屏。';
+      tip.style.display='block';
+    }
+  },8000);
 })();
 </script>
 </body></html>
