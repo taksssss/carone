@@ -736,6 +736,10 @@ internal class CarlifeAudio(ctx: Context?) {
                 + " | blocks " + probe.blocks() + " (audible " + probe.audibleBlocks()
                 + ", silent " + probe.silentBlocks() + ")"
                 + " | volume " + volumeText + " | underruns " + underruns()
+                // **静音状态要每秒出现一次**：只靠 setMuted() 那一行的话，
+                // 用户中途清一次日志就再也证明不了它到底有没有静音
+                // （现场为这个来回排查了两轮）
+                + " | local output " + (if (muted) "MUTED" else "on")
                 + " | output " + routeText
                 + " | mode " + modeText
                 + " | system thinks music is playing " + (if (musicActive()) "yes" else "no")

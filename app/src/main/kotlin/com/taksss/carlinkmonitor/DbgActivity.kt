@@ -12,7 +12,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -2658,6 +2657,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 pickOutputMode(anchor)
             }
 
+            override fun onToggleBrowser(v: View) {
+                toggleBrowserMode()
+            }
+
             override fun onAutoConnect(v: Boolean) {
                 setAutoConnect(v, "home")
             }
@@ -3989,25 +3992,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
 
     /**
-     * 浮层上显示的那**一条**地址。
+     * 浮层上显示的地址：**全部列出**，一行一个，后面标来源。
      *
-     * 以前把三四个地址全列出来（热点 / 局域网 / 本机），用户要在车机上照着敲，
-     * 多一行就多一次选错的机会；而且状态卡被撑得很高。默认只给排在第一的那个，
-     * 想看全部点一下地址（[showBrowserAddresses]）。
+     * 试过一版「只显示排第一那条、点击看全部」：用户反馈还是只看到一条 ——
+     * 那条不通（换了网 / 热点刚开）时他连第二条都不知道存在。地址本来就不多
+     * （通常 1~3 条），全列出来最省事，代价只是状态卡高两行。
      */
     private fun browserUrls(): String {
-        val e = browserEntries().firstOrNull()
-        val host = e?.address ?: "127.0.0.1"
-        val src = e?.source ?: "本机"
-        return "http://" + host + ":" + browserPort() + "（" + src + "）"
-    }
-
-    /** 点地址看全部候选 —— 默认那条不通时（换了网、热点刚开）用得上。 */
-    private fun showBrowserAddresses() {
-        val all = ArrayList<LanAddresses.Entry>(browserEntries())
-        if (all.isEmpty()) {
-            all.add(LanAddresses.loopbackOnly())
-        }
+        // 一块网卡都没有时退回回环（车机浏览器和本机是同一台设备才可能）
+        val all = browserEntries().ifEmpty { listOf(LanAddresses.loopbackOnly()) }
         val sb = StringBuilder()
         for (e in all) {
             if (sb.isNotEmpty()) {
@@ -4016,10 +4009,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             sb.append("http://").append(e.address).append(":").append(browserPort())
                 .append("（").append(e.source).append("）")
         }
-        AppLog.i("WEB", "Browser addresses: "
-                + all.joinToString(" / ") { it.address + " " + it.source })
-        alert("访问地址\n\n" + sb + "\n\n车机浏览器要能访问本机的私有网段地址；"
-                + "第一条是当前最可能通的那一个。")
+        return sb.toString()
     }
 
     /**
@@ -4065,6 +4055,29 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             } else {
                 hint("已改回投屏画面")
             }
+        }
+    }
+
+    /**
+     * 首页那颗「浏览器模式」按钮：直接切换，打开时把地址报一遍。
+     *
+     * 与 [pickOutputMode] 是同一件事的两个入口 —— 那个藏在「输出方式」这一行里，
+     * 用户得先知道它在那儿；这个是一眼能看到、一下就点。两边写的是同一个偏好。
+     */
+    private fun toggleBrowserMode() {
+        val p = prefs ?: return
+        val on = !p.browserMode()
+        p.setBrowserMode(on)
+        AppLog.i(TAG, "Output mode -> "
+                + (if (on) "browser (home button)" else "cast screen (home button)"))
+        home?.setBrowserMode(on)
+        syncBrowserMode()
+        if (on) {
+            alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrls()
+                    + "\n\n本机不再显示投屏画面；触摸在浏览器里点，会回传到手机上。\n"
+                    + "声音从浏览器出，本机不再出声。")
+        } else {
+            hint("已改回投屏画面")
         }
     }
 
@@ -4168,11 +4181,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     ui.post { browserFallbackToMjpeg() }
                 }
 
-                override fun onViewport(w: Int, h: Int, refit: Boolean): String {
-                    // 纯计算，跑在 WS 线程上没问题（只读 prefs 和 EncodeSize）；
-                    // 要重连的那条路径必须回 UI 线程（见 applyBrowserViewport）
-                    val sug = applyBrowserViewport(w, h, refit)
-                    return "SUG " + sug[0] + " " + sug[1]
+                override fun onViewport(w: Int, h: Int) {
+                    // 只进日志：视口是 CSS 像素（dp），跟编码尺寸之间没有可换算关系
+                    // （第 150 章把 363×792 当像素用过一次，手机端只能无视）
+                    if (w <= 0 || h <= 0) {
+                        return
+                    }
+                    if (browserViewport[0] == w && browserViewport[1] == h) {
+                        return
+                    }
+                    browserViewport = intArrayOf(w, h)
+                    AppLog.i("WEB", "Browser viewport " + w + "x" + h + " ("
+                            + String.format(java.util.Locale.ROOT, "%.2f", w.toDouble() / h)
+                            + ":1)")
+                }
+
+                override fun onSizeMode(scaled: Boolean) {
+                    ui.post { applyBrowserSizeMode(scaled) }
                 }
 
                 override fun onRtcCandidate(mid: String, index: Int, candidate: String) {
@@ -4222,91 +4247,37 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 按浏览器视口比例算出「建议的编码尺寸」。
+     * 页面点了「缩放分辨率」/「屏幕分辨率」：换档 + 重连。
      *
-     * ```
-     * 长度  长边一律 1920（= 「缩放分辨率」那一档，也是唯一不会把车机拖垮的量级）
-     * 比例  短边 = 1920 × 视口短边 / 视口长边
-     * 方向  **跟「屏幕方向」设置走**，不看视口方向 ——
-     *       设置横屏就给横的、设置竖屏就给竖的，浏览器里的横竖屏才和手机端一致
-     * ```
+     * **不复用「按视口算尺寸」那套**：编码尺寸只有这两档是现场验证过的
+     * （见 [EncodeSize]）。按视口临时算一个「1920×1298」发过去，手机端会按自己
+     * 的档位压回来 —— 白折腾一次重连，画面还是老样子，用户只会觉得按钮没用。
      *
-     * 视口给的是 CSS 像素（dp），只能取比例：车机屏 1272×2772 物理像素对应
-     * 363×792 dp，直接当尺寸用就会得到 `362x624` 这种数字。
+     * 顺序与 [pickResolution] 一致：先清「对端自有档位」的记忆（不清的话
+     * `setCarScreen` 会无条件跟随对端那一档，我们选什么都不生效），再换档，
+     * 最后重连 —— `0x18007` 不补发，不重连就只是记了个偏好。
      */
-    private fun browserSuggestSize(vw: Int, vh: Int): IntArray {
-        val long = EncodeSize.SCALE_LONG_EDGE
-        if (vw <= 0 || vh <= 0) {
-            return intArrayOf(0, 0)
-        }
-        val portrait = prefs?.orientation() == Prefs.ORIENT_PORTRAIT
-        val ratio = if (portrait) {
-            vw.toDouble() / vh
-        } else {
-            vh.toDouble() / vw
-        }
-        // 极端比例（超宽 / 超窄）夹一下：短边小于 320 的画面在车机上什么都看不清
-        val short = (long * ratio).toInt().coerceIn(EncodeSize.MIN_W, long)
-        return if (portrait) EncodeSize.fit(short, long) else EncodeSize.fit(long, short)
-    }
-
-    /**
-     * 页面报来视口尺寸：常态只记下来（返回建议尺寸给页面显示），
-     * `refit = true`（用户点了「切换比例并重连」）才真的改编码尺寸并重连。
-     *
-     * **为什么重设要重连**：`0x18007` 不补发（补发会重建对端编码器 → 帧刚来就断），
-     * 所以新尺寸只有下一轮握手才生效。
-     */
-    private fun applyBrowserViewport(vw: Int, vh: Int, refit: Boolean): IntArray {
-        val sug = browserSuggestSize(vw, vh)
-        if (sug[0] <= 0) {
-            return sug
-        }
-        val before = browserViewport
-        browserViewport = intArrayOf(vw, vh)
-        // 视口在地址栏收起、状态栏弹出时会连着变好几次：比例没怎么动就不打日志
-        val wasRatio = if (before[1] > 0) before[0].toDouble() / before[1] else 0.0
-        val nowRatio = vw.toDouble() / vh
-        val moved = wasRatio <= 0.0 || kotlin.math.abs(nowRatio - wasRatio) / wasRatio > 0.02
-        if (moved || refit) {
-            AppLog.i("WEB", "Browser viewport " + vw + "x" + vh + " -> suggest "
-                    + EncodeSize.label(sug[0], sug[1])
-                    + (if (refit) " (re-fit and reconnect)" else " (info only)"))
-        }
-        if (refit) {
-            ui.post { refitToBrowserSize(sug) }
-        }
-        return sug
-    }
-
-    /**
-     * 真的按浏览器比例改编码尺寸并重连。
-     *
-     * 顺序不能换：先清掉「对端自有档位」的记忆，`setCarScreen` 才不会无条件跟随
-     * 对端那一档；`relearnSize()` 内部会用真实屏幕重算一次，所以它必须排在
-     * `setCarScreen` **之前**，否则刚算好的尺寸当场被覆盖。
-     *
-     * `reconnect` 传 false —— relearn 上面已经做过，传 true 会再跑一遍
-     * `relearnSize()`，又把尺寸冲回屏幕原生那一档。
-     */
-    private fun refitToBrowserSize(sug: IntArray) {
+    private fun applyBrowserSizeMode(scaled: Boolean) {
         val lk = link ?: return
-        if (sug[0] <= 0 || sug[1] <= 0) {
-            return
-        }
+        val mode = if (scaled) Prefs.SIZE_SCALED else Prefs.SIZE_SCREEN
         prefs?.setPeerProfile(0, 0)
         lk.relearnSize()
-        lk.setCarScreen(sug[0], sug[1])
+        lk.setSizeMode(mode)
+        prefs?.setSizeMode(mode)
+        syncEncodeSize()
         val got = lk.encodeSize()
         updateHomeRes()
-        val msg = "已按浏览器比例设成 " + got[0] + "×" + got[1]
+        val name = if (scaled) "缩放分辨率" else "屏幕分辨率"
+        AppLog.i("WEB", "Browser asked for the " + (if (scaled) "scaled" else "screen")
+                + " size mode -> " + got[0] + "x" + got[1])
         if (castingLive() || lk.connectedCount() > 0) {
-            hint(msg + "，正在重连…")
+            hint("已切到" + name + "（" + got[0] + "×" + got[1] + "），正在重连…")
             reconnect(false)
         } else {
-            hint(msg + "，下次连接生效")
+            hint("已切到" + name + "，下次连接生效")
         }
     }
+
 
     /**
      * 建（或确认）浏览器模式的视频出口。
@@ -4350,6 +4321,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return null
         }
         rtcVideo = r
+        // **主动放弃**：ICE 连不上时它自己要等 15 秒才 FAILED，页面重试一次又是 15 秒 ——
+        // 用户看到的是黑屏半分钟。局域网里 ICE 正常是几十毫秒，10 秒还没连上就是连不上了
+        // （现场常见原因：浏览器那边的候选是 VPN 的 `172.19.0.1`，两边永远碰不到）。
+        // 这里到点直接换 MJPEG 管线并通知页面，画面立刻出来（10fps，但看得见）。
+        ui.postDelayed({
+            if (rtcVideo === r && r.isRunning() && r.connectedAt <= 0L) {
+                AppLog.w("RTC", "No ICE connection in " + (RTC_GIVE_UP_MS / 1000)
+                        + "s, switching to MJPEG on our own")
+                browserFallbackToMjpeg()
+                web?.broadcast("MJ")
+            }
+        }, RTC_GIVE_UP_MS)
         return r
     }
 
@@ -4450,17 +4433,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         url.setTextColor(Ui.PRIMARY)
         url.textSize = 18f
         url.gravity = Gravity.CENTER
-        // 下划线 = 「这里能点」：默认只显示一条（见 [browserUrls]），点开才看全部候选。
-        // 不给任何视觉线索的话，用户根本不会去点那一行地址
-        url.paintFlags = url.paintFlags or Paint.UNDERLINE_TEXT_FLAG
         col.addView(url)
         browserUrlText = url
-        // 默认只显示一条；点一下看全部候选
-        url.setOnClickListener { showBrowserAddresses() }
 
         val tip = TextView(this)
         tip.text = "在车机的浏览器里打开上面的地址\n" +
-                "点地址可看全部候选\n" +
                 "本机不显示画面，触摸在浏览器里点\n" +
                 "声音由浏览器播放（本机不再出声）"
         tip.setTextColor(Color.GRAY)
@@ -7387,6 +7364,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
          * 现象就是新一轮连上了却一个字节都不来。400ms 是留够一个调度周期的最小值。
          */
         private const val RECONNECT_SETTLE_MS = 400L
+
+        /**
+         * 浏览器模式下 ICE 这么久还没连上就主动放弃、改用 MJPEG。
+         *
+         * 局域网里 ICE 正常是几十毫秒，15 秒是 ICE 自己的超时。等它等于让用户
+         * 对着黑屏站半分钟；10 秒足够排除「刚连上还在 gather」这种情况。
+         */
+        private const val RTC_GIVE_UP_MS = 10_000L
 
         /** 断开前补发的 UP 需要多久写出去才安全（ms）。发送线程 200ms 醒一次，40ms 够用。 */
         private const val UP_FLUSH_MS = 40L

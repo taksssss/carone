@@ -84,16 +84,18 @@ class WebBridge(
         fun onNeedMjpegFallback()
 
         /**
-         * 页面报来自己的视口尺寸（CSS 像素 = dp）。
-         *
-         * 它只提供**比例**，不是编码尺寸（dp 比物理像素小一个 density）。
-         * 服务端据此算出「长边 1920、方向跟设置一致」的建议尺寸，**原样返回给页面**
-         * （形如 `SUG 1920 880`），页面拿去写在提示条里；`refit` = true 表示用户
-         * 点了「切换比例并重连」，服务端会改编码尺寸并重连一次。
-         *
-         * @return 要回给该页面的指令，空串表示不回
+         * 页面报来自己的视口尺寸（CSS 像素 = dp）。**只用于日志**，不参与编码尺寸。
          */
-        fun onViewport(w: Int, h: Int, refit: Boolean): String
+        fun onViewport(w: Int, h: Int)
+
+        /**
+         * 页面要求换「投屏画面」尺寸档：`true` = 缩放分辨率，`false` = 屏幕分辨率。
+         *
+         * 比例对不上时页面给的就是这两个选项，**不自己算尺寸** —— 编码尺寸只有这两档
+         * 是经过现场验证的（见 `EncodeSize`）；临时算一个「1920×1298」这种值过去，
+         * 手机端会按自己的档位压回来，白折腾一次重连。
+         */
+        fun onSizeMode(scaled: Boolean)
 
         /**
          * 页面 trickle 过来的一条 ICE 候选。
@@ -608,23 +610,21 @@ class WebBridge(
                     AppLog.w("WEB", "Page asked for MJPEG: switching this session over")
                     listener.onNeedMjpegFallback()
                 }
-                // 视口尺寸：`VW <w> <h> <refit>`。
-                // 常态上报（refit=0）只记下来，改「下次协商用多大」；
-                // refit=1 是用户点了「按屏幕比例重设」，要真的重连一次才会生效。
+                // 视口尺寸：`VW <w> <h>`。只用来打一行日志（排查比例/全屏问题时
+                // 能对上车机浏览器的窗口到底多大）—— **不参与编码尺寸**：
+                // CSS 像素是 dp，车机屏 1272×2772 报出来是 363×792（第 150 章的坑）。
                 s.startsWith("VW ") -> {
                     val p = s.split(' ')
                     val vw = p.getOrNull(1)?.toIntOrNull() ?: return
                     val vh = p.getOrNull(2)?.toIntOrNull() ?: return
-                    if (vw <= 0 || vh <= 0) {
-                        return
+                    if (vw > 0 && vh > 0) {
+                        listener.onViewport(vw, vh)
                     }
-                    val refit = p.getOrNull(3) == "1"
-                    // 服务端算建议尺寸（长边 1920 + 设置的方向），原样回给页面 ——
-                    // 页面自己算不出来，它不知道「屏幕方向」这个设置
-                    val reply = listener.onViewport(vw, vh, refit)
-                    if (reply.isNotEmpty()) {
-                        sendText(reply)
-                    }
+                }
+                // 换「投屏画面」档：`SZ 0` = 缩放分辨率，`SZ 1` = 屏幕分辨率
+                s.startsWith("SZ ") -> {
+                    val scaled = s.substring(3).trim() == "0"
+                    listener.onSizeMode(scaled)
                 }
                 // 页面自己停下了画面（车机那边按了「断开」）：把「当前在放画面的那一路」
                 // 让出来，不然下一个页面连上来会被 BUSY 挡住 —— 而用户看到的是
@@ -828,7 +828,7 @@ class WebBridge(
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
   <div id="asp"><span id="aspText"></span><br>
-    <span class="b" id="aspFix">切换比例并重连</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
+    <span class="b" id="aspScale">缩放分辨率</span><span class="b" id="aspScreen">屏幕分辨率</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
   </div>
 </div>
 <script>
@@ -840,9 +840,6 @@ class WebBridge(
 
   var ws=null, pc=null, mode='', rtcOk=0, picW=1920, picH=880;
   var rate=44100, ch=2, pendingSound=0, started=0, busyTries=0;
-  // sugW/sugH：服务端按「长边 1920 + 屏幕方向设置」算出来的建议编码尺寸（SUG 指令）。
-  // 页面自己算不出来 —— 它不知道「屏幕方向」这个设置
-  var sugW=0, sugH=0;
   // noAspectTip：用户点过「不再提醒」，记在本地（车机浏览器一般支持 localStorage）
   var noAspectTip=0, aspShown=0;
   try{ if(localStorage.getItem('cmNoAspectTip')==='1') noAspectTip=1; }catch(e){}
@@ -1099,15 +1096,6 @@ class WebBridge(
 
   // ---------------------------------------------------------------- 控制通道
   function onText(s){
-    if(s.substring(0,4)==='SUG '){
-      // 服务端算的建议编码尺寸（长边 1920、方向跟车机上的「屏幕方向」设置一致）
-      var b=s.split(' ');
-      sugW=parseInt(b[1],10)||0; sugH=parseInt(b[2],10)||0;
-      // 收到 SUG 就重算一次：它是「视口变了」的服务端确认，不依赖
-      // fullscreenchange —— 个别车机 WebView 根本不发这个事件
-      checkAspect();
-      return;
-    }
     if(s.substring(0,3)==='CFG'){
       var a=s.split(' ');
       picW=parseInt(a[1],10)||1920; picH=parseInt(a[2],10)||880;
@@ -1118,15 +1106,20 @@ class WebBridge(
       if(pendingSound && ws){
         ws.send('S'); pendingSound=0;
       }
-      // 首次把视口尺寸报上去：服务端据此算建议尺寸，并回一条 SUG
-      sendViewport(0);
+      // 首次把视口尺寸报上去（只进日志，服务端不用它算尺寸）
+      sendViewport();
       if(rtcOk && window.RTCPeerConnection) startRtc(); else startMjpeg();
     } else if(s.substring(0,4)==='ANS '){
       applyAnswer(s.substring(4));
     } else if(s.substring(0,4)==='ERR '){
       rtcFail();
     } else if(s.substring(0,2)==='MJ'){
-      // 服务端已经把画面挪回 MJPEG 了（解码器换输出面 + 帧泵），直接切过去
+      // 服务端已经把画面挪回 MJPEG 了（解码器换输出面 + 帧泵），直接切过去。
+      // **切过去之后别再自己试 RTC**：服务端是被 ICE 反复失败逼过来的，
+      // 页面再抢一次只会又黑十几秒（现场：RTC 候选是 VPN 的 172.19.0.1，永远不通）
+      rtcTries=99;
+      if(rtcWatch){ clearTimeout(rtcWatch); rtcWatch=0; }
+      closePc();
       startMjpeg();
     } else if(s.substring(0,4)==='BUSY'){
       // 同一时刻只允许一个浏览器：另一个页面在放画面
@@ -1249,21 +1242,24 @@ class WebBridge(
   fsAuto();
 
   // ---------------------------------------------------------------- 比例与视口
-  // 画面是手机的镜像，浏览器窗口是车机那块屏 —— 两者比例常常对不上，按 contain
-  // 铺就会留黑边。处理分两半：
-  //   服务端  按视口比例 + 车机的「屏幕方向」设置算建议尺寸（长边一律 1920），
-  //           回一条 `SUG <w> <h>`；用户点「切换比例并重连」时它才真的重连
-  //   页面    只**报比例**（VW 传的是 CSS 像素，比物理像素小一个 density，
-  //           绝不能当尺寸用），并在全屏之后才比对、才提示
-  // 提示**只在全屏时**出现：不全屏时视口还被地址栏占着，算出来更难看，而且用户
-  // 此刻还在挑地址、操作浏览器，弹这条只会碍事。
+  // 画面是手机的镜像，浏览器窗口是车机那块屏 —— 比例对不上就留黑边。
+  //
+  // 处理方式很简单：页面自己算比例、自己提示，**按钮直接切「投屏画面」的两档**
+  // （缩放分辨率 / 屏幕分辨率），点了由服务端改档并重连。
+  //
+  // 这里**不按视口算尺寸**：页面的 innerWidth/Height 是 CSS 像素（dp），
+  // 车机屏 1272×2772 报出来只有 363×792，当尺寸用会发一个量级错误的值给手机端
+  // （第 150 章 362×624 那个事故）。尺寸只有那两档，别自创。
+  //
+  // 提示**只在全屏时**出现：不全屏时视口还被地址栏占着，算出来更难看，
+  // 而且用户此刻在挑地址、操作浏览器，弹这条只会碍事。
   var aspEl=document.getElementById('asp'), aspText=document.getElementById('aspText');
 
-  function sendViewport(refit){
+  function sendViewport(){
     if(!ws || ws.readyState!==1) return;
     var w=window.innerWidth||0, h=window.innerHeight||0;
     if(!w || !h) return;
-    ws.send('VW '+w+' '+h+(refit?' 1':' 0'));
+    ws.send('VW '+w+' '+h);
   }
 
   function hideAspect(){ if(aspEl) aspEl.style.display='none'; }
@@ -1283,28 +1279,25 @@ class WebBridge(
     var key=vw+'x'+vh;
     if(aspShown===key) return;
     aspShown=key;
-    // 方向都反了（画面横、浏览器竖）：改尺寸没用，根子在「屏幕方向」这个设置上
     var flip=(ar>=1)!==(br>=1);
-    if(flip){
-      aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+' 与浏览器 '+vw+'×'+vh
-          + ' 方向相反，'+(ar>br?'上下':'左右')+'会留大片黑边。'
-          + '把车机上「屏幕方向」改成跟这个浏览器一致，重连后才铺得满。';
-    } else {
-      var sug=(sugW>0 && sugH>0) ? ('，可以改成 '+sugW+'×'+sugH) : '';
-      aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+'（'+ar.toFixed(2)+':1）与浏览器 '
-          + vw+'×'+vh+'（'+br.toFixed(2)+':1）比例不同，'
-          + (ar>br?'上下':'左右')+'会留黑边' + sug + '。';
-    }
+    aspText.innerHTML='画面 '+fs[0]+'×'+fs[1]+'（'+ar.toFixed(2)+':1）与浏览器 '
+        + vw+'×'+vh+'（'+br.toFixed(2)+':1）比例不同，'
+        + (ar>br?'上下':'左右')+'会留黑边'
+        + (flip ? '；方向也相反，先改车机上的「屏幕方向」更有效' : '')
+        + '。可以换个「投屏画面」档试试：';
     aspEl.style.display='block';
   }
 
-  function aspFix(e){
-    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
-    sendViewport(1);
-    aspText.innerHTML='已请车机按这个浏览器的比例重新协商'
-        + (sugW>0 ? ('（'+sugW+'×'+sugH+'）') : '') + '，正在重连…';
-    // 服务端重连时链路会断，RTC 那边通常自己就 reload 了；这里兜一次底
-    setTimeout(function(){ location.reload(); },9000);
+  function aspPick(scaled){
+    return function(e){
+      if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+      sendSizeMode(scaled);
+      aspText.innerHTML='已切到'+(scaled?'缩放分辨率':'屏幕分辨率')+'，正在重连…';
+      setTimeout(function(){ location.reload(); },9000);
+    };
+  }
+  function sendSizeMode(scaled){
+    try{ if(ws && ws.readyState===1) ws.send('SZ '+(scaled?'0':'1')); }catch(ig){}
   }
   function aspIgnore(e){
     if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
@@ -1318,19 +1311,21 @@ class WebBridge(
     hideAspect();
   }
   function aspStop(e){ if(e && e.stopPropagation) e.stopPropagation(); }
-  var aspFixEl=document.getElementById('aspFix'),
+  var aspScaleEl=document.getElementById('aspScale'),
+      aspScreenEl=document.getElementById('aspScreen'),
       aspIgEl=document.getElementById('aspIg'),
       aspNoEl=document.getElementById('aspNo');
   aspEl.addEventListener('pointerdown',aspStop,false);
   aspEl.addEventListener('touchstart',aspStop,false);
   aspEl.addEventListener('mousedown',aspStop,false);
-  aspFixEl.addEventListener('click',aspFix,false);
+  aspScaleEl.addEventListener('click',aspPick(true),false);
+  aspScreenEl.addEventListener('click',aspPick(false),false);
   aspIgEl.addEventListener('click',aspIgnore,false);
   aspNoEl.addEventListener('click',aspNo,false);
 
-  // 全屏 / 转屏 / 缩放：视口一变就重新报一次，并重算提示
+  // 全屏 / 转屏 / 缩放：视口一变就重新报一次（日志用），并重算提示
   function onViewportChanged(){
-    sendViewport(0);
+    sendViewport();
     setTimeout(checkAspect,350);
   }
   window.addEventListener('resize',onViewportChanged,false);

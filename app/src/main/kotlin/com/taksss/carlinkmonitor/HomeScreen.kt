@@ -52,6 +52,14 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         /** 点「输出方式」那一行：投屏画面 / 浏览器。 */
         fun onPickOutput(anchor: View)
 
+        /**
+         * 首页那颗「浏览器模式」按钮：点一下切换（开着时再点就是关）。
+         *
+         * 和「输出方式」那一行是同一件事，但那是个下拉 —— 想开浏览器模式得先知道
+         * 它藏在这一行里。用户要的是首页**一眼能看见、一下就点**的入口。
+         */
+        fun onToggleBrowser(v: View)
+
         fun onAutoConnect(v: Boolean)
     }
 
@@ -65,6 +73,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val castResRow: Ui.Row
     private val autoRow: Ui.Row
     private val notice: TextView
+
+    /** 首页那颗「浏览器模式」开关按钮（见 [Actions.onToggleBrowser]）。 */
+    private var browserBtn: TextView? = null
 
     /** 通道进度条：连上一条亮一段，比「已连 3/7」这种文字直观得多。 */
     private val segs: Array<View>
@@ -257,6 +268,15 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         rlp.topMargin = Ui.dp(c, 2f)
         body.addView(res, rlp)
 
+        // 浏览器模式的直达按钮：下拉里的「输出方式」太隐蔽，用户找不到。
+        // 开着的时候按钮文字变成「关闭浏览器模式」，点一下就回来。
+        val bb = Ui.pill(c, if (p.browserMode()) "关闭浏览器模式" else "浏览器模式", false)
+        bb.setOnClickListener { v -> a.onToggleBrowser(v) }
+        browserBtn = bb
+        val blp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        blp.topMargin = Ui.dp(c, 10f)
+        body.addView(bb, blp)
+
         // 首页底部不放「打开运行日志」按钮：首页是「连不连得上」这一件事的地方，
         // 日志属于排障，排障入口在设置页的「调试」分组里（那里还有一个开关要开）。
 
@@ -345,6 +365,12 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
             lastOutput = name
             outputRow.value?.text = name
         }
+    }
+
+    /** 首页那颗「浏览器模式」按钮的文字（开着时是「关闭浏览器模式」）。 */
+    fun setBrowserMode(on: Boolean) {
+        browserBtn?.text = if (on) "关闭浏览器模式" else "浏览器模式"
+        setOutput(if (on) "浏览器" else "投屏画面")
     }
 
     fun setNotice(text: String?) {
