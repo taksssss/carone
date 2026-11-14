@@ -808,6 +808,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 本机打开网页也一样：同一份 PCM 只有一个播放器在放，才不会有回声
             val w = web
             if (prefs?.browserMode() == true && w != null) {
+                // 音频线程换格式时会重建 AudioTrack，这段时间里它不调 tap ——
+                // 页面那边就是「音频断了零点几秒」。这里把停顿量出来，
+                // 下次「切换 44.1/48 时卡顿」就能对上是哪一段。
+                val nowMs = System.currentTimeMillis()
+                if (lastTapAt != 0L && nowMs - lastTapAt > 300 && tapGaps++ < 5) {
+                    AppLog.w(TAG, "Browser audio: the tap paused for " + (nowMs - lastTapAt)
+                            + "ms (format switch / track rebuild?)")
+                }
+                lastTapAt = nowMs
                 // **统一成 48kHz 双声道再送**。页面那边就不做任何重采样了 ——
                 // 44.1kHz 那种「只有 48k 正常」的现场，重采样这一步放在我们这边
                 // （[Resample.Stream] 是已经在导航链路上验证过的），页面的播放器
@@ -4194,6 +4203,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         syncLocalAudioMute()
     }
 
+    /** 上一次把 PCM 送给浏览器的时刻（见 tap 里的停顿统计）。 */
+    private var lastTapAt = 0L
+    private var tapGaps = 0
+
     /** 浏览器音频归一化的目标格式。页面那边不再做重采样，全靠这个值。 */
     private val TAP_RATE = 48000
 
@@ -4715,16 +4728,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun updateBrowserStat() {
         val t = browserStatText ?: return
         val w = web ?: return
-        val rtc = rtcVideo
+        // **文案得说现在这条路是什么。**
+        //
+        // 以前这里只有两档：WebRTC / 「MJPEG（兜底）」。收缩到「压缩帧直传」之后
+        // `rtcVideo` 永远是 null，于是浮层上一直挂着「MJPEG（兜底）」—— 用户看到的
+        // 就是「怎么又兜底了」，而实际上画面走的是页面里的 MediaSource。
+        val v = w.videoStats()
         val tail = if (w.audioClients() > 0) " · 声音" else ""
-        t.text = if (rtc != null && rtc.isRunning()) {
-            "浏览器 " + w.clientCount() + " 个连接 · WebRTC（硬件编码）" +
-                    (if (rtc.connectedAt > 0) " · 已连上" else " · 等待连接") + tail
-        } else {
-            val p = pump
-            "浏览器 " + w.clientCount() + " 个连接 · MJPEG（兜底）· " +
-                    (p?.fpsNow() ?: 0) + " fps · " + (p?.frames() ?: 0) + " 帧已推送" + tail
+        if (w.clientCount() == 0) {
+            t.text = "还没有浏览器连上来 · 在上面那条地址打开"
+            return
         }
+        val sb = StringBuilder()
+        sb.append("浏览器 ").append(w.clientCount())
+            .append(" 个连接 · 压缩帧直传（页面解码）· 已送 ")
+            .append(v[1]).append(" 帧（关键帧 ").append(v[4]).append("）").append(tail)
+        t.text = sb
     }
 
     private var browserTicks = 0

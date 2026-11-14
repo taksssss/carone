@@ -301,6 +301,9 @@ internal class CarlifeAudio(ctx: Context?) {
     private var thread: Thread? = null
     private var rebuild = true
 
+    /** 刚换过格式：下一次建轨失败只等 150ms（见循环里那段 sleep）。 */
+    private var quickRetry = false
+
     /** 这条轨已经 play() 过没有（false = 还在预热，见 [primeLeft]）。 */
     private var started = false
 
@@ -662,6 +665,7 @@ internal class CarlifeAudio(ctx: Context?) {
         this.rate = rate
         this.channels = channels
         this.bits = bits
+        quickRetry = true
         lock.withLock {
             queue.clear()
             queuedBytes = 0
@@ -1538,9 +1542,12 @@ internal class CarlifeAudio(ctx: Context?) {
                     lock.withLock { rebuild = false }
                     releaseTrack()
                     if (!open()) {
-                        // 建不起来（比如音频设备被独占）：过一会儿再试，别把线程跑死
+                        // 建不起来（比如音频设备被独占）：过一会儿再试，别把线程跑死。
+                        // **换格式后的第一次重试只等 150ms**：那条路上这一下本来就只是
+                        // 设备还没松手，等 800ms 只会让浏览器那边听出一个明显的断音。
                         status = "open failed, will retry"
-                        Thread.sleep(800)
+                        Thread.sleep(if (quickRetry) 150L else 800L)
+                        quickRetry = false
                         rebuild = true
                         continue
                     }

@@ -799,8 +799,18 @@ class WebBridge(
                         AppLog.i("WEB", "Browser stopped playing on request, the slot is free")
                     }
                 }
-                // 页面准备好了，要一份配置
+                // 旧页面的握手（改协议之前只发 `H`）。它跑的是更新前那份脚本，
+                // 这里直接让它整页重载 —— 不重载的话它会一路走 RTC/MJPEG，
+                // 而那两条服务端已经没有了（表现：有声音没画面）。
                 s == "H" -> {
+                    if (legacyReloads++ < 5) {
+                        AppLog.w("WEB", "Old page handshake (\"H\"): sending GO so it reloads")
+                    }
+                    sendText("GO")
+                    return
+                }
+                // 页面准备好了，要一份配置
+                s == "H2" -> {
                     val other = videoClient
                     if (other != null && other !== this) {
                         AppLog.w("WEB", "Rejecting a second browser: one is already playing")
@@ -913,6 +923,9 @@ class WebBridge(
     private var droppedAudio = 0L
 
     private var droppedVideo = 0L
+
+    /** 收到旧页面握手的次数（见 `onText` 的 `"H"` 分支）。 */
+    private var legacyReloads = 0L
 
     @Volatile
     private var videoSeen = 0L
@@ -1460,7 +1473,7 @@ class WebBridge(
     stopMse();
     var src=new MS();
     mse={source:src, buffer:null, ready:false, seq:0, dts:0, lastAt:0,
-         queue:[], bytes:0, t0:Date.now()};
+         queue:[], bytes:0, keys:[], t0:Date.now()};
     src.addEventListener('sourceopen', function(){
       if(!mse || mse.source!==src) return;
       var buf=null;
@@ -1511,6 +1524,12 @@ class WebBridge(
     var now=Date.now();
     var dur=mse.lastAt ? Math.max(5,Math.min(100,Math.round((now-mse.lastAt)/10))) : 33;
     mse.lastAt=now;
+    // 记下每个关键帧在时间轴上的位置（秒）：seek 和「删旧缓冲」都只能落在关键帧上，
+    // 落在 P 图上就是从一张没有参考的图开始解 —— 屏幕上是花屏，一直到下一个 IDR
+    if(key){
+      mse.keys.push(mse.dts/90000);
+      if(mse.keys.length>32) mse.keys.shift();
+    }
     var frag=mediaSegment(++mse.seq, avcc, key, mse.dts, dur*90);
     mse.dts += dur*90;
     enqueueFrag(frag);
@@ -1564,6 +1583,16 @@ class WebBridge(
     updateLiveEdge();
   }
 
+  // 时间轴上「不晚于 t 的最后一个关键帧」，没有就 null
+  function lastKeyBefore(t){
+    if(!mse || !mse.keys.length) return null;
+    var k=null;
+    for(var i=0;i<mse.keys.length;i++){
+      if(mse.keys[i]<=t) k=mse.keys[i]; else break;
+    }
+    return k;
+  }
+
   // 追直播边缘：落后多了跳一下，落后一点就用 1.15 倍速追（不跳，画面不断）
   function updateLiveEdge(){
     if(!mse || !mse.buffer) return;
@@ -1571,15 +1600,21 @@ class WebBridge(
     if(!b || !b.length) return;
     var end=b.end(b.length-1);
     var lag=end-vv.currentTime;
+    // 落后多了才跳，而且**跳到最近的关键帧**：跳到 P 图上，浏览器要么从头解、
+    // 要么直接给你一张花的
     if(vShown && lag>0.8){
-      try{ vv.currentTime=Math.max(0,end-0.15); }catch(e){}
+      var to=lastKeyBefore(end-0.15);
+      if(to===null || to<=vv.currentTime) to=Math.max(0,end-0.15);
+      try{ vv.currentTime=to; }catch(e){}
     }
     var rate=lag>0.25?1.15:1;
     if(vv.playbackRate!==rate){ try{ vv.playbackRate=rate; }catch(e){} }
     if(vv.paused){ vv.play().catch(function(){}); }
-    // 缓冲别无限长：留最近 8 秒
-    if(b.length && vv.currentTime-b.start(0)>8){
-      try{ mse.buffer.remove(0, vv.currentTime-4); }catch(e){}
+    // 缓冲别无限长，但**只删到「当前播放位置之前最近的关键帧」**：
+    // 把手伸进正在播的那个 GOP 里删，等于把它的参考帧抽走 —— 花屏
+    var cut=lastKeyBefore(vv.currentTime-2);
+    if(cut!==null && cut>b.start(0)+1 && cut<vv.currentTime){
+      try{ mse.buffer.remove(0,cut); }catch(e){}
     }
     if(!vShown && end>0){ vShown=1; tip.style.display='none'; setTimeout(checkAspect,300); }
   }
@@ -1668,7 +1703,9 @@ class WebBridge(
       return;
     }
     ws.binaryType='arraybuffer';
-    ws.onopen=function(){ started=1; ws.send('H'); };
+    // `H2`：这一版页面的握手。服务端见到裸 `H` 就知道对面是旧页面（老版本只发 H），
+    // 会回一条 GO 让它整页重载 —— 升级 App 之后浏览器里那个标签页就是这么自愈的。
+    ws.onopen=function(){ started=1; ws.send('H2'); };
     ws.onmessage=function(e){
       if(typeof e.data==='string'){ onText(e.data); return; }
       // 二进制帧第一个字节是类型：0 = PCM，1 = 视频参数集，2 = 视频帧
