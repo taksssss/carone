@@ -823,6 +823,15 @@ class WebBridge(
        -webkit-user-select:none;user-select:none}
   #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
           background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
+  /* 首次点击的遮罩：浏览器的自动播放策略要求「一次用户手势」才肯放画面和声音，
+     在此之前 `vv.play()` 会被拒、AudioContext 也是 suspended —— 用户看到的就是
+     「打开后黑屏/没声音，点一下才正常」。所以主动铺一层灰底明说「点一下」，
+     而不是让人对着黑屏猜。点击后它自己消失。 */
+  #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;
+       background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;
+       -webkit-user-select:none;user-select:none;cursor:pointer}
+  #tap div{color:#fff;font:16px/1.8 sans-serif;text-align:center}
+  #tap em{display:block;margin-top:10px;color:#bbb;font-size:12px;font-style:normal}
 </style></head>
 <body>
 <div id="wrap">
@@ -833,6 +842,7 @@ class WebBridge(
   <div id="asp"><span id="aspText"></span><br>
     <span class="b" id="aspScale">缩放分辨率</span><span class="b" id="aspScreen">屏幕分辨率</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
   </div>
+  <div id="tap"><div>点击画面开始投屏<em>浏览器的规矩：要一次点击才允许播放画面和声音</em></div></div>
 </div>
 <script>
 (function(){
@@ -1342,6 +1352,25 @@ class WebBridge(
   document.addEventListener('webkitfullscreenchange',onViewportChanged,false);
   // 首帧尺寸出来之后才有「画面比例」可比
   vv.addEventListener('loadedmetadata',function(){ setTimeout(checkAspect,300); },false);
+
+  // ---------------------------------------------------------------- 首次点击
+  // 浏览器的自动播放策略：没有一次用户手势，`vv.play()` 会被拒、AudioContext 是
+  // suspended。表现就是「打开后黑屏、也没声音，点一下才对」。与其让人对着黑屏猜，
+  // 不如一开始就铺一层灰底写清楚「点一下」—— 点完它自己消失，并顺手把全屏也进了。
+  var tapEl=document.getElementById('tap');
+  function tapStart(e){
+    if(e){ if(e.preventDefault) e.preventDefault(); if(e.stopPropagation) e.stopPropagation(); }
+    if(tapEl){ tapEl.style.display='none'; }
+    fsAuto();
+    unlockAudio();
+    // 有的车机浏览器首帧仍被策略挡住，手势里再 play 一次就好
+    try{ if(vv.srcObject && vv.play){ vv.play(); } }catch(ig){}
+  }
+  if(tapEl){
+    tapEl.addEventListener('pointerdown',tapStart,false);
+    tapEl.addEventListener('touchstart',tapStart,false);
+    tapEl.addEventListener('mousedown',tapStart,false);
+  }
 
   bindTouch();
   openWs();

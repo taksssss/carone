@@ -1673,17 +1673,19 @@ internal class CarlifeAudio(ctx: Context?) {
             // 「播放头在走、一点声音都没有」，而 write() 一切正常 —— 正是要避开的现场。
             // 46ms 的缓冲对讲一句话完全够用，先保证「有声音」，低延迟以后单独做开关。
             val tk = bb.build()
+            // ★ 只按 muted 设一次，**绝不无条件 setVolume(1f)**。
+            //
+            // 这里原本有一句「以防上一次重建时被谁设过 0」的 `tk.setVolume(1f)`，
+            // 而 AudioTrack 的音量是**每实例**的，新实例本来就是 1.0 —— 那句话唯一的
+            // 作用是把上面按 `muted` 设的 0f 又覆盖回满音量。于是：
+            // 日志里 `local output MUTED` 一直在，声音也一直在（浏览器模式静音失效的
+            // 真正原因，现场排查了两轮）。每次重建轨（通话后、换格式）都会再中一次。
+            track = tk
             if (muted) {
                 tk.setVolume(0f)
             }
-            track = tk
             // 新的一条轨：编号 +1，健康窗口里的播放头基准从这里重新起算（见 [trackGen]）
             trackGen++
-            try {
-                // 以防上一次重建时被谁设过 0（AudioTrack 的音量是每实例的）
-                tk.setVolume(1f)
-            } catch (ignored: Throwable) {
-            }
             // 把输出**明确**钉到内建扬声器。
             // CarLife 这类车联组件常把手机切进「通话/车载」模式，媒体流被系统重路由到听筒
             // （或者路由到一条没有实际输出的通路）—— 这时播放头照样在走、write() 照样成功，

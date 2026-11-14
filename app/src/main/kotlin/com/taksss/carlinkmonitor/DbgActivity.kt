@@ -260,9 +260,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 换模式/重连时清掉（见 [stopBrowser]）。
      */
     private var rtcGaveUp = false
+
+    /**
+     * 本次运行里 WebRTC 失败过几次（ICE 连不上）。
+     *
+     * 一次失败还允许「重连」再试 —— 网络抖一下、对端刚起来都可能恢复。
+     * **两次都失败就别再试了**：典型场景是浏览器在 VPN 里（候选是 `172.19.0.1`），
+     * 每试一次用户要黑 10 秒，而他可能只是想改个分辨率。
+     */
+    private var rtcFailCount = 0
     private var pump: FramePump? = null
     private var browserOverlay: View? = null
     private var browserUrlText: TextView? = null
+
+    /** 地址列表是否展开（默认只显示第一个，点一下看全部）。 */
+    private var browserUrlExpanded = false
     private var browserStatText: TextView? = null
 
     /**
@@ -4004,13 +4016,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun browserUrls(): String {
         // 一块网卡都没有时退回回环（车机浏览器和本机是同一台设备才可能）
         val all = browserEntries().ifEmpty { listOf(LanAddresses.loopbackOnly()) }
+        // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
+        // 点一下才列出其余候选 —— 多行会把状态卡撑得很高，而多数时候第一条就通
+        val shown = if (browserUrlExpanded) all else all.take(1)
         val sb = StringBuilder()
-        for (e in all) {
+        for (e in shown) {
             if (sb.isNotEmpty()) {
                 sb.append("\n")
             }
             sb.append("http://").append(e.address).append(":").append(browserPort())
                 .append("（").append(e.source).append("）")
+        }
+        if (!browserUrlExpanded && all.size > 1) {
+            sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
+        } else if (browserUrlExpanded && all.size > 1) {
+            sb.append("\n").append("收起")
         }
         return sb.toString()
     }
@@ -4216,7 +4236,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (page == PAGE_CAST) {
             restartVideo("browser-mjpeg")
         }
-        AppLog.w("WEB", "Browser mode now uses MJPEG (WebRTC gave up for this session)")
+        rtcFailCount++
+        AppLog.w("WEB", "Browser mode now uses MJPEG (WebRTC gave up for this session, "
+                + rtcFailCount + " time(s) so far)")
+        if (rtcFailCount == 1) {
+            // 用户只看到「卡」，不知道已经掉到兼容模式了。原因多半是代理/VPN
+            // 把 UDP 抢走了（日志里候选会是 172.19.x 这类隧道地址）。
+            hint("WebRTC 连不上（常见原因是车机开着代理/VPN），已改用兼容模式约 10 帧")
+        }
     }
 
     /**
@@ -4382,6 +4409,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         rtcVideo = null
         // 下一次开浏览器模式重新给 RTC 一次机会（可能是换了连接、换了网）
         rtcGaveUp = false
+        rtcFailCount = 0
         ui.removeCallbacks(browserTick)
         // 解码器的输出面刚才在 RTC 那条纹理上，现在要挪回 SurfaceView ——
         // 不挪的话退出浏览器模式就是一块黑屏（解码器还在往一块没人看的纹理里解）
@@ -4449,6 +4477,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         url.gravity = Gravity.CENTER
         col.addView(url)
         browserUrlText = url
+        // 默认一条，点一下展开其余（再点收起）—— 与 wheelplay 一样的取法
+        url.setOnClickListener {
+            browserUrlExpanded = !browserUrlExpanded
+            browserUrlText?.text = browserUrls()
+        }
 
         val tip = TextView(this)
         tip.text = "在车机的浏览器里打开上面的地址\n" +
@@ -4502,7 +4535,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             stopConnect()
             hint("已断开，回到首页")
         }
-        addBrowserAction(bar, "重连", true) {
+        addBrowserAction(bar, "重连", false) {
             web?.broadcast("GO")
             reconnect()
         }
@@ -5536,9 +5569,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 一次 ICE 失败之后，用户再怎么重连都只得到 MJPEG，看起来像「WebRTC 又不生效了」。
         // 用户主动重连本来就意味着「按新的条件再谈一次」，这里必须清掉。
         if (rtcGaveUp) {
-            rtcGaveUp = false
-            AppLog.i("RTC", "Reconnect: WebRTC gets another chance this session")
-            ui.post { syncBrowserMode() }
+            if (rtcFailCount >= 2) {
+                // 已经连败两次：再试只会让用户多黑 10 秒（改个分辨率也要重连），
+                // 稳稳留在 MJPEG 上，画面至少是通的
+                AppLog.w("RTC", "Reconnect: WebRTC already failed " + rtcFailCount
+                        + " times this run, staying on MJPEG")
+            } else {
+                rtcGaveUp = false
+                AppLog.i("RTC", "Reconnect: WebRTC gets another chance this session")
+                ui.post { syncBrowserMode() }
+            }
         }
         syncEncodeSize()
         // 新一轮协商，无论清不清记忆都给「学到新档位后自动重握」留一次名额：
