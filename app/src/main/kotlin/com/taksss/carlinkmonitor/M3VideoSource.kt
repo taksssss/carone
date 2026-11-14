@@ -108,6 +108,17 @@ class M3VideoSource : BaseMediaSource() {
     private var feedFails = 0L
     private var readFails = 0L
 
+    /**
+     * 「丢了中间一段，接下来只收 IDR 起步」。
+     *
+     * 和本地解码器那条闸门同一个道理：参考链一断，后面的 P 图喂进去只会让画面更花。
+     * 关闸之后写入 [SampleQueue] 的下一帧一定是关键帧，渲染器从那里重新起步。
+     */
+    @Volatile
+    private var needKey = false
+
+    private var gapLogs = 0
+
     // ---------------------------------------------------- 出画延迟（到达 → 上屏）实测
     //
     // 「滞后」= 队列里压了多久，是我们能控的部分；「出画延迟」= 一帧从 socket 到屏幕
@@ -223,8 +234,24 @@ class M3VideoSource : BaseMediaSource() {
             }
             val limit = if (queueFormatted) STAGING_READY else STAGING_BEFORE_READY
             if (staging.size >= limit) {
-                staging.pollFirst()          // 丢最老的：直播要的是「现在」，不是「全部」
-                dropped++
+                // **不再「丢最老的那一帧」。**
+                //
+                // 直播要的是「现在」没错，但 H.264 的 P 图只描述和上一张的差别：
+                // 抽掉中间一张，后面每一张都少一个参考，硬解不会报错 ——
+                // 它把残差贴到错的地方，屏幕上是花屏，一直到下一个 IDR 才自愈
+                // （对端 IDR 间隔 3~5 秒，最坏见过 25 秒）。
+                //
+                // 所以改成「整段丢掉 + 关闸等 IDR」：画面定格一下，但不会花。
+                // 排进去的那 8 帧（MAX_BACKLOG）还会照常播完，最多脏 0.3 秒。
+                val n = staging.size
+                staging.clear()
+                needKey = true
+                dropped += n + 1
+                if (gapLogs++ < 5) {
+                    AppLog.w("M3", "Staging full (" + n + " frames): dropped the rest of this GOP and "
+                            + "waiting for the next IDR - never drop a single P-frame (it corrupts "
+                            + "the picture until the next key frame)")
+                }
             }
             staging.addLast(Au(au, now))
         }
@@ -246,6 +273,9 @@ class M3VideoSource : BaseMediaSource() {
     fun pushed(): Long = pushed
 
     fun dropped(): Long = dropped
+
+    /** 是不是正「关着闸等关键帧」（丢过一段之后）。界面层用它避免误判成卡死。 */
+    fun awaitingKey(): Boolean = needKey
 
     fun queuedBytes(): Long = queuedBytes
 
@@ -563,6 +593,15 @@ class M3VideoSource : BaseMediaSource() {
             )
         }
         val idr = isIdr(au.data)
+        if (needKey && !idr) {
+            // 丢过一段，参考链断了：P 图一律不进，等下一个关键帧。
+            // 喂进去不会报错，只会让渲染器把残差贴在错的参考上（花屏）。
+            dropped++
+            return
+        }
+        if (idr) {
+            needKey = false
+        }
         try {
             q.sampleData(ParsableByteArray(au.data), au.data.size, 0)
             q.sampleMetadata(

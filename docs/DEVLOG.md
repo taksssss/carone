@@ -15212,3 +15212,131 @@ AudioContext 和全屏申请。
 | dex 抽查 | `实测帧率` / `只用 MJPEG` / `自动全屏` / `H.264` 各就位 |
 | `aapt2 dump badging` | `versionCode='169' versionName='0.3.0'` |
 | 签名 | `bc748e46…`（可覆盖安装） |
+
+---
+
+## 第 157 章 花屏是我们自己丢出来的：一张 P 图 = 后面全部帧的参考
+
+用户两份日志，一份 0.2.0（11-12 21:39）、一份 0.3.0（11-15 01:17）。第二份里
+`I/DEC:` 一行都没有、也没有任何 W/E —— 但那恰恰说明**丢帧这条路不打印日志**，
+只能从计数器看到。第一份里留下了铁证：
+
+```
+21:33:09.938 W/DEC: No input buffer available, frame dropped (occurrence 1)
+21:33:10.010 W/DEC: No input buffer available, frame dropped (occurrence 2)
+21:33:35.108 W/DEC: No input buffer available, frame dropped (occurrence 3)
+21:33:34.985 W/DEC: Decoder stalled: 11267ms without a single frame
+                    (fed 82, rendered 81, dropped 19) - recreating it
+```
+
+`dropped 19`：82 帧里丢了 19 帧。而第二份日志里 IDR 的间隔是 **3303 / 4433 / 5449ms**。
+
+### 157.1 为什么丢一帧 P 图会花好几秒
+
+H.264 的 P 图只编码「和参考帧的差别」。丢掉中间任意一张，后面每一张的残差都会
+被贴到一个**错的**参考上：硬解不会报错、不会丢帧、也不会重启，它就是照着错的
+参考画下去 —— 屏幕上一块块绿/灰/花的脏区，**一直到下一个 IDR 才自愈**。
+IDR 间隔 3~5 秒，所以「卡一下」的观感是「花好几秒」。
+
+这就是为什么这条 bug 修了三次都没修干净：每次都在改缓冲深度（8 → 30 → 30 帧），
+而**丢帧的行为本身**一直没变。
+
+### 157.2 三条丢帧路径，全部改掉
+
+```kotlin
+// ① 队列满：原来是 queue.pollFirst()
+if (queue.size >= MAX_QUEUE) {
+    val n = queue.size
+    queue.clear()            // 整段丢
+    needKey = true           // 关闸，只放行下一个 IDR
+    dropped += ...
+}
+
+// ② 拿不到输入缓冲：原来直接 dropped++
+var idx = c.dequeueInputBuffer(8_000)
+if (idx < 0) {
+    repeat(2) { drain(c); idx = c.dequeueInputBuffer(8_000) }   // 先取输出腾地方
+}
+if (idx < 0) dropToKey("no input buffer after 3 tries")          // 真卡住才整段丢
+
+// ③ 单帧大于输入缓冲：按 NAL 拆开喂时补 BUFFER_FLAG_PARTIAL_FRAME
+```
+
+`MAX_QUEUE` 同时从 8 提到 24（≈0.8 秒）：它只用来吸网络突发，正常解码时队列本来就是空的。
+
+### 157.3 「要么全解，要么只丢显示」—— 真正省帧的地方在输出侧
+
+队列满的根本原因是「解码跟不上到货」。但**没必要为了追帧去丢输入**：
+同一批里解码器吐出好几张时，只让**最新那张上屏**就够了：
+
+```kotlin
+if (pending >= 0) {
+    c.releaseOutputBuffer(pending, false)   // 只丢显示
+    skipped++                               // 参考还在，后面照样解得对
+}
+pending = idx
+...
+c.releaseOutputBuffer(pending, true)        // 一批里最后一张上屏
+```
+
+`releaseOutputBuffer(idx, false)` 只是不进 BufferQueue，那帧**已经完整解码**、
+参考帧也在。所以画面只是「跳一下」，绝不会花。HUD 里现在有两个数：
+
+```
+解码 12345　丢 0　跳 37　29fps
+```
+
+`跳` 是正常的（追帧时的显示丢帧），`丢` 必须是 0。
+
+### 157.4 拼帧层的两处「半张图」
+
+`AvcStream` 里丢掉半张图之后原来只是「从下一个图起点继续」—— 而紧接着那张图
+参考的正是被丢掉的那半张。两处都补了关闸：
+
+```
+requestResync()  → dropPending() + awaitKey = true
+split() 里丢掉 leading residue → awaitKey = true
+```
+
+自测里对应的那条断言也从「从下一个图起点重新开始（1 个 VCL）」改成
+「参考链断过之后 P 图不许放行」。
+
+### 157.5 media3 那条路同样改了
+
+`M3VideoSource` 的 `staging.pollFirst()` 是同一个毛病。改成「整段丢 + 关闸等 IDR」，
+并且把闸门状态通过 `awaitingKey()` 透到 `M3Decoder`，免得界面层那套
+「3 秒没新帧就判卡死、切回本地解码」的看门狗把它误判成卡死。
+
+### 157.6 让下一次不用再猜
+
+新增每 15 秒一行：
+
+```
+VID: fed 8123 | rendered 8090 | skipped 33 | dropped 0 | resync 0 | decoder opens 1 | 29fps
+```
+
+判读：
+
+| 现象 | 结论 |
+|---|---|
+| 花了，`resync` 在涨 | 是我们丢的（这版应该不再出现） |
+| 花了，`resync` 一直是 0、`dropped` 也是 0 | 不是我们的解码链路 → 看对端编码/链路 |
+| `skipped` 一直涨、fps 上不去 | 解码跟不上：降档位（屏幕分辨率 → 缩放分辨率） |
+| `decoder opens` 一直涨 | 解码器在反复重建，先查 Surface 与引擎切换 |
+
+### 157.7 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **474 通过 / 0 失败**（新增 3 条：断链后 P 图不放行 / 闸门状态 / 关键帧后放行） |
+| dex 抽查 | `dropped the rest of this GOP` / `VID: fed ` / `waiting for the next key frame` 各就位 |
+| `aapt2 dump badging` | `versionCode='170' versionName='0.3.0'` |
+| 签名 | `aec0b047…`（与 0.2.0 同一个 keystore，可覆盖安装） |
+
+真机看点：
+
+1. HUD 的「丢」应该常年是 **0**，追帧时「跳」会涨 —— 这是正常的。
+2. 花屏如果还出现，先看 `VID:` 那行的 `resync` 是不是 0。
+3. 弱网/大动作场景下画面会**定格一下**（等下一个 IDR）而不是花掉 —— 这是这版
+   刻意的取舍：宁可停一帧，也不给一张脏的图。

@@ -128,6 +128,9 @@ class M3Decoder(ctx: Context, private val listener: Listener?) {
 
     fun dropped(): Long = source?.dropped() ?: 0
 
+    /** 正关着闸等关键帧（丢了参考链之后）。 */
+    fun awaitingKey(): Boolean = source?.awaitingKey() ?: false
+
     /** 已经画到屏幕上的帧数（HUD 的 fps 用它；[pushed] 是「进了队列」，会掺假）。 */
     fun rendered(): Long = source?.rendered() ?: 0
 

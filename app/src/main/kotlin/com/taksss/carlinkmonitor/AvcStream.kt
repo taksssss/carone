@@ -136,7 +136,13 @@ class AvcStream(private val sink: Sink?) {
             if (resync) {
                 resync = false
                 dropPending()
-                AppLog.i("AVC", "Dropped a half frame, resyncing at the next picture start (stream and parameter sets kept)")
+                // **丢掉的那半张图，是后面所有 P 图的参考。**
+                // 只把半张图扔掉、接着喂下一张 P 图，等于让它贴在一个不存在的参考上 ——
+                // 屏幕上就是花屏，而且会一路传下去直到下一个 IDR。所以顺手关闸：
+                // 从下一个关键帧重新起步（画面定格一下，但不花）。
+                awaitKey = true
+                keysWaited = 0
+                AppLog.i("AVC", "Dropped a half frame, resyncing at the next key frame (stream and parameter sets kept)")
             }
             if (buf.size() > 0 && startsNewPicture(chunk)) {
                 // 正常情况（CarLife 一块就是一张图）：这一块自己就是新图的开始，
@@ -223,9 +229,16 @@ class AvcStream(private val sink: Sink?) {
             if (from > 0) {
                 // 缓冲区开头是一张图的「尾巴」（换 Surface / 换引擎时正好切在帧中间）：
                 // 丢掉它。半张图喂给硬解的后果不是花屏，而是**它一帧都不再吐**。
+                //
+                // 但**后面紧跟的那张也不能喂**：它参考的正是这张被丢掉的图。
+                // 喂进去硬解不报错，只会把残差贴在错的参考上 —— 花屏，而且一路传到
+                // 下一个 IDR。所以这里也关闸，等一个关键帧。
                 if (leadNoted++ < 2) {
-                    AppLog.i("AVC", "Discarded $from" + "B of residue before the picture start; resuming at the next one")
+                    AppLog.i("AVC", "Discarded $from" + "B of residue before the picture start; "
+                            + "waiting for the next key frame before feeding again")
                 }
+                awaitKey = true
+                keysWaited = 0
             }
             for (i in 1 until pics.size) {
                 val to = pics[i]

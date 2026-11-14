@@ -147,6 +147,24 @@ class H264Decoder(private val listener: Listener?) {
     @Volatile
     private var dropped = 0L
 
+    /**
+     * 解出来了、但**没上屏**的帧数（只丢显示，不丢参考）。
+     *
+     * 和 [dropped] 是两件事：这里的帧已经完整解码进了解码器的参考队列，
+     * 后面每一张 P 图都能照常参考它 —— 画面只是跳了一下，不会花。
+     */
+    @Volatile
+    private var skipped = 0L
+
+    /**
+     * 「整段丢掉、从下一张 IDR 重新起步」的次数（GOP 级重同步）。
+     *
+     * 这个数**应该一直是 0**。不是 0 就说明解码跟不上或者输入缓冲拿不到，
+     * 而这两件事以前是「丢一帧」处理的 —— 那正是花屏的来源。
+     */
+    @Volatile
+    private var resyncs = 0L
+
     private var opens = 0L
     private var restarts = 0L
 
@@ -164,14 +182,20 @@ class H264Decoder(private val listener: Listener?) {
     @Volatile
     var stallWatch = true
     private var oversizeLogs = 0
-    private var tryAgainLogs = 0
     private var openFailLogs = 0
+    private var backlogLogs = 0
 
     fun fed(): Long = fed
 
     fun rendered(): Long = rendered
 
     fun dropped(): Long = dropped
+
+    /** 解码了但没上屏的帧数（不影响参考链，不会花屏）。 */
+    fun skipped(): Long = skipped
+
+    /** GOP 级重同步次数（应该一直是 0）。 */
+    fun resyncs(): Long = resyncs
 
     /** 已经重建过几次解码器（> 0 说明这条链路抖过）。 */
     fun opens(): Long = opens
@@ -335,8 +359,28 @@ class H264Decoder(private val listener: Listener?) {
         }
         lock.withLock {
             if (queue.size >= MAX_QUEUE) {
-                queue.pollFirst()
-                dropped++
+                // **绝不为了省内存丢掉队列里最老的那一帧。**
+                //
+                // H.264 的 P 图只描述「和上一张的差别」，丢一张就等于把后面每一张的
+                // 参考都打断 —— 硬解不会报错，它会把残差贴到一个错误的参考上，
+                // 屏幕上是**一块块绿的/花的脏区**，一直花到下一个 IDR 才自愈。
+                // 对端 IDR 间隔 3~5 秒（老版本 25 秒也见过），所以花屏一挂就是好几秒。
+                //
+                // 正确做法是「要么全解，要么从 IDR 重新起步」：整段丢掉、关闸等 IDR，
+                // 代价是画面定格一下，但**不会花**。真要省的那几帧，靠 [drain] 里
+                // 「只上屏最新一张」来省（那只丢显示，不丢参考）。
+                val n = queue.size
+                // 这一帧自己要是在队列里，也会一起没掉（除非它本身就是关键帧）
+                val lost = if (AvcStream.startsWithIdr(au)) n else n + 1
+                queue.clear()
+                needKey = true
+                dropped += lost
+                if (backlogLogs++ < 5) {
+                    AppLog.w("DEC", "Backlog full (" + n + " frames waiting): dropped the rest of this GOP "
+                            + "and waiting for the next IDR - single P-frames must never be dropped "
+                            + "(resync " + (resyncs + 1) + ", dropped " + dropped + " so far)")
+                }
+                resyncs++
             }
             queue.addLast(au)
             arrival.signalAll()
@@ -503,6 +547,14 @@ class H264Decoder(private val listener: Listener?) {
             AppLog.i("DEC", "No replayable key frame at hand - waiting for the next IDR (all P-frames dropped)")
             return
         }
+        // 队列里已经躺着一张新的 IDR 时**不重放旧的**：重放那一张只是为了「有新解码器
+        // 可喂」，而马上就要到的这张就是。两张 IDR 连着进解码器会一口气吃掉两个输入
+        // 缓冲，紧接着的第一帧就没地方放了（日志里的
+        // `No input buffer available, frame dropped` 十次有八次是这么来的）。
+        val head = lock.withLock { queue.peekFirst() }
+        if (head != null && AvcStream.startsWithIdr(head)) {
+            return
+        }
         if (!AvcStream.startsWithIdr(idr)) {
             // 缓存里躺着的不是「从头开始的关键帧」：宁可扔掉等新的，也不能拿它去喂。
             // 黑屏死循环就是每次重建都重放同一段这种字节。
@@ -621,14 +673,24 @@ class H264Decoder(private val listener: Listener?) {
                     + AvcStream.nalTypes(au) + ", " + noKeySkipped + " frames dropped before)")
         }
         try {
-            val idx = c.dequeueInputBuffer(8000)
+            var idx = c.dequeueInputBuffer(INPUT_WAIT_US)
             if (idx < 0) {
-                // 拿不到输入缓冲 = 解码器在闹别扭。以前这里只丢帧不留证据，
-                // 于是「一帧都不出、日志很干净」查了很久。
-                dropped++
-                if (tryAgainLogs++ < 3) {
-                    AppLog.w("DEC", "No input buffer available, frame dropped (occurrence " + tryAgainLogs + ")")
+                // 输入缓冲暂时全被占着（解码器还没把输出还回来）。**这时候丢这一帧
+                // 就是把参考链打断**：后面每一张 P 图都少一个参考，画面一路花到下一个
+                // IDR。先取一次输出把缓冲腾出来，再试 —— 解码线程本来就没事可做，
+                // 多等十几毫秒比花几秒划算得多。
+                for (attempt in 0 until INPUT_RETRIES) {
+                    drain(c)
+                    idx = c.dequeueInputBuffer(INPUT_WAIT_US)
+                    if (idx >= 0) {
+                        break
+                    }
                 }
+            }
+            if (idx < 0) {
+                // 还是拿不到：解码器是真卡住了（不是瞬时的缓冲紧张）。
+                // 与其丢这一帧把画面弄花，不如整段丢掉、从下一张 IDR 干净地重新起步。
+                dropToKey("no input buffer after " + (INPUT_RETRIES + 1) + " tries")
                 return true
             }
             val ib = c.getInputBuffer(idx) ?: return true
@@ -640,30 +702,43 @@ class H264Decoder(private val listener: Listener?) {
                 lastFedAt = now()
                 return true
             }
-            // 单帧超出输入缓冲：按 NAL 拆开喂（同一 AU 共用同一个 PTS）
+            // 单帧超出输入缓冲：按 NAL 拆开喂。
+            //
+            // **必须用 PARTIAL_FRAME 标记**：不带标记的话解码器把每一块都当成
+            // 一张完整的图 —— 一张图被拆成两三次「上屏」，屏幕上就是上半张正常、
+            // 下半张是上一帧或绿块的花屏。带标记它才会等最后一块到齐再拼成一张图。
             val pts = nextPts()
             val nals = splitNals(au)
             var n = 0
+            var failed = false
             for (nal in nals) {
-                val i2 = if (n == 0) idx else c.dequeueInputBuffer(8000)
+                val i2 = if (n == 0) idx else c.dequeueInputBuffer(INPUT_WAIT_US)
                 if (i2 < 0) {
+                    failed = true
                     break
                 }
-                val b2 = c.getInputBuffer(i2) ?: break
+                val b2 = c.getInputBuffer(i2)
+                if (b2 == null) {
+                    failed = true
+                    break
+                }
                 b2.clear()
                 if (nal.size > b2.capacity()) {
+                    failed = true
                     break
                 }
                 b2.put(nal)
-                c.queueInputBuffer(i2, 0, nal.size, pts, 0)
+                val last = n == nals.size - 1
+                c.queueInputBuffer(i2, 0, nal.size, pts,
+                        if (last) 0 else MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)
                 n++
             }
-            if (n == 0) {
+            if (n == 0 || failed) {
                 if (oversizeLogs++ < 3) {
-                    AppLog.w("DEC", "Frame of " + au.size + "B exceeds the input buffer ("
-                            + ib.capacity() + "B), dropped")
+                    AppLog.w("DEC", "Frame of " + au.size + "B does not fit the input buffer ("
+                            + ib.capacity() + "B) - dropping to the next IDR instead of feeding half a picture")
                 }
-                dropped++
+                dropToKey("a frame larger than the input buffer")
             } else {
                 fed++
                 lastFedAt = now()
@@ -677,17 +752,57 @@ class H264Decoder(private val listener: Listener?) {
         }
     }
 
+    /**
+     * 「这一段不喂了，等下一个 IDR 从头来」。
+     *
+     * 只要有一张图没能完整、按序地送进解码器，后面的 P 图就全都失去了参考 ——
+     * 硬解不会报错，只会把残差贴到错的地方，屏幕上就是花屏。所以唯一的干净做法是
+     * 整段丢弃、关闸，让解码器从下一个 IDR 重新起步（代价是定格一下，但画面不脏）。
+     *
+     * 调用方可以在任何线程；队列用 [lock] 保护。
+     */
+    private fun dropToKey(reason: String) {
+        lock.withLock {
+            val n = queue.size
+            queue.clear()
+            dropped += n + 1          // +1 = 手上这张也进不去了
+            needKey = true
+        }
+        resyncs++
+        if (resyncs <= 5) {
+            AppLog.w("DEC", "Resyncing at the next IDR: " + reason
+                    + " (resync " + resyncs + ", dropped " + dropped + " frames so far)")
+        }
+    }
+
     private fun nextPts(): Long {
         ptsUs += PTS_STEP_US
         return ptsUs
     }
 
-    /** @return -1 = 解码器已坏；0 = 暂时没有输出；1 = 出了帧。 */
+    /**
+     * 把解码器所有已完成的输出取走。
+     *
+     * **一批里只上屏最新的一张。**
+     *
+     * 同一批吐出两三张，说明解码器跑得比「喂」还快、我们落后了。这时候有三条路：
+     *  1. 全部上屏 → 画面追不上，延迟越积越多；
+     *  2. 不喂新的（丢队列）→ **参考链断掉，花屏**；
+     *  3. 全部**解码**、只让最新那张上屏 ← 走这条。
+     *
+     * `releaseOutputBuffer(idx, false)` 只是不进 BufferQueue，那帧已经完整解码过、
+     * 参考帧也在 —— 后面每一张 P 图照样解得对。所以画面只是**少显示几帧**（跳一下），
+     * 绝不会花。
+     *
+     * @return -1 = 解码器已坏；0 = 暂时没有输出；1 = 出了帧。
+     */
     private fun drain(c: MediaCodec?): Int {
         if (c == null) {
             return 0
         }
         var any = false
+        // 压着还没上屏的那一张（同一批里后面又来一张就把它丢掉）
+        var pending = -1
         val info = MediaCodec.BufferInfo()
         try {
             while (true) {
@@ -708,21 +823,31 @@ class H264Decoder(private val listener: Listener?) {
                 if (idx < 0) {
                     break                       // TRY_AGAIN_LATER / BUFFERS_CHANGED
                 }
-                val hasBuf = info.size != 0
-                // Surface 没了就把画面丢在解码器里（不交给 BufferQueue）：那块队列已经作废，
-                // 往上面渲染只会报错。解码器继续跑，参考帧状态留着，回来一接就能出画。
-                val render = hasBuf && !surfaceLost
-                c.releaseOutputBuffer(idx, render)
-                if (hasBuf) {
-                    any = true
-                    if (render) {
-                        rendered++
-                        if (!shown) {
-                            shown = true
-                            AppLog.i("DEC", "★ First frame rendered on screen")
-                            listener?.onFirstFrame()
-                        }
-                    }
+                if (info.size == 0) {
+                    // 只有 EOS / 配置之类的空 buffer：直接还回去，不算一帧
+                    c.releaseOutputBuffer(idx, false)
+                    continue
+                }
+                any = true
+                // Surface 没了就别再往那个作废的 BufferQueue 上送（解码器会进错误态）
+                if (surfaceLost) {
+                    c.releaseOutputBuffer(idx, false)
+                    continue
+                }
+                if (pending >= 0) {
+                    // 上一张还没上屏就又来一张 → 落后的那一张只丢显示，参考照留
+                    c.releaseOutputBuffer(pending, false)
+                    skipped++
+                }
+                pending = idx
+            }
+            if (pending >= 0) {
+                c.releaseOutputBuffer(pending, true)
+                rendered++
+                if (!shown) {
+                    shown = true
+                    AppLog.i("DEC", "★ First frame rendered on screen")
+                    listener?.onFirstFrame()
                 }
             }
             return if (any) 1 else 0
@@ -752,8 +877,21 @@ class H264Decoder(private val listener: Listener?) {
     }
 
     companion object {
-        /** 队列上限：解码跟不上时丢最旧的，宁可掉帧也不要让内存涨。 */
-        private const val MAX_QUEUE = 8
+        /**
+         * 队列上限：解码跟不上时整段丢掉（见 [feed]），**不丢单帧**。
+         *
+         * 24 帧 ≈ 0.8 秒 @30fps。这个数只用来吸网络突发：正常解码时队列是空的，
+         * 攒到这么多说明对端一口气补发了几秒的帧（Wi-Fi 卡了一下之后的追帧）。
+         * 以前是 8 帧，突发一来就丢最老的一张 —— 那张是后面所有 P 图的参考，
+         * 于是「网络抖一下，画面花几秒」。
+         */
+        private const val MAX_QUEUE = 24
+
+        /** 等输入缓冲的时长（微秒）。拿不到就再取输出腾地方，而不是丢帧。 */
+        private const val INPUT_WAIT_US = 8_000L
+
+        /** 重试几次还拿不到输入缓冲才算「解码器卡住」，转去做 GOP 级重同步。 */
+        private const val INPUT_RETRIES = 2
 
         /** 解码器建不起来时的冷却时间（再收到帧才重试，不空转）。 */
         private const val RETRY_OPEN_MS = 700L

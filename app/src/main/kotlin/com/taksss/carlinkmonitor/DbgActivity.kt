@@ -535,6 +535,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 资源遥测（内存/线程/fd）与 TTS 诊断的节流时间戳。 */
     private var lastResourceAt = 0L
+
+    /** 上一次打解码计数的时间（见 [logVideoCounters]）。 */
+    private var lastVideoStatAt = 0L
     private var lastTtsRaw = 0L
     private var lastTtsFrames = 0L
     private var lastTtsLogAt = 0L
@@ -7093,6 +7096,44 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 第二段是 TTS 通道的「原始字节 vs 成帧数」：字节在涨、成帧不涨，就是
      * 「帧读到一半卡死」的铁证（那时导航必然没声音，而且这条通道再也醒不过来）。
      */
+    /**
+     * 每 15 秒一行解码计数 —— **专门用来证明「花屏是我们自己丢出来的」**。
+     *
+     * ```
+     *   fed      喂进解码器的帧数
+     *   rendered 真正上屏的帧数
+     *   skipped  解码了、但没上屏（同一批里只显示最新一张；不影响参考链，不会花）
+     *   dropped  整段丢掉的帧数（断参考！只允许在等 IDR 时发生）
+     *   resync   「整段丢掉、等下一个 IDR」的次数 —— 正常应该一直是 0
+     * ```
+     *
+     * 画面花了而 `resync` 在涨，就是这里丢的；`resync` 一直是 0 却还花，
+     * 那就不是我们的解码链路，得往对端编码/链路去看。
+     */
+    private fun logVideoCounters(now: Long) {
+        if (now - lastVideoStatAt < 15000) {
+            return
+        }
+        if (!castingLive() || (decoder == null && m3 == null)) {
+            return
+        }
+        lastVideoStatAt = now
+        val d = decoder
+        if (d != null && !useM3) {
+            AppLog.i(TAG, "VID: fed " + d.fed() + " | rendered " + d.rendered()
+                    + " | skipped " + d.skipped() + " | dropped " + d.dropped()
+                    + " | resync " + d.resyncs() + " | decoder opens " + d.opens()
+                    + " | " + fps + "fps")
+            return
+        }
+        val m = m3
+        if (m != null) {
+            AppLog.i(TAG, "VID: media3 rendered " + m.rendered() + " | pushed " + m.pushed()
+                    + " | dropped " + m.dropped() + " | backlog " + m.backlog()
+                    + " | " + fps + "fps")
+        }
+    }
+
     private fun telemetry(now: Long) {
         if (now - lastResourceAt < 5000) {
             return
@@ -7123,6 +7164,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         } catch (e: Throwable) {
             AppLog.w(TAG, "Resource telemetry failed: $e")
         }
+        logVideoCounters(now)
         val lk = link ?: return
         val raw = lk.rxOf(CarlifeChannel.TTS)
         val frames = ttsFrames
@@ -7224,8 +7266,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     m3PushedSeen = mp
                     m3StuckSince = now
                 } else if (mp > 0 && now - m3StuckSince > 3000
-                    && avc?.awaitingKey() != true
+                    && avc?.awaitingKey() != true && !m.awaitingKey()
                 ) {
+                    // `!m.awaitingKey()`：它也在「丢了参考链、等 IDR」的状态里 —
+                    // 那段时间没有新帧上屏是正常的，不能判成卡死切回本地
                     // mp == 0 说明还卡在「等关键帧」的闸门前：那不是 m3 的错，
                     // 闸门还关着同理 —— 里面的 P 帧根本没到 m3 手上。
                     // 这两种情况交给 watchFirstFrame 的阶梯处理，别在这里无谓地切走。
@@ -7267,6 +7311,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 if (d != null) {
                     sb.append('\n').append("解码 ").append(rendered)
                         .append("　丢 ").append(d.dropped())
+                        .append("　跳 ").append(d.skipped())
                         .append("　").append(fps).append("fps")
                         .append("　解码器 ").append(d.opens()).append(" 次")
                         .append("　视频 ").append(bytes(lk.rxOf(CarlifeChannel.VIDEO)))

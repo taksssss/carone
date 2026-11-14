@@ -916,7 +916,10 @@ public final class SelfTest {
         b.flush();
         check("图2 单独成帧", aus.size() == 2 && vclCount(aus.get(1)) == 2);
 
-        // C. 换 Surface 后 requestResync：半张图必须丢掉，不能喂给新解码器
+        // C. 换 Surface 后 requestResync：半张图必须丢掉，而且**后面那张 P 图也不能喂**。
+        //
+        //    它参考的正是被丢掉的那半张图 —— 喂进去硬解不会报错，只会把残差贴在错的
+        //    参考上（花屏），而且一路传到下一个 IDR。所以这里改成「等关键帧」。
         aus.clear();
         AvcStream c = new AvcStream((au, ts, n) -> aus.add(au));
         c.feed(cat(nal(7, 6), nal(8, 3), sliceNal(5, 0, 8)), 1L);
@@ -925,8 +928,13 @@ public final class SelfTest {
         check("清掉尾巴后，半张图不会被当成一帧", aus.isEmpty());
         c.feed(sliceNal(1, 0, 8), 1L);
         c.flush();
-        check("从下一个图起点重新开始（1 个 VCL）",
+        check("参考链断过之后 P 图不许放行（否则一直花到下一个 IDR）", aus.isEmpty());
+        check("等关键帧时闸门是关着的", c.awaitingKey());
+        c.feed(sliceNal(5, 0, 8), 1L);
+        c.flush();
+        check("关键帧到了才重新放行",
                 aus.size() == 1 && vclCount(aus.get(0)) == 1);
+        check("放行之后闸门自己打开", !c.awaitingKey());
         check("参数集没被清掉（切后台不换流，不会再收到 SPS）",
                 c.sps() != null && c.pps() != null);
     }
