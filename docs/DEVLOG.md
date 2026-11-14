@@ -15023,3 +15023,120 @@ MJPEG 的默认帧率从 10 提到 15：采集端是「上一帧没编完就丢�
    （`RTC: Reconnect: WebRTC already failed N times this run, staying on MJPEG`）。
 3. 首屏应该先看到一层灰底「点击画面开始投屏」。
 4. 地址默认一条，点它变成全部（再点收起）。
+
+---
+
+## 第 155 章 热点下 WebRTC 不生效：上一次会话把解码器交给了 media3
+
+日志第一屏就写着答案：
+
+```
+16:53:11.041 W/RTC: WebRTC video path skipped: media3 is driving the decoder
+16:53:11.041 I/WEB: Frame pump started: 15fps, max width 1920, jpeg quality 70
+16:53:11.041 I/WEB: Browser video path: MJPEG (rtcVideo=null)
+...
+16:53:15.973 I/RTC: Video path ready: 1920x1356 ...      ← 4 秒后又能建了
+16:53:26.567 I/RTC: ICE CONNECTED                        ← 热点下 ICE 其实是通的
+```
+
+两个结论，都跟「热点」无关：
+
+1. **热点本身没问题** —— 16:53:26 `ICE CONNECTED`，之后 `outbound-rtp fps=48/36/50`。
+2. **真正的拦路虎是 `useM3`**。`ensureRtcVideo()` 的第一道门是 `if (useM3) return null`，
+   而 `useM3` 会被 `fallbackToM3()`（本地解码连续不出帧时的自救）置上，**一旦置上就
+   陪着这个进程活到下次冷启动**（用户设置里明明是「本地解码」）。
+
+媒体3 这条路的输出面在 ExoPlayer 手里，我们拿不到 —— 也就没有帧能喂给 WebRTC。
+所以「浏览器模式」和「media3 引擎」是互斥的，而代码里没人告诉它们这件事。
+
+修法两条：
+
+```kotlin
+// fallbackToM3()：浏览器模式下不许自动切
+if (prefs?.browserMode() == true) {
+    AppLog.w(TAG, "Not switching to media3 in browser mode (it would kill WebRTC): $why")
+    return
+}
+
+// ensureRtcVideo()：已经有 useM3 的话，先切回本地
+if (useM3) {
+    fallbackToLocal("browser mode: WebRTC needs the decoder's surface")
+    if (useM3) return null
+}
+```
+
+### 155.1 1280 这一档，以及「浏览器模式默认 1280」
+
+`EncodeSize` 加 `SIZE_SCALED_1280 = 2` / `SCALE_LONG_EDGE_1280 = 1280`，
+「投屏画面」下拉从三项变四项：
+
+```
+缩放分辨率（1920 长边，1920×880）
+缩放分辨率（1280 长边，1280×586）
+屏幕分辨率（…）
+随车联设置（…）
+```
+
+**默认档按模式走**（`CarlifePlusLink.defaultSizeMode()`）：
+
+```
+浏览器模式 → 1280 长边    窗口本来就比车机屏小一圈，1920 在那个窗口里看不出差别，带宽翻倍
+其它模式   → 1920 长边    维持原来的「缩放分辨率」默认
+```
+
+用户自己选过就不看默认 —— 这是 `sizePref != SIZE_UNSET` 的语义。
+
+页面上的「缩放分辨率」按钮在浏览器模式下也映射到 1280：点了不该从 1280 跳到 1920
+（画面没变清楚，带宽先翻倍）。
+
+### 155.2 「刚连上有点卡」
+
+同一条日志里能看到完整曲线：
+
+```
+16:53:11   MJPEG 先顶 4 秒（useM3 拦着 RTC）
+16:53:16.872  第一张 IDR 到手（开局要等对端下一个关键帧）
+16:53:31   fps=13.0  target=4789kbps
+16:53:36   fps=48.0  target=6065kbps
+16:53:51   fps=37.0  target=12000kbps
+```
+
+三件事叠在一起：先是 MJPEG 顶了几秒、然后等 IDR、最后带宽估计从 4.8M 爬到 12M。
+第 1 条这版已经掐掉了（浏览器模式不会再有 media3），后两条是 WebRTC 的固有节奏：
+`applyBitrate` 在 ICE CONNECTED 后会再设一次，剩下的交给 BWE 自己爬。
+
+### 155.3 遮罩：画面要一直在动，只有声音和全屏需要那一下
+
+上一版的遮罩是 62% 黑底 + 居中大字 —— 用户的原话是「画面不需要点击才会动，
+声音跟全屏需要」。说得对：`<video muted>` 本来就允许自动播放，被挡住的是
+AudioContext 和全屏申请。
+
+所以改成：
+
+```
+透明度  0.62 → 0.22（画面在下面看得清清楚楚）
+位置    居中大字 → 底部一枚胶囊
+文案    「点一下开启声音和全屏 / 画面会照常播放，声音要一次点击才能放」
+```
+
+点完它自己消失，同时 `fsAuto()` + `unlockAudio()` —— 一次手势把两件事都办了。
+
+### 155.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **145 classes**，OK |
+| `build-test.sh` | **471 通过 / 0 失败** |
+| 内嵌页面 | `node --check` 通过 |
+| 页面行为桩 | 14 项全过 |
+| dex 抽查 | `needs the decoder` / `Not switching to media3 in browser mode` / `缩放分辨率（1280 长边` / `点一下开启声音和全屏` 各就位 |
+| `aapt2 dump badging` | `versionCode='168' versionName='0.3.0'` |
+| 签名 | `bc748e46…`（可覆盖安装） |
+
+真机看点：
+
+1. 浏览器模式开局就应该看到 `I/RTC: Video path ready` + `Browser video path: WebRTC`，
+   **不该**再出现 `media3 is driving the decoder`。
+2. 热点连接时 ICE 应该连上（`ICE CONNECTED` → `outbound-rtp fps=…`）。
+3. 「投屏画面」下拉现在是四项；浏览器模式下默认那一项是「1280 长边」。
+4. 首屏遮罩很淡，能看到画面在动，只提示「点一下开启声音和全屏」。

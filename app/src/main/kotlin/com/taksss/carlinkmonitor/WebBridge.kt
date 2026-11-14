@@ -827,11 +827,15 @@ class WebBridge(
      在此之前 `vv.play()` 会被拒、AudioContext 也是 suspended —— 用户看到的就是
      「打开后黑屏/没声音，点一下才正常」。所以主动铺一层灰底明说「点一下」，
      而不是让人对着黑屏猜。点击后它自己消失。 */
+  /* 很淡的一层：**画面要能看见在动**，它只负责提示「点一下」。
+     真正需要手势的只有声音和全屏（视频是 muted 的，浏览器允许自动播放）。 */
   #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;
-       background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;
+       background:rgba(0,0,0,.22);display:flex;align-items:flex-end;justify-content:center;
+       padding-bottom:16%;box-sizing:border-box;
        -webkit-user-select:none;user-select:none;cursor:pointer}
-  #tap div{color:#fff;font:16px/1.8 sans-serif;text-align:center}
-  #tap em{display:block;margin-top:10px;color:#bbb;font-size:12px;font-style:normal}
+  #tap div{color:#fff;font:15px/1.7 sans-serif;text-align:center;
+           background:rgba(0,0,0,.62);padding:10px 18px;border-radius:22px}
+  #tap em{display:block;margin-top:4px;color:#bbb;font-size:12px;font-style:normal}
 </style></head>
 <body>
 <div id="wrap">
@@ -842,7 +846,7 @@ class WebBridge(
   <div id="asp"><span id="aspText"></span><br>
     <span class="b" id="aspScale">缩放分辨率</span><span class="b" id="aspScreen">屏幕分辨率</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
   </div>
-  <div id="tap"><div>点击画面开始投屏<em>浏览器的规矩：要一次点击才允许播放画面和声音</em></div></div>
+  <div id="tap"><div>点一下开启声音和全屏<em>画面会照常播放，声音要一次点击才能放</em></div></div>
 </div>
 <script>
 (function(){

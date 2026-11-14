@@ -283,12 +283,12 @@ internal class Prefs(c: Context) {
      */
     fun sizeMode(): Int {
         val v = sp.getInt("sizeMode", SIZE_UNSET)
-        return if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+        return if (v == SIZE_SCREEN || v == SIZE_SCALED || v == SIZE_SCALED_1280) v else SIZE_UNSET
     }
 
     /** `-1` 写回「没选过」，让默认档重新生效。 */
     fun setSizeMode(v: Int) {
-        val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+        val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED || v == SIZE_SCALED_1280) v else SIZE_UNSET
         sp.edit().putInt("sizeMode", nv).commit()
     }
 
@@ -363,6 +363,7 @@ internal class Prefs(c: Context) {
 
         /** 投屏画面尺寸：缩放到最长边 1920（**默认**，下拉框第一项）。 */
         const val SIZE_SCALED = EncodeSize.SIZE_SCALED
+        const val SIZE_SCALED_1280 = EncodeSize.SIZE_SCALED_1280
 
         /** 「缩放分辨率」那一档的长边上限（CarLife 的经典档位）。 */
         const val SCALE_LONG_EDGE = EncodeSize.SCALE_LONG_EDGE
