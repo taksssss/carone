@@ -346,12 +346,6 @@ class CarlifePlusLink {
     @Volatile
     private var sizePref = EncodeSize.SIZE_UNSET
 
-    /**
-     * 当前是不是浏览器模式。只影响**默认档**：浏览器窗口本来就比车机屏小一圈，
-     * 默认给它 1280 长边就够（1920 在那个窗口里看不出一半差别，带宽却翻倍）。
-     * 用户自己选过档位时不看这个 —— 见 [defaultSizeMode]。
-     */
-    private var browserHint = false
 
     /**
      * 对端**自己的**分辨率档位：Car+ 在「手动档位」下不采纳我们的请求时会记在这里。
@@ -607,20 +601,10 @@ class CarlifePlusLink {
      * 报过去，对端要按它编码、再走无线传回来，很多机器吃不消。要全分辨率就自己在
      * 「投屏画面」里选「屏幕分辨率」，那个选择会一直沿用（见 [Prefs.sizeMode]，`-1` = 没选过）。
      */
-    /** 浏览器模式开关：决定「用户没选过档位时」默认走 1280 还是 1920。 */
-    fun setBrowserHint(on: Boolean) {
-        if (browserHint == on) {
-            return
-        }
-        browserHint = on
-        // 默认档变了要重算（用户显式选过的档不受影响，applyEncodeSize 会早退）
-        applyEncodeSize("browser mode " + (if (on) "on" else "off") + ", default size tier")
-    }
-
     fun sizeMode(): Int {
         val p = sizePref
-        return if (p == EncodeSize.SIZE_SCREEN || p == EncodeSize.SIZE_SCALED
-            || p == EncodeSize.SIZE_SCALED_1280) p else defaultSizeMode()
+        return if (p == EncodeSize.SIZE_SCREEN || p == EncodeSize.SIZE_SCALED) p
+        else defaultSizeMode()
     }
 
     /**
@@ -630,8 +614,8 @@ class CarlifePlusLink {
      * @param mode [EncodeSize.SIZE_SCREEN] / [EncodeSize.SIZE_SCALED] / [EncodeSize.SIZE_UNSET]（回到默认：缩放）
      */
     fun setSizeMode(mode: Int) {
-        val nv = if (mode == EncodeSize.SIZE_SCREEN || mode == EncodeSize.SIZE_SCALED
-            || mode == EncodeSize.SIZE_SCALED_1280) mode else EncodeSize.SIZE_UNSET
+        val nv = if (mode == EncodeSize.SIZE_SCREEN || mode == EncodeSize.SIZE_SCALED) mode
+        else EncodeSize.SIZE_UNSET
         if (nv == sizePref) {
             return
         }
@@ -651,25 +635,17 @@ class CarlifePlusLink {
      * 「卡 / 花 / 连不上」，而缩放的代价只是画面小一点 —— 真要全分辨率选一次就行，
      * 选过就永远沿用（`Prefs.sizeMode()` = 0/1）。
      */
-    private fun defaultSizeMode(): Int =
-        if (browserHint) EncodeSize.SIZE_SCALED_1280 else EncodeSize.SIZE_SCALED
+    private fun defaultSizeMode(): Int = EncodeSize.SIZE_SCALED
 
     /** 这一档要不要封长边；0 = 不封。 */
-    private fun capLongEdge(): Int = when (sizeMode()) {
-        EncodeSize.SIZE_SCALED -> EncodeSize.SCALE_LONG_EDGE
-        EncodeSize.SIZE_SCALED_1280 -> EncodeSize.SCALE_LONG_EDGE_1280
-        else -> 0
-    }
+    private fun capLongEdge(): Int =
+        if (sizeMode() == EncodeSize.SIZE_SCALED) EncodeSize.SCALE_LONG_EDGE else 0
 
     /** 日志用：`screen` / `scaled-1920` / `auto(screen)` 之类，一句话能看出为什么是这个值。 */
     private fun sizeModeName(mode: Int): String {
         val tail = if (sizePref == EncodeSize.SIZE_UNSET) ", inferred" else ""
-        val base = when (mode) {
-            EncodeSize.SIZE_SCALED -> "scaled to " + EncodeSize.SCALE_LONG_EDGE
-            EncodeSize.SIZE_SCALED_1280 -> "scaled to " + EncodeSize.SCALE_LONG_EDGE_1280
-            else -> "screen size"
-        }
-        return base + tail
+        return (if (mode == EncodeSize.SIZE_SCALED)
+            "scaled to " + EncodeSize.SCALE_LONG_EDGE else "screen size") + tail
     }
 
     /** 屏幕尺寸、尺寸档或对端变了：按当前设置重算一次要报的尺寸（不补发 0x18007）。 */

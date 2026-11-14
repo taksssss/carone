@@ -836,6 +836,22 @@ class WebBridge(
   #tap div{color:#fff;font:15px/1.7 sans-serif;text-align:center;
            background:rgba(0,0,0,.62);padding:10px 18px;border-radius:22px}
   #tap em{display:block;margin-top:4px;color:#bbb;font-size:12px;font-style:normal}
+  /* 右上角的齿轮：几个只影响本页的开关放在这儿（自动全屏 / 视频通道 / 实测帧率）。
+     「编码格式」只读显示 H.264 —— 对端编的就是 H.264，我们这边没有 HEVC 的协商位，
+     给个假选项不如把真实情况写出来。 */
+  #gear{position:absolute;right:10px;top:46px;z-index:10;
+        padding:7px 11px;border-radius:18px;background:rgba(0,0,0,.45);color:#fff;
+        font:13px sans-serif;opacity:.35;-webkit-user-select:none;user-select:none;
+        cursor:pointer;-webkit-transition:opacity .3s;transition:opacity .3s}
+  #gear.on{opacity:.95}
+  #cfg{position:absolute;right:10px;top:84px;z-index:10;display:none;min-width:190px;
+       padding:8px 10px;border-radius:14px;background:rgba(0,0,0,.8);color:#eee;
+       font:12px/1.9 sans-serif;-webkit-user-select:none;user-select:none}
+  #cfg .r{display:flex;justify-content:space-between;align-items:center;
+          -webkit-box-pack:justify;padding:1px 0}
+  #cfg .k{color:#bbb;margin-right:14px}
+  #cfg .v{color:#fff}
+  #cfg .v.tap{cursor:pointer;color:#8cc4ff}
 </style></head>
 <body>
 <div id="wrap">
@@ -845,6 +861,13 @@ class WebBridge(
   <div id="fs">全屏</div>
   <div id="asp"><span id="aspText"></span><br>
     <span class="b" id="aspScale">缩放分辨率</span><span class="b" id="aspScreen">屏幕分辨率</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
+  </div>
+  <div id="gear">⚙</div>
+  <div id="cfg">
+    <div class="r"><span class="k">自动全屏</span><span class="v tap" id="cfgFs">开</span></div>
+    <div class="r"><span class="k">视频通道</span><span class="v tap" id="cfgCh">自动</span></div>
+    <div class="r"><span class="k">编码格式</span><span class="v" id="cfgCodec">H.264</span></div>
+    <div class="r"><span class="k">实测帧率</span><span class="v" id="cfgFps">—</span></div>
   </div>
   <div id="tap"><div>点一下开启声音和全屏<em>画面会照常播放，声音要一次点击才能放</em></div></div>
 </div>
@@ -1105,6 +1128,7 @@ class WebBridge(
 
   v.onload=function(){
     if(mode!=='rtc'){
+      mjFrames++;
       v.style.display='block'; tip.style.display='none';
       // MJPEG 这条路没有 loadedmetadata，尺寸要等这张图真正解出来
       setTimeout(checkAspect,300);
@@ -1125,7 +1149,15 @@ class WebBridge(
       }
       // 首次把视口尺寸报上去（只进日志，服务端不用它算尺寸）
       sendViewport();
-      if(rtcOk && window.RTCPeerConnection) startRtc(); else startMjpeg();
+      if(forceMj){
+        // 面板里选了「只用 MJPEG」：让服务端先把解码器挪回 SurfaceView 再拉流
+        try{ if(ws && ws.readyState===1) ws.send('MJ'); }catch(ig){}
+        startMjpeg();
+      } else if(rtcOk && window.RTCPeerConnection){
+        startRtc();
+      } else {
+        startMjpeg();
+      }
     } else if(s.substring(0,4)==='ANS '){
       applyAnswer(s.substring(4));
     } else if(s.substring(0,4)==='ERR '){
@@ -1229,6 +1261,7 @@ class WebBridge(
   // 尽量自动进全屏：加载时就试一次（多数浏览器会因为没有用户手势而拒绝，静默失败），
   // 真正的机会是**第一次触摸/点击**——那是一次合法手势，在 onDown 里再试。
   function fsAuto(){
+    if(autoFs===0) return;      // 面板里关掉了「自动全屏」
     if(fsElement()) return;
     try{
       var el=document.documentElement;
@@ -1371,10 +1404,92 @@ class WebBridge(
     try{ if(vv.srcObject && vv.play){ vv.play(); } }catch(ig){}
   }
   if(tapEl){
-    tapEl.addEventListener('pointerdown',tapStart,false);
-    tapEl.addEventListener('touchstart',tapStart,false);
-    tapEl.addEventListener('mousedown',tapStart,false);
+    // **只挂 click**：`requestFullscreen` 要的是「用户激活」，而部分车机 WebView
+    // 只认 click，不认 pointerdown —— 现场就是「点了有声音、全屏还得再点一次」。
+    tapEl.addEventListener('pointerdown',function(e){
+      if(e && e.stopPropagation) e.stopPropagation();
+    },false);
+    tapEl.addEventListener('click',tapStart,false);
   }
+
+  // ---------------------------------------------------------------- 小设置面板
+  // 这几个开关只影响本页，存在 localStorage 里。**「编码格式」是只读的**：
+  // 对端编的就是 H.264，`0x18007` 里也没有编解码协商位，给个 H.265 选项只会
+  // 变成「选了没反应」——不如把真实情况写出来。
+  var gearEl=document.getElementById('gear'), cfgEl=document.getElementById('cfg');
+  var cfgFsEl=document.getElementById('cfgFs'), cfgChEl=document.getElementById('cfgCh'),
+      cfgFpsEl=document.getElementById('cfgFps');
+  var autoFs=1, forceMj=0, mjFrames=0, fpsMark=0, fpsShown=0, fpsAt=0;
+  try{
+    autoFs = localStorage.getItem('cmAutoFs')==='0' ? 0 : 1;
+    forceMj = localStorage.getItem('cmForceMj')==='1' ? 1 : 0;
+  }catch(ig){}
+
+  function cfgPaint(){
+    if(cfgFsEl){ cfgFsEl.innerHTML = autoFs ? '开' : '关'; }
+    if(cfgChEl){ cfgChEl.innerHTML = forceMj ? '只用 MJPEG' : '自动'; }
+  }
+  function cfgToggle(e){
+    if(e){ if(e.stopPropagation) e.stopPropagation(); }
+    if(cfgEl){
+      cfgEl.style.display = (cfgEl.style.display==='block') ? 'none' : 'block';
+    }
+    if(gearEl){ gearEl.className='on'; }
+  }
+  function cfgAutoFs(e){
+    if(e){ if(e.stopPropagation) e.stopPropagation(); }
+    autoFs = autoFs ? 0 : 1;
+    try{ localStorage.setItem('cmAutoFs', autoFs?'1':'0'); }catch(ig){}
+    cfgPaint();
+  }
+  function cfgChannel(e){
+    if(e){ if(e.stopPropagation) e.stopPropagation(); }
+    forceMj = forceMj ? 0 : 1;
+    try{ localStorage.setItem('cmForceMj', forceMj?'1':'0'); }catch(ig){}
+    cfgPaint();
+    // 换通道整页重来最干净：SDP、PeerConnection、采集全重建
+    setTimeout(function(){ location.reload(); }, 250);
+  }
+  if(gearEl){
+    gearEl.addEventListener('pointerdown',function(e){
+      if(e && e.stopPropagation) e.stopPropagation();
+    },false);
+    gearEl.addEventListener('click',cfgToggle,false);
+  }
+  if(cfgEl){
+    cfgEl.addEventListener('pointerdown',function(e){
+      if(e && e.stopPropagation) e.stopPropagation();
+    },false);
+  }
+  if(cfgFsEl){ cfgFsEl.addEventListener('click',cfgAutoFs,false); }
+  if(cfgChEl){ cfgChEl.addEventListener('click',cfgChannel,false); }
+  cfgPaint();
+
+  // 实测帧率：**这是判断「卡在浏览器还是编码」的那把尺**。
+  // RTC 用 `getVideoPlaybackQuality().totalVideoFrames` 的增量（真正被解出来并
+  // 送去显示的帧数，比任何 stats 都实在）；MJPEG 数 onload 次数。
+  // 服务端日志里有 outbound-rtp fps —— 两边一比就知道谁在掉。
+  function tickFps(){
+    var now=Date.now();
+    var n=0;
+    if(mode==='rtc'){
+      if(vv.getVideoPlaybackQuality){
+        n=vv.getVideoPlaybackQuality().totalVideoFrames;
+      }
+    } else if(mode==='mjpeg'){
+      n=mjFrames;
+    }
+    if(fpsAt>0 && now>fpsAt){
+      var dt=(now-fpsAt)/1000;
+      if(dt>0){ fpsShown=Math.round((n-fpsMark)/dt); }
+    }
+    fpsMark=n; fpsAt=now;
+    if(cfgFpsEl && cfgEl && cfgEl.style.display==='block'){
+      cfgFpsEl.innerHTML = (fpsShown>0) ? (fpsShown+' fps') : '—';
+    }
+    setTimeout(tickFps, 1000);
+  }
+  setTimeout(tickFps, 1500);
 
   bindTouch();
   openWs();

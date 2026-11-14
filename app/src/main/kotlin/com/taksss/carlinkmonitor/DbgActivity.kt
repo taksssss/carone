@@ -3637,11 +3637,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         // 问链路（它知道浏览器模式下默认是哪一档），链路还没建时才退回设置
         val mode = link?.sizeMode() ?: prefs?.sizeMode() ?: Prefs.SIZE_UNSET
-        val cap = when (mode) {
-            Prefs.SIZE_SCREEN -> 0
-            Prefs.SIZE_SCALED_1280 -> EncodeSize.SCALE_LONG_EDGE_1280
-            else -> EncodeSize.SCALE_LONG_EDGE
-        }
+        val cap = if (mode == Prefs.SIZE_SCREEN) 0 else EncodeSize.SCALE_LONG_EDGE
         return if (cap <= 0) {
             EncodeSize.snap(s[0], s[1])
         } else {
@@ -4099,8 +4095,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val want = prefs?.browserMode() == true
         if (!want) {
             // 视口尺寸只属于浏览器模式：退出时清掉，免得状态卡上还留着上一次的比例
-            link?.setBrowserHint(false)
-            link?.setBrowserHint(false)
             val hadViewport = browserFull[0] > 0
             browserFull = intArrayOf(0, 0)
             stopBrowser()
@@ -4112,10 +4106,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             syncLocalAudioMute()
             return
         }
-        // 告诉链路「现在是浏览器模式」：它决定用户没选过档位时默认走 1280 还是 1920
-        link?.setBrowserHint(true)
-        // 告诉链路「现在是浏览器模式」：它决定用户没选过档位时默认走 1280 还是 1920
-        link?.setBrowserHint(true)
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -4309,13 +4299,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun applyBrowserSizeMode(scaled: Boolean) {
         val lk = link ?: return
-        // 浏览器模式下「缩放」就是 1280 —— 与「没选过时的默认档」保持一致，
-        // 否则用户点了这个按钮反而从 1280 跳到 1920，画面没变清楚、带宽先翻倍
-        val mode = when {
-            !scaled -> Prefs.SIZE_SCREEN
-            prefs?.browserMode() == true -> Prefs.SIZE_SCALED_1280
-            else -> Prefs.SIZE_SCALED
-        }
+        val mode = if (scaled) Prefs.SIZE_SCALED else Prefs.SIZE_SCREEN
         prefs?.setPeerProfile(0, 0)
         lk.relearnSize()
         lk.setSizeMode(mode)
@@ -4691,28 +4675,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         } else {
             "缩放分辨率"
         }
-        // 第二档缩放：浏览器模式默认走它（窗口本来就小，1280 长边够看，带宽省一半）
-        val scaled1280Item = if (s[0] > 0) {
-            val sc = EncodeSize.scaleToLongEdge(s[0], s[1], EncodeSize.SCALE_LONG_EDGE_1280)
-            "缩放分辨率（1280 长边，" + sc[0] + "×" + sc[1] + "）"
-        } else {
-            "缩放分辨率（1280 长边）"
-        }
         val peerItem = if (known) {
             "随车联设置（" + kw + "×" + kh + "）"
         } else {
             "随车联设置（还没学到）"
         }
-        // 顺序：0 缩放 1920 / 1 缩放 1280 / 2 屏幕 / 3 随车联设置
-        val items = arrayOf(scaledItem, scaled1280Item, screenItem, peerItem)
+        // 顺序 = 默认在前：0 缩放（默认） / 1 屏幕 / 2 随车联设置
+        val items = arrayOf(scaledItem, screenItem, peerItem)
         val cur = when {
-            live[0] > 0 -> 3
-            lk.sizeMode() == Prefs.SIZE_SCALED_1280 -> 1
+            live[0] > 0 -> 2
             lk.sizeMode() == Prefs.SIZE_SCALED -> 0
-            else -> 2
+            else -> 1
         }
         Ui.dropdown(this, anchor, items, cur) { idx ->
-            if (idx == 3) {
+            if (idx == 2) {
                 if (!known) {
                     hint("还没学到车联的设置 —— 先连一次，它不接受我们报的尺寸时会自动记下来")
                     return@dropdown
@@ -4736,16 +4712,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 return@dropdown
             }
             // 前两项（0 缩放 / 1 屏幕）：先停止随车联设置（历史值留着，随时能选回来），再定尺寸档。
-            val wantMode = when (idx) {
-                0 -> Prefs.SIZE_SCALED
-                1 -> Prefs.SIZE_SCALED_1280
-                else -> Prefs.SIZE_SCREEN
-            }
-            val modeName = when (wantMode) {
-                Prefs.SIZE_SCALED -> "缩放分辨率（1920）"
-                Prefs.SIZE_SCALED_1280 -> "缩放分辨率（1280）"
-                else -> "屏幕分辨率"
-            }
+            val wantMode = if (idx == 0) Prefs.SIZE_SCALED else Prefs.SIZE_SCREEN
+            val modeName = if (wantMode == Prefs.SIZE_SCALED) "缩放分辨率" else "屏幕分辨率"
             lk.relearnSize()
             // 再显式落一次「不跟随」：万一内存里本来就没有档位，relearnSize 的
             // 回调语义在某些时序下不足以覆盖持久化那一份。
@@ -4756,11 +4724,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val now = castingLive() || lk.connectedCount() > 0
             val got = lk.encodeSize()
             val what = modeName + "（" + got[0] + "×" + got[1] + "）"
-            AppLog.i(TAG, "Resolution source -> " + when (wantMode) {
-                Prefs.SIZE_SCALED -> "scaled-1920"
-                Prefs.SIZE_SCALED_1280 -> "scaled-1280"
-                else -> "screen"
-            }
+            AppLog.i(TAG, "Resolution source -> "
+                    + (if (wantMode == Prefs.SIZE_SCALED) "scaled" else "screen")
                     + " (" + s[0] + "x" + s[1] + " -> " + got[0] + "x" + got[1] + "), "
                     + (if (now) "renegotiating now" else "next connect")
                     + (if (known) ", stopped following the peer profile " + kw + "x" + kh

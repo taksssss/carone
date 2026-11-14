@@ -55,14 +55,8 @@ object EncodeSize {
     const val SIZE_SCREEN = 0
     const val SIZE_SCALED = 1
 
-    /** 第二档缩放：长边 1280。浏览器模式默认走它（窗口本来就小，省一半带宽）。 */
-    const val SIZE_SCALED_1280 = 2
-
     /** 「缩放分辨率」那一档的长边上限（CarLife 的经典档位）。 */
     const val SCALE_LONG_EDGE = 1920
-
-    /** 第二档缩放的长边上限。浏览器模式默认用它。 */
-    const val SCALE_LONG_EDGE_1280 = 1280
 
     /**
      * 对齐粒度：**2**（偶数）。
