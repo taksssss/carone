@@ -679,12 +679,11 @@ class H264Decoder(private val listener: Listener?) {
                 // 就是把参考链打断**：后面每一张 P 图都少一个参考，画面一路花到下一个
                 // IDR。先取一次输出把缓冲腾出来，再试 —— 解码线程本来就没事可做，
                 // 多等十几毫秒比花几秒划算得多。
-                for (attempt in 0 until INPUT_RETRIES) {
+                var tries = 0
+                while (idx < 0 && tries < INPUT_RETRIES) {
+                    tries++
                     drain(c)
                     idx = c.dequeueInputBuffer(INPUT_WAIT_US)
-                    if (idx >= 0) {
-                        break
-                    }
                 }
             }
             if (idx < 0) {
