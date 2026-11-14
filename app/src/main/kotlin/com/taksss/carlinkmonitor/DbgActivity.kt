@@ -803,6 +803,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // `audio?.setMuted(...)` 就静默没生效 —— 现场表现就是「浏览器模式开着，
         // 手机喇叭照样响」，日志里连一句 `Local output muted` 都没有。
         syncLocalAudioMute()
+        // 浏览器模式：音频从网络侧直接送给页面（见 CarlifeAudio.tapOnly）。
+        // 这样换采样率时的「重建声卡」完全不参与，页面听到的只是网络的一次停顿。
+        au.tapOnly = prefs?.browserMode() == true && prefs?.localAudio() != true
         au.tap = { b, off, len ->
             // 浏览器模式下声音**全给浏览器**（车机那一路已静音，见 [syncLocalAudioMute]）。
             // 本机打开网页也一样：同一份 PCM 只有一个播放器在放，才不会有回声
@@ -2635,6 +2638,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             p.setLocalAudio(on)
             (v as Button).text = if (on) "本机音频:开" else "本机音频:关"
             // 静音重新算一遍：浏览器模式下这一路始终是静音的（见 [syncLocalAudioMute]）
+            audio?.tapOnly = p.browserMode() && !on
             syncLocalAudioMute()
             AppLog.w(TAG, if (on)
                 "Local audio playback forced ON (debug): this device's own CarLife audio will be "
@@ -4205,10 +4209,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (sv != null && sv.holder.surface.isValid) {
                 startDecoder(sv.holder, false)
             }
-            // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着）
+            // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着），
+            // 音频也回到「进声卡」那条路
+            audio?.tapOnly = false
             syncLocalAudioMute()
             return
         }
+        // 浏览器模式：音频改由网络侧直送（不走声卡），退出时恢复
+        audio?.tapOnly = prefs?.localAudio() != true
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -7256,7 +7264,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val v = bw.videoStats()
             AppLog.i("WEB", "VIDEO forward: seen " + v[0] + " | sent " + v[1]
                     + " | nobody " + v[2] + " | queue-dropped " + v[3]
-                    + " | key frames " + v[4])
+                    + " | key frames " + v[4] + " | config " + v[5])
             return
         }
         val d = decoder

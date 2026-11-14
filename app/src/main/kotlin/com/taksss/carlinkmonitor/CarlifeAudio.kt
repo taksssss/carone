@@ -569,6 +569,16 @@ internal class CarlifeAudio(ctx: Context?) {
     @Volatile
     var tap: ((ByteArray, Int, Int) -> Unit)? = null
 
+    /**
+     * 浏览器模式：PCM 只送 [tap]，不进声卡（不排队、不建轨、不 write）。
+     *
+     * 判据由界面层给（浏览器模式且本机没开「本机音频」）。这时声卡那一路本来
+     * 就是静音的，留着它只会给音频引入一串与声音无关的断点：换格式重建轨、
+     * 欠载加深缓冲、队列满丢块 —— 每一个都会让浏览器听到「卡一下」。
+     */
+    @Volatile
+    var tapOnly = false
+
     /** 本机声卡静音（不出声）但照常跑 — 浏览器模式下声音归车机，手机上不用再响一遍。 */
     @Volatile
     private var muted = false
@@ -696,6 +706,27 @@ internal class CarlifeAudio(ctx: Context?) {
         // 「有数据、没声音」时，这一行就能把「静音 / 正常 / 密文」分开。
         probe.add(pcm, pcm.size)
         window.add(pcm, pcm.size)
+        // **浏览器模式：声音只走浏览器，一个字节都不进声卡。**
+        //
+        // 为什么不再从播放循环里 tap：那样音频的节拍由声卡决定 —— 换采样率重建
+        // AudioTrack、欠载加深缓冲、队列清空，每一次都会让 tap 断一下，页面那边就是
+        // 「断音 + 之后几秒不自然」。网络到达才是音频真正的节拍；从这里直接送出去，
+        // 抖动交给页面的环形缓冲吸收。顺带也不用 write 了（那条路本来就静音）。
+        if (tapOnly) {
+            var out = pcm
+            val nm = navMix
+            if (nm != null && nm.pending() > 0) {
+                // 播报得混进来：浏览器模式下没有第二条路能放它
+                out = pcm.copyOf()
+                val mx = nm.mixInto(out, rate, channels)
+                if (mx > 0) {
+                    navMixed += mx
+                    navClip = nm.clipped()
+                }
+            }
+            tap?.invoke(out, 0, out.size)
+            return
+        }
         lock.withLock {
             if (queue.size >= MAX_QUEUE) {
                 // 丢最旧的一段：音频宁可断一下也不能越积越延迟

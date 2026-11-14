@@ -271,7 +271,7 @@ class WebBridge(
      * 出画面问题时分不清「没送出去」和「送出去解不开」—— 这五个数能一次分清。
      */
     fun videoStats(): LongArray =
-        longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey)
+        longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey, videoCfgSent)
 
     /**
      * 让页面把音频环形缓冲清掉，从下一个数据块重新锁相。
@@ -305,6 +305,7 @@ class WebBridge(
     fun pushVideoConfig(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
         val b = WebFrames.videoConfig(w, h, sps, pps) ?: return
         videoConfig = b
+        videoCfgSent++
         val cur = videoClient ?: return
         cur.sendBinary(b, 0, b.size)
     }
@@ -799,6 +800,15 @@ class WebBridge(
                             + "RTC/MJPEG); asking it to reload")
                     sendText("GO")
                 }
+                // 页面自检：`T ready=1 ap=.. stall=.. seek=.. quota=.. reset=.. q=.. vw=.. t=.. buf=a-b/n`
+                //
+                // 画面出问题时最难分辨的是「数据没送出去」「送出去了页面没解」
+                // 「解了但播放器在停」——这几个数一次分开。
+                s.startsWith("T ") -> {
+                    if (pageStatLogs++ < 400) {
+                        AppLog.i("WEB", "Page video: " + s.substring(2))
+                    }
+                }
                 // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
                 // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
@@ -951,6 +961,9 @@ class WebBridge(
     /** 收到旧页面握手的次数（见 `onText` 的 `"H"` 分支）。 */
     private var legacyReloads = 0L
 
+    /** 页面自检行的日志次数上限（每 2 秒一条，一场看半小时就够）。 */
+    private var pageStatLogs = 0
+
     @Volatile
     private var videoSeen = 0L
 
@@ -962,6 +975,10 @@ class WebBridge(
 
     @Volatile
     private var videoKey = 0L
+
+    /** 参数集帧推了几次（页面每张关键帧前都会收到一份，页面自己按字节去重）。 */
+    @Volatile
+    private var videoCfgSent = 0L
 
     /**
      * 最近一次的「视频参数集 + 尺寸」帧（带类型字节的那个 ByteArray）。
@@ -1500,7 +1517,7 @@ class WebBridge(
     stopMse();
     var src=new MS();
     mse={source:src, buffer:null, ready:false, seq:0, dts:0, lastAt:0,
-         queue:[], bytes:0, keys:[], fdur:0, t0:Date.now()};
+         queue:[], bytes:0, keys:[], fdur:0, t0:0};
     src.addEventListener('sourceopen', function(){
       if(!mse || mse.source!==src) return;
       var buf=null;
@@ -1542,6 +1559,25 @@ class WebBridge(
     return d;
   }
 
+  // 时间轴：**按帧数推进，但被真实时间兜着**。
+  //
+  // 只用「到达时刻」当时间轴，成批到货时会一次跳几十毫秒；只用累加又会让每次抖动
+  // 永久留在轴上。折中：按平滑后的帧时长累加，一旦落后真实时间超过 0.5 秒就对齐过去
+  // （只往前对，保证单调递增）。
+  function nextDts(now){
+    var raw=frameDurationMs(now, mse.lastAt);
+    mse.fdur = mse.fdur ? (mse.fdur*0.9 + raw*0.1) : raw;
+    var dur=Math.round(mse.fdur);
+    if(dur<10) dur=10;
+    if(dur>100) dur=100;
+    mse.lastAt=now;
+    if(!mse.t0) mse.t0=now;
+    mse.dts += dur*90;
+    var abs=(now-mse.t0)*90;
+    if(abs-mse.dts>450000){ mse.dts=abs; }
+    return dur;
+  }
+
   function onVideoFrame(b){
     var key=(b[1]&1)===1;
     // init 之前只认关键帧，而且**只有真的收下了才清这个闸**：
@@ -1558,38 +1594,22 @@ class WebBridge(
       return;
     }
     if(key) vKeyOnly=0;
-    var now=Date.now();
-    // 每帧的时长就用「到上一帧的真实间隔」（毫秒，夹在 5..100ms）。
-    //
-    // **这里原来写的是 `(now-lastAt)/10`** —— 那个 /10 是把微秒换算成 90kHz 刻度的
-    // 写法（xcertplay 那边 `arrivalUs` 是微秒），而 `Date.now()` 是毫秒：33ms 的间隔
-    // 被算成 3，再被夹到 5ms。于是时间轴按 5ms/帧 前进，比真实快 6 倍多 ——
-    // 播放头一直跑在数据前面，每片新数据都落在播放头后面，Chrome 只能丢掉/从头解，
-    // 屏幕上是**疯狂花屏**。
-    // 单帧间隔只用来「估」：视频帧是从 WS 队列里成批出来的，到货间隔本身就有抖动。
-    // 直接把 5..100ms 的原始值写进时间轴，会让它忽快忽慢 —— 播放头和真实数据错位，
-    // 表现同样是花屏。所以夹住单帧、再做指数平滑，时间轴才是一条稳的线。
-    var raw=frameDurationMs(now, mse.lastAt);
-    mse.fdur = mse.fdur ? (mse.fdur*0.85 + raw*0.15) : raw;
-    var dur=Math.round(mse.fdur);
-    if(dur<5) dur=5;
-    if(dur>100) dur=100;
-    mse.lastAt=now;
-    // 记下每个关键帧在时间轴上的位置（秒）：seek 和「删旧缓冲」都只能落在关键帧上，
-    // 落在 P 图上就是从一张没有参考的图开始解 —— 屏幕上是花屏，一直到下一个 IDR
+    var dur=nextDts(Date.now());
+    // 记下每个关键帧在时间轴上的位置（秒）：「删旧缓冲」只能落在关键帧上，
+    // 切在 P 图上就是从一张没有参考的图开始解 —— 花屏，一直到下一个 IDR
     if(key){
       mse.keys.push(mse.dts/90000);
-      if(mse.keys.length>32) mse.keys.shift();
+      if(mse.keys.length>64) mse.keys.shift();
     }
-    var frag=mediaSegment(++mse.seq, avcc, key, mse.dts, dur*90);
-    mse.dts += dur*90;
-    enqueueFrag(frag);
+    var at=mse.dts;
+    var frag=mediaSegment(++mse.seq, avcc, key, at, dur*90);
+    enqueueFrag(frag, avcc.length);
   }
 
-  function enqueueFrag(frag){
+  function enqueueFrag(frag, bytes){
     if(!mse || !mse.buffer) return;
     mse.queue.push(frag);
-    mse.bytes+=frag.length;
+    mse.bytes+=(bytes||frag.length);
     if(mse.bytes>6*1024*1024){
       // 攒太多说明这条链路跟不上：丢掉、等下一个关键帧重来
       mse.queue.length=0;
@@ -1600,18 +1620,33 @@ class WebBridge(
     pumpMse();
   }
 
+  // 追加缓冲。**一次最多 1.2MB**：一个 6MB 的 appendBuffer 要做一次大拷贝，
+  // 主线程卡住的那几百毫秒里，后面的帧全在队列里排着 —— 表现就是「一顿一顿」。
   function pumpMse(){
     if(!mse || !mse.buffer || mse.buffer.updating) return;
     if(!mse.queue.length) return;
-    var items=mse.queue;
-    mse.queue=[];
-    mse.bytes=0;
-    var parts=[];
-    for(var i=0;i<items.length;i++) parts.push(items[i]);
+    var parts=[], size=0, guard=0;
+    while(mse.queue.length && guard++<600){
+      var it=mse.queue[0];
+      if(!it || !it.length){ mse.queue.shift(); continue; }
+      if(parts.length && size+it.length>1200*1024) break;
+      mse.queue.shift();
+      parts.push(it);
+      size+=it.length;
+    }
+    if(!parts.length) return;
     try{
       mse.buffer.appendBuffer(concat(parts));
+      mse.bytes=0;
+      stat.ap++;
     }catch(e){
-      mse.queue=items.concat(mse.queue);
+      mse.queue=parts.concat(mse.queue);
+      if(e && e.name==='QuotaExceededError'){
+        // 缓冲塞满了：把老数据切掉再试。**不清 MSE** —— 清一次就是黑屏一下
+        stat.quota++;
+        evictOld(3);
+        return;
+      }
       resetPlayback('append 失败');
     }
   }
@@ -1620,15 +1655,17 @@ class WebBridge(
     if(!mse || !mse.buffer) return;
     if(!mse.ready){
       mse.ready=true;
-      // init 进去了：把缓冲期间攒的帧一次性补上
+      // init 进去了：把缓冲期间攒的帧一次性补上（那时还没时间轴，按 33ms 铺）
       var q=mse.queue;
       mse.queue=[];
       for(var i=0;i<q.length;i++){
         var it=q[i];
+        mse.dts += 33*90;
         var frag=mediaSegment(++mse.seq, it[0], it[1], mse.dts, 33*90);
-        mse.dts+=33*90;
         mse.queue.push(frag);
       }
+      mse.lastAt=Date.now();
+      mse.t0=Date.now()-Math.round(mse.dts/90);
     }
     pumpMse();
     updateLiveEdge();
@@ -1644,34 +1681,66 @@ class WebBridge(
     return k;
   }
 
-  // 追直播边缘：落后多了跳一下，落后一点就用 1.15 倍速追（不跳，画面不断）
+  // 把「当前播放位置之前 behind 秒、且落在关键帧上」的老数据删掉。
+  // 绝不伸进正在播的那个 GOP：那里的关键帧是参考，删了就是花屏。
+  function evictOld(behind){
+    if(!mse || !mse.buffer || mse.buffer.updating) return;
+    var b=vv.buffered;
+    if(!b || !b.length) return;
+    var cut=lastKeyBefore(vv.currentTime-behind);
+    if(cut===null || cut<=b.start(0)+0.5) return;
+    try{ mse.buffer.remove(0,cut); }catch(e){}
+  }
+
   function updateLiveEdge(){
     if(!mse || !mse.buffer) return;
     var b=vv.buffered;
     if(!b || !b.length) return;
     var end=b.end(b.length-1);
     var lag=end-vv.currentTime;
-    // 落后多了才跳，而且**跳到最近的关键帧**：跳到 P 图上，浏览器要么从头解、
-    // 要么直接给你一张花的
-    // 落后到 0.8 秒才跳，**跳到缓冲末端**（不往回跳到 GOP 开头）：MSE 从缓冲里的
-    // 任意位置起播，浏览器自己会回退到它前面那个关键帧解码，而那个关键帧我们没删
-    // （删只删到 currentTime-2 之前的关键帧）。跳到 keyframe 上反而会重放几秒。
-    if(vShown && lag>0.8){
-      try{ vv.currentTime=Math.max(0,end-0.15); }catch(e){}
+    // **不加速。** 数据是按真实时间到货的，1.08x/1.15x 只会把缓冲抽干 →
+    // 欠载 → 停一下 → 再抽干，画面一顿一顿（看起来就像花）。恒 1.0x。
+    if(vv.playbackRate!==1){ try{ vv.playbackRate=1; }catch(e){} }
+    // 只有真的积压到 2 秒才跳（正常延迟 0.3~0.8 秒），跳到离末端 0.3 秒处。
+    // 跳到缓冲里的任意位置都行：浏览器会回退到它前面那个关键帧，而那个没被删。
+    if(vShown && lag>2.0){
+      stat.seek++;
+      try{ vv.currentTime=Math.max(0,end-0.3); }catch(e){}
     }
-    var rate=lag>0.3?1.08:1;
-    if(vv.playbackRate!==rate){ try{ vv.playbackRate=rate; }catch(e){} }
     if(vv.paused){ vv.play().catch(function(){}); }
-    // 缓冲别无限长，但**只删到「当前播放位置之前最近的关键帧」**：
-    // 把手伸进正在播的那个 GOP 里删，等于把它的参考帧抽走 —— 花屏
-    var cut=lastKeyBefore(vv.currentTime-2);
-    if(cut!==null && cut>b.start(0)+1 && cut<vv.currentTime){
-      try{ mse.buffer.remove(0,cut); }catch(e){}
-    }
+    // 缓冲超过 20 秒才裁（live 只留最近 10 秒）
+    if(vv.currentTime>20){ evictOld(10); }
     if(!vShown && end>0){ vShown=1; tip.style.display='none'; setTimeout(checkAspect,300); }
   }
 
+  // ---------------------------------------------------------------- 页面自检
+  // 每 2 秒把这些数报给服务端（它写进日志）：视频到底卡在哪一环，看这几个数就够。
+  // ap=追加次数 stall=播放器等数据 seek=我们跳了几次 quota=缓冲满 reset=重建 MSE
+  var stat={ap:0,stall:0,seek:0,quota:0,reset:0};
+  vv.addEventListener('waiting',function(){ stat.stall++; },false);
+  function reportStat(){
+    if(!ws || ws.readyState!==1) return;
+    var b=vv.buffered, r='none';
+    if(b && b.length){ r=b.start(0).toFixed(2)+'-'+b.end(b.length-1).toFixed(2)+'/'+b.length; }
+    // d=解码器吐了多少 / 丢了多少：**这两个数才说明是不是解码器在丢帧**
+    var tf=0, df=0;
+    try{
+      if(vv.getVideoPlaybackQuality){
+        var q=vv.getVideoPlaybackQuality();
+        tf=q.totalVideoFrames||0; df=q.droppedVideoFrames||0;
+      }
+    }catch(e){}
+    try{
+      ws.send('T ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
+        +' seek='+stat.seek+' quota='+stat.quota+' reset='+stat.reset
+        +' q='+(mse?mse.queue.length:0)+' vw='+(vv.videoWidth||0)
+        +' t='+(vv.currentTime||0).toFixed(2)+' d='+tf+'/'+df+' buf='+r);
+    }catch(e){}
+  }
+  setInterval(reportStat,2000);
+
   function resetPlayback(why){
+    stat.reset++;
     stopMse();
     tip.textContent='画面中断（'+why+'），正在重连…';
     tip.style.display='block';
