@@ -1413,7 +1413,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         AppLog.i("WEB", "Video config -> " + wh[0] + "x" + wh[1]
                                 + " (sps " + sps.size + "B, pps " + pps.size + "B)")
                     }
-                    web?.pushVideoConfig(wh[0], wh[1], sps, pps)
+                    // 单独兜一层：参数集这里出错不该把**这一张关键帧**一起吞掉
+                    // （第 160 章就是这么丢的：一个越界异常被外层 catch 吃掉，
+                    //  于是每张 IDR 都没送出去，页面永远等不到关键帧）
+                    try {
+                        web?.pushVideoConfig(wh[0], wh[1], sps, pps)
+                    } catch (t: Throwable) {
+                        AppLog.e(TAG, "Pushing the video config failed", t)
+                    }
                 }
                 web?.pushVideo(au, key)
                 return
@@ -4333,30 +4340,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 这次会话的 RTC 建不起来：把画面改回「解码到 SurfaceView + 抓帧 + MJPEG」。
+     * RTC 建不起来时的兜底 —— **已经没有了**。
      *
-     * 必须真换输出面 —— 只让页面去拉 `/stream` 是没用的，那时解码器解进纹理，
-     * SurfaceView 上是一块黑，抓帧抓到的也是黑。
+     * 以前这里会把解码器挪回 SurfaceView、起帧泵、让页面去拉 `/stream`，并在车机上
+     * 弹一句「已改用兼容模式约 10 帧」。MJPEG 那条管线在第 159 章整段删掉之后，
+     * 这一段只剩后果没有作用：弹一句不存在的话，还会把 `restartVideo` 叫起来重建解码器。
+     *
+     * 现在只留一行日志，方便从老日志里对上时间线。
      */
     private fun browserFallbackToMjpeg() {
-        if (prefs?.browserMode() != true) {
-            return
-        }
-        rtcGaveUp = true
-        rtcVideo?.stop()
-        rtcVideo = null
-        attachPump()
-        if (page == PAGE_CAST) {
-            restartVideo("browser-mjpeg")
-        }
-        rtcFailCount++
-        AppLog.w("WEB", "Browser mode now uses MJPEG (WebRTC gave up for this session, "
-                + rtcFailCount + " time(s) so far)")
-        if (rtcFailCount == 1) {
-            // 用户只看到「卡」，不知道已经掉到兼容模式了。原因多半是代理/VPN
-            // 把 UDP 抢走了（日志里候选会是 172.19.x 这类隧道地址）。
-            hint("WebRTC 连不上（常见原因是车机开着代理/VPN），已改用兼容模式约 10 帧")
-        }
+        AppLog.w("WEB", "RTC asked for the MJPEG fallback, but that pipeline is gone - ignored")
     }
 
     /**
@@ -4434,6 +4427,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 不能等尺寸知道才建。
      */
     private fun ensureRtcVideo(): RtcVideo? {
+        // **浏览器模式一律不建。**
+        //
+        // 这条路上挂着一个「10 秒没连上就切 MJPEG」的定时器，一跑就会在车机上弹
+        // 「已改用兼容模式约 10 帧」—— 而 MJPEG 这条管线早就删了，弹了也没有画面。
+        // 现场那次「又跳 MJPEG 兜底」就是它在进程刚起来（startBrowser 还没跑、
+        // web 还是 null）时被 startDecoder 叫起来的。
+        if (prefs?.browserMode() == true) {
+            return null
+        }
         // **每个 return null 都要说清为什么**：这条路曾经静默返回 null，
         // 日志里只有「Frame pump started」，根本看不出 WebRTC 是被谁关掉的
         if (prefs?.browserMode() != true) {

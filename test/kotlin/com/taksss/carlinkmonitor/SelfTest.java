@@ -146,6 +146,9 @@ public final class SelfTest {
         System.out.println("[30] 浏览器地址：类型按 framework/接口名判，Wi-Fi 排在热点前面");
         testLanAddresses();
 
+        System.out.println("[31] 浏览器二进制帧：参数集/视频帧的字节布局");
+        testWebFrames();
+
         System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
         if (fail > 0) {
             System.exit(1);
@@ -2441,7 +2444,58 @@ public final class SelfTest {
      * 顺带钉住「空字符串不算命中」：扫描结果里混进一个空地址就会连到 `:7240` 去，
      * 现场表现为「扫到了却连不上」。
      */
-    private static void testPeerPick() {
+
+    /**
+     * 浏览器那条 WS 的二进制帧布局。
+     *
+     * <p>这几段是纯字节拼接，错一个字节的后果是「页面一帧都不出、而且不报错」——
+     * 第 160 章就栽在这里：`ByteArray(8 + sps + pps)` 少算一个字节，
+     * `System.arraycopy` 抛越界，被外层「处理一帧失败」的 catch 吞掉，
+     * 于是每一张关键帧都没送出去。
+     */
+    private static void testWebFrames() {
+        byte[] sps = new byte[]{(byte) 0x67, (byte) 0x64, 0x00, 0x28, (byte) 0xac, (byte) 0xd9,
+                0x40, 0x78, 0x02, 0x27, (byte) 0xe5, (byte) 0x84, 0x00};   // 13B
+        byte[] pps = new byte[]{(byte) 0x68, (byte) 0xeb, (byte) 0xe3, (byte) 0xcb};  // 4B
+
+        byte[] cfg = WebFrames.videoConfig(1920, 1080, sps, pps);
+        check("参数集帧不为空", cfg != null);
+        if (cfg == null) {
+            return;
+        }
+        check("参数集帧总长 = 9 + sps + pps", cfg.length == WebFrames.CONFIG_OVERHEAD + sps.length + pps.length);
+        check("类型字节 = 1", cfg[0] == WebFrames.TYPE_CONFIG);
+        check("宽高是大端 1920x1080",
+                (cfg[1] & 0xff) == 0x07 && (cfg[2] & 0xff) == 0x80
+                        && (cfg[3] & 0xff) == 0x04 && (cfg[4] & 0xff) == 0x38);
+        check("SPS 长度字段", ((cfg[5] & 0xff) << 8 | (cfg[6] & 0xff)) == sps.length);
+        check("SPS 字节原样", cfg[7] == sps[0] && cfg[7 + sps.length - 1] == sps[sps.length - 1]);
+        int ppsLenAt = 7 + sps.length;
+        check("PPS 长度字段", ((cfg[ppsLenAt] & 0xff) << 8 | (cfg[ppsLenAt + 1] & 0xff)) == pps.length);
+        check("PPS 字节原样（末尾不能越界）",
+                cfg[ppsLenAt + 2] == pps[0]
+                        && cfg[ppsLenAt + 2 + pps.length - 1] == pps[pps.length - 1]);
+
+        // 极端一点的参数集：长度 255 也要能放得下（长度字段是大端两字节）
+        byte[] bigSps = new byte[255];
+        bigSps[0] = (byte) 0x67;
+        byte[] big = WebFrames.videoConfig(1280, 720, bigSps, pps);
+        check("255 字节的 SPS 也能装下",
+                big != null && big.length == WebFrames.CONFIG_OVERHEAD + 255 + pps.length);
+
+        byte[] au = new byte[]{0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5};
+        byte[] vf = WebFrames.videoFrame(au, true);
+        check("视频帧总长 = 2 + AU", vf != null && vf.length == WebFrames.VIDEO_OVERHEAD + au.length);
+        check("视频帧类型 = 2、关键帧标志 = 1", vf != null && vf[0] == WebFrames.TYPE_VIDEO && vf[1] == 1);
+        check("视频帧 payload 原样", vf != null && vf[2] == 0 && vf[2 + au.length - 1] == 5);
+        byte[] pf = WebFrames.videoFrame(au, false);
+        check("非关键帧标志 = 0", pf != null && pf[1] == 0);
+        check("太短的 AU 直接拒绝", WebFrames.videoFrame(new byte[]{1, 2, 3}, true) == null);
+        check("没有参数集就拒绝", WebFrames.videoConfig(1920, 1080, null, pps) == null);
+    }
+
+
+        private static void testPeerPick() {
         List<String> none = new ArrayList<String>();
         List<String> one = new ArrayList<String>();
         one.add("192.168.31.7");

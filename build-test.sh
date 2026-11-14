@@ -65,7 +65,7 @@ LOGIC=(
   EncodeSize FpsHint
   LogPack
   AvcStream H264Sps CodecPicker CarlifeAudio LiveLoadControl PtsClock SpeedTrim
-  PcmProbe Resample NavMix TtsStat WatchGate
+  PcmProbe Resample NavMix TtsStat WatchGate WebFrames
 )
 KT_SRC=()
 for n in "${LOGIC[@]}"; do

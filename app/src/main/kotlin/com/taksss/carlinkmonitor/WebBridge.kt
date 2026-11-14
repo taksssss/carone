@@ -279,22 +279,7 @@ class WebBridge(
      * 只在 SPS 变化时调用；新页面连上来时会自动补发一份（见 `H` 的处理）。
      */
     fun pushVideoConfig(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
-        if (w <= 0 || h <= 0 || sps == null || sps.isEmpty() || pps == null || pps.isEmpty()) {
-            return
-        }
-        val b = ByteArray(8 + sps.size + pps.size)
-        b[0] = TYPE_CONFIG
-        b[1] = (w ushr 8).toByte()
-        b[2] = w.toByte()
-        b[3] = (h ushr 8).toByte()
-        b[4] = h.toByte()
-        b[5] = (sps.size ushr 8).toByte()
-        b[6] = sps.size.toByte()
-        System.arraycopy(sps, 0, b, 7, sps.size)
-        var at = 7 + sps.size
-        b[at++] = (pps.size ushr 8).toByte()
-        b[at++] = pps.size.toByte()
-        System.arraycopy(pps, 0, b, at, pps.size)
+        val b = WebFrames.videoConfig(w, h, sps, pps) ?: return
         videoConfig = b
         val cur = videoClient ?: return
         cur.sendBinary(b, 0, b.size)
@@ -639,10 +624,7 @@ class WebBridge(
                 droppedVideo++
                 return
             }
-            val buf = ByteArray(2 + au.size)
-            buf[0] = TYPE_VIDEO
-            buf[1] = if (key) 1 else 0
-            System.arraycopy(au, 0, buf, 2, au.size)
+            val buf = WebFrames.videoFrame(au, key) ?: return
             val f = frameOf(OP_BIN, buf, 0, buf.size)
             synchronized(qLock) {
                 if (!alive) {
@@ -975,10 +957,8 @@ class WebBridge(
 
         private const val MAX_VIDEO_FRAMES = 180
 
-        /** 二进制帧的类型字节。 */
-        private const val TYPE_AUDIO: Byte = 0
-        private const val TYPE_CONFIG: Byte = 1
-        private const val TYPE_VIDEO: Byte = 2
+        /** 二进制帧的类型字节（定义见 [WebFrames]）。 */
+        private const val TYPE_AUDIO: Byte = WebFrames.TYPE_AUDIO.toByte()
 
         /** 单个 WS 帧上限。SDP 也就几 KB，1MB 已经非常宽松。 */
         private const val MAX_FRAME = 1 shl 20
@@ -1514,26 +1494,23 @@ class WebBridge(
   // 一帧到了：mse 还没 ready 就排队（排太多就丢掉、等关键帧）
   function onVideoFrame(b){
     var key=(b[1]&1)===1;
-    if(vKeyOnly){
-      // init segment 之后第一帧必须是关键帧，否则 MediaSource 直接把这个片段丢掉
-      if(!key) return;
-      vKeyOnly=0;
-    }
-    if(!mse || !mse.ready){
-      if(mse && mse.queue.length<120 && mse.buffer){
-        // 缓冲建好之前就到的帧：先存在队列里，init 的 updateend 之后一起塞
-        var au=b.subarray(2);
-        var avcc=toAvcc(au);
-        if(avcc) mse.queue.push([avcc,key]);
-      }
+    // init 之前只认关键帧，而且**只有真的收下了才清这个闸**：
+    // 清早了（比如 MSE 还没建好就把关键帧丢掉）后面会从 P 图开始喂，
+    // MediaSource 直接把这个片段丢掉 —— 画面黑着，且不报错。
+    if(vKeyOnly && !key) return;
+    if(!mse || !mse.buffer) return;
+    var avcc=toAvcc(b.subarray(2));
+    if(!avcc) return;
+    if(!mse.ready){
+      // init 还在路上：先攒着，updateend 之后按顺序一起塞
+      if(mse.queue.length<120) mse.queue.push([avcc,key]);
+      if(key) vKeyOnly=0;
       return;
     }
-    if(vKeyOnly && !key) return;
+    if(key) vKeyOnly=0;
     var now=Date.now();
     var dur=mse.lastAt ? Math.max(5,Math.min(100,Math.round((now-mse.lastAt)/10))) : 33;
     mse.lastAt=now;
-    var avcc=toAvcc(b.subarray(2));
-    if(!avcc) return;
     var frag=mediaSegment(++mse.seq, avcc, key, mse.dts, dur*90);
     mse.dts += dur*90;
     enqueueFrag(frag);

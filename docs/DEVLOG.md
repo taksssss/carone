@@ -15596,3 +15596,105 @@ WEB: VIDEO forward: seen 812 | sent 812 | nobody 0 | queue-dropped 0 | key frame
 1. 如果日志里出现 `This page is from an older build`，那页面会自己刷新一次，画面随后就来。
 2. 15 秒一行的 `VIDEO forward` 里 `nobody` 应该是 0；不是 0 就是播放位没人占。
 3. 升级后**手动刷新一次浏览器页面**永远是最稳的 —— 这一版之后不刷新也能自愈。
+
+---
+
+## 第 161 章 参数集帧少算一个字节，于是每张关键帧都被吞掉了
+
+用户：「网页端没任何图像」。日志里有两行把这件事钉死了：
+
+```
+04:21:03.458 I/WEB: VIDEO forward: seen 2561 | sent 2265 | nobody 296 | queue-dropped 0 | key frames 0
+04:21:09.693 E/DBG: Failed to process one access unit (93628B)
+      (ArrayIndexOutOfBoundsException: src.length=4 srcPos=0 dst.length=30 dstPos=27 length=4
+```
+
+### 161.1 算术题
+
+我写的参数集帧是 `[1][w:2][h:2][spsLen:2][sps][ppsLen:2][pps]`：
+
+```
+类型 1 + 宽高 4 + sps 长度 2 = 7
+sps 占 7 .. 7+sps
+pps 长度 2 → 7+sps .. 8+sps
+pps 占 9+sps .. 9+sps+pps
+总共需要 9 + sps + pps
+```
+
+而分配的是 `ByteArray(8 + sps.size + pps.size)` —— **少了一个字节**。
+SPS 13B、PPS 4B 时数组 25 字节，`dstPos=27 length=4` 自然越界。
+
+### 161.2 为什么它「安静」
+
+`onAccessUnit` 外面有一层 `catch (Throwable) { AppLog.e("Failed to process one access unit") }`
+—— 它本来是为了「一个 AU 出问题别把 VIDEO 读线程搞死」，这次正好把参数集拼接的
+越界吞掉了，而且**连带着把同一张关键帧的 `pushVideo` 也跳过了**。
+
+于是现象极其整齐：
+
+- `seen` 一直在涨（P 帧照收）
+- `sent` 也涨（P 帧照发）
+- **`key frames 0`**：每张 IDR 都在拼参数集那一步炸掉
+- 页面永远拿不到 SPS/PPS → 建不了 init segment → 黑着
+
+`key frames 0` 这个读数是我上一章刚加的，这次直接指到了现场 —— 值得。
+
+### 161.3 修法：把纯字节拼接抽出来，对着字节断言
+
+新增 `WebFrames.kt`：`videoConfig()` / `videoFrame()` 两个纯函数，尺寸常量
+`CONFIG_OVERHEAD=9` / `VIDEO_OVERHEAD=2`。`build-test` 里加了 15 条断言：
+
+```
+参数集帧总长 = 9 + sps + pps
+类型字节 = 1、宽高是大端、SPS/PPS 长度字段、PPS 字节末尾不越界
+255 字节的 SPS 也装得下
+视频帧：总长 / 类型 / 关键帧标志 / payload 原样 / 太短或没参数集直接拒绝
+```
+
+这类「错一个字节就安静失效」的代码不该靠整机试。
+
+另外把参数集那段**单独 try/catch**：它再出问题也不许连累同一张关键帧。
+
+### 161.4 页面侧：闸门清早了
+
+`onVideoFrame` 原来在「拿到关键帧」时就把 `vKeyOnly` 清掉，然后才判断
+`mse` 有没有建好。可是 config 和那一帧是**同一批**发过去的：`startMse()` 里
+`sourceopen` 是异步的，这一帧到达时 `mse.buffer` 还是 null → 关键帧被丢掉，
+闸门却已经开了 → 后面从 P 图开始喂 → MediaSource 把这个片段整个丢掉 → 黑屏不报错。
+
+改成：**只有真的把关键帧收下（进队列或进缓冲）才清闸**。
+
+### 161.5 顺手把「MJPEG 兜底」的残骸清了
+
+`ensureRtcVideo()` 里挂着「10 秒没连上就切 MJPEG」的定时器。它本该在浏览器模式下
+根本不被调用，但进程刚起来那一瞬 `web` 还是 null、`browserPass()` 为假，
+`startDecoder()` 就真的走了 RTC 那条 —— 于是车机上弹出一句
+「已改用兼容模式约 10 帧」：**那句话对应的管线早就删了**。
+
+两处收紧：
+
+```kotlin
+// ensureRtcVideo：浏览器模式一律不建（连定时器都不会挂上）
+if (prefs?.browserMode() == true) return null
+
+// browserFallbackToMjpeg：只留一行日志，不动管线、不弹提示
+private fun browserFallbackToMjpeg() {
+    AppLog.w("WEB", "RTC asked for the MJPEG fallback, but that pipeline is gone - ignored")
+}
+```
+
+### 161.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 54 kt → **146 classes**，OK |
+| `build-test.sh` | **489 通过 / 0 失败**（+15 条 WebFrames 断言） |
+| fMP4 结构测试 | **21 通过 / 0 失败** |
+| 页面行为桩 | **15 项全过** |
+| `aapt2 dump badging` | `versionCode='174' versionName='0.3.0'` |
+
+真机看点：
+
+1. 15 秒那行里 **`key frames` 必须跟着 IDR 一起涨** —— 它一直 0 就还是参数集没送出去。
+2. `Video config -> 1920x1080 (sps 18B, pps 4B)` 应该出现一次。
+3. 车机上**不该再出现**「已改用兼容模式」这句话（那条管线已经不存在了）。
