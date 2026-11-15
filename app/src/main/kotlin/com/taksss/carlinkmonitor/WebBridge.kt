@@ -699,6 +699,17 @@ class WebBridge(
             enqueue(audio, frameOf(OP_BIN, b, off, len))
         }
 
+        /**
+         * 握手时补发的参数集：走 `ctrl` 而不是 `audio`。
+         *
+         * `audio` 有 12 帧的 backlog 上限、写循环里还排在音频后面 —— 参数集明明是
+         * 解码器的前提，却要等最多十几帧 PCM 才到。首帧本来就该和 config 同一批到，
+         * 这几百毫秒在「刷新后多久出画」上是白白多出来的（173 章）。
+         */
+        fun sendBinaryFirst(b: ByteArray, off: Int, len: Int) {
+            enqueue(ctrl, frameOf(OP_BIN, b, off, len))
+        }
+
         /** 带类型字节的二进制帧（音频走这条，类型=0）。 */
         fun sendTyped(type: Byte, head: ByteArray, b: ByteArray, off: Int, len: Int) {
             head[0] = type
@@ -964,7 +975,7 @@ class WebBridge(
                             sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
                                     + " " + fmt.getOrElse(1) { 2 } + " 1")
                             if (cfg != null) {
-                                sendBinary(cfg, 0, cfg.size)
+                                sendBinaryFirst(cfg, 0, cfg.size)
                             }
                             // **首帧不用等 IDR**：把最近一段完整 GOP 紧接着参数集补发出去。
                             // 接管 + 取样 + 入队必须在 gopLock 内一次做完，pushVideo 也是
@@ -1774,8 +1785,8 @@ class WebBridge(
   // 好处是**坏数据会通过 error 回调明确报错**（MSE 是安静地花屏），还能看到
   // `decodeQueueSize` 直接判断解码器跟不跟得上。
   //
-  // 代价：它只在 secure context 里可用 —— 必须用 https 打开（端口 +1，
-  // 首次会有一次自签证书提示）。非 secure 时自动退回 MSE。
+  // 代价：它只在 secure context 里可用 —— 必须用 https://<ip>:8099 打开
+  // （171 章起唯一通道就是 TLS，首次会有一次自签证书提示）。非 secure 时自动退回 MSE。
   var cvEl=document.getElementById('cv'), cctx=null;
   var wc=null, decMode='', wcTs=0, wcErr=0, wcFr=0, wcSince=0, wcRetry=0;
 
@@ -1783,8 +1794,8 @@ class WebBridge(
     try{
       // **不拿 isSecureContext 当闸门**：自签证书被「高级 → 继续前往」放行之后，
       // 各家 Chromium 对 isSecureContext 的判定并不一致，但 VideoDecoder 有没有挂到
-      // window 上是确定的（不安全上下文里浏览器压根不给这个构造器）。真正不支持时
-      // isConfigSupported 会失败，startWebCodecs 自己会退回 MSE，不会白屏。
+      // window 上是确定的（不安全上下文里浏览器压根不给这个构造器）。真不支持时
+      // configure() 会同步抛，startWebCodecs 自己会退回 MSE，不会白屏。
       return !!(window.VideoDecoder && window.EncodedVideoChunk);
     }catch(e){ return false; }
   }
@@ -1795,17 +1806,19 @@ class WebBridge(
     }
     wc=null;
     decMode='';
+    // **断线重连后必须重置 vShown**：output 回调里只有 !vShown 才会把画布
+    // 重新显示、把「正在连接」提示收起来。stopWc 把 canvas 设成 none 却不置 0，
+    // 重连后解码器照常吐帧，画布却一直是隐藏的 —— 又是一次「有声音没画面」。
+    vShown=0;
     if(cvEl) cvEl.style.display='none';
   }
 
   /**
-   * WebCodecs 起不来的统一出口。
+   * WebCodecs 起不来 / 不出画的统一出口。
    *
-   * **刷新后「有声音没画面、一直显示正在连接」的真凶**：`isConfigSupported().then`
-   * 回调里 `new VideoDecoder().configure()` 抛的异常，外层那个 try/catch 根本管不到
-   * （Promise 回调是另一个调用栈）。于是 `wc` 永远停在「dec=null、decMode=wc」，
-   * 自检看着像启用了一帧不画，也不报错 —— 现场 P 行正是 `dec=wc wcfr=0 wcerr=0`。
-   * 刷新时旧页面的硬件解码器还没被回收，configure 最容易在这一刻抛。
+   * 171 章那个「`.then` 回调吞掉 configure 异常」已随同步建解码器消失（见 DEVLOG）。
+   * 现在只剩两类原因：configure 真抛，或喂过帧却一帧不吐（173 章的裸 IDR 缺参数集）。
+   * 原因一律用 `W ` 回传车机日志 —— 只打在浏览器控制台，现场一个字都看不到。
    */
   function wcFail(why){
     if(!wc) return;
@@ -1818,7 +1831,7 @@ class WebBridge(
         ws.send('W '+String(why).replace(/\s+/g,'_').substring(0,70));
     }catch(e){}
     if(wcRetry++ < 2){
-      tip.textContent='解码器没起来，正在重试…';
+      tip.textContent='画面正在恢复，请稍等…';
       tip.style.display='block';
       setTimeout(function(){ if(!wc && vcfg) startWebCodecs(); },600);
     }else{
@@ -1827,57 +1840,76 @@ class WebBridge(
     }
   }
 
+  function wcCallbacks(my){
+    return {
+      output:function(frame){
+        if(wc!==my){ try{frame.close();}catch(e){} return; }
+        var w=frame.displayWidth||0, h=frame.displayHeight||0;
+        if(w && h && (cvEl.width!==w || cvEl.height!==h)){
+          cvEl.width=w; cvEl.height=h;
+          cctx=null;
+        }
+        if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
+        try{ cctx.drawImage(frame,0,0); }catch(e){}
+        try{ frame.close(); }catch(e){}
+        my.fr++; wcFr++;
+        if(!vShown){
+          vShown=1;
+          cvEl.style.display='block';
+          vv.style.display='none'; v.style.display='none';
+          tip.style.display='none';
+          setTimeout(checkAspect,300);
+        }
+      },
+      error:function(e){
+        my.err++; wcErr++;
+        // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
+        my.needKey=1;
+        console.log('webcodecs error', e && e.message);
+      }
+    };
+  }
+
   function startWebCodecs(){
     if(wc || !vcfg) return false;
-    var settings={codec:vcfg.codec, optimizeForLatency:true, avc:{format:'annexb'}};
     // fed / firstFed 是「到底喂进去过没有」的判据。等 IDR 那些秒里 fed=0 是**正常**的，
     // 不能拿它当解码器死了（172 章那个 5 秒兜底就是这么把 WebCodecs 反复杀掉的）。
     var my={dec:null, needKey:1, err:0, fr:0, fed:0, firstFed:0, dropped:0, over:0,
-            born:Date.now()};
+            born:Date.now(), avcc:1};
     wc=my;
     decMode='wc';
     wcSince=Date.now();
-    var dec=null;
-    try{
-      // **同步建，不再等 isConfigSupported()**。那个 Promise 在部分车机 WebView 上
-      // 会挂起不 resolve：my.dec 一直是 null，wcPush 把期间到达的每一帧（包括 IDR）
-      // 全静默丢掉，然后又被 5 秒兜底杀掉重建 —— 三次之后退到花屏的 MSE。
-      // 支不支持，new + configure 自己会抛，同步 try/catch 接得住；真不支持就走 wcFail。
-      dec=new VideoDecoder({
-        output:function(frame){
-          if(wc!==my){ try{frame.close();}catch(e){} return; }
-          var w=frame.displayWidth||0, h=frame.displayHeight||0;
-          if(w && h && (cvEl.width!==w || cvEl.height!==h)){
-            cvEl.width=w; cvEl.height=h;
-            cctx=null;
-          }
-          if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
-          try{ cctx.drawImage(frame,0,0); }catch(e){}
-          try{ frame.close(); }catch(e){}
-          my.fr++; wcFr++;
-          if(!vShown){
-            vShown=1;
-            cvEl.style.display='block';
-            vv.style.display='none'; v.style.display='none';
-            tip.style.display='none';
-            setTimeout(checkAspect,300);
-          }
-        },
-        error:function(e){
-          my.err++; wcErr++;
-          // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
-          my.needKey=1;
-          console.log('webcodecs error', e && e.message);
+    // **description 是这一章的关键**。浏览器模式下 AvcStream 把 AU 里的 SPS/PPS
+    // 剥掉了（sinkWantsParams=false，本来是给 MSE 的 avcC 用的）。WebCodecs 没有
+    // init segment：只给 codec 不给参数集，解码器会「收下 chunk、一帧不吐、也不报错」
+    // —— 173 章现场重载后 wcfed 涨到 216、wcfr=0、wcerr=0，8 秒后被判死退到花屏的 MSE。
+    // xcertplay 的 WebDisplays 正是 `description + 长度前缀样本`，照它配。
+    var attempts=[
+      {codec:vcfg.codec, description:vcfg.avcc, optimizeForLatency:true},
+      // 个别老 WebView 不接受 description：退回原来的 Annex-B 原样喂，至少保留
+      // 172 章那条能出画的路（第一次连接时流里自带参数集，它能起步）。
+      {codec:vcfg.codec, optimizeForLatency:true, avc:{format:'annexb'}}
+    ];
+    for(var i=0;i<attempts.length;i++){
+      var dec=null;
+      try{
+        // **同步建，不再等「能力探测」的 Promise**：部分车机 WebView 上它会挂起
+        // 不 resolve，my.dec 一直是 null，期间的 IDR 全被静默丢掉。
+        dec=new VideoDecoder(wcCallbacks(my));
+        dec.configure(attempts[i]);
+        my.dec=dec;
+        my.avcc=(i===0)?1:0;
+        return true;
+      }catch(e){
+        if(dec){ try{ dec.close(); }catch(ig){} }
+        if(i===attempts.length-1){
+          wcFail('configure: '+(e && e.message));
+          return false;
         }
-      });
-      dec.configure(settings);
-      my.dec=dec;
-      return true;
-    }catch(e){
-      if(dec){ try{ dec.close(); }catch(ig){} }
-      wcFail('configure: '+(e && e.message));
-      return false;
+        console.log('webcodecs: description config rejected, retrying annexb');
+      }
     }
+    return false;
   }
 
   function wcPush(key, b){
@@ -1910,11 +1942,19 @@ class WebBridge(
     var now=Date.now();
     if(now<=wcTs) now=wcTs+1;
     wcTs=now;
+    var payload=b.subarray(2);
     try{
+      // description 那条路用默认 avc 格式（4 字节长度前缀），Annex-B 得转一次；
+      // 降级路（annexb）原样喂。toAvcc 和 MSE 用的是同一个函数，26 项字节测试钉着。
+      if(wc.avcc){
+        var av=toAvcc(payload);
+        if(!av){ wc.needKey=1; return; }
+        payload=av;
+      }
       dec.decode(new EncodedVideoChunk({
         type: key?'key':'delta',
         timestamp: now*1000,
-        data: b.subarray(2)
+        data: payload
       }));
       wc.fed++;
       if(!wc.firstFed) wc.firstFed=Date.now();
@@ -2085,8 +2125,10 @@ class WebBridge(
     // 按「建好后 5 秒没输出」计时会把正在等关键帧的解码器反复杀掉；每次重建又把
     // needKey 置回 1 重新等，三次之后必然退到花屏的 MSE —— 172 章现场日志
     // dec=wc wcfr=0 → dec=none wcr=1/2/3 就是这个死循环。
-    if(wc && wc.fed>3 && wc.fr===0 && wc.firstFed && Date.now()-wc.firstFed>8000){
-      wcFail('no output after '+wc.fed+' chunks');
+    // 8 秒太长：真坏的时候用户要对着「正在连接…」干等 24 秒才退到画面（173 章现场）。
+    // fed>8 已经排除「还在等 IDR」，喂过 8 帧却 3 秒一帧不吐就够判死了。
+    if(wc && wc.fed>8 && wc.fr===0 && wc.firstFed && Date.now()-wc.firstFed>3000){
+      wcFail('no output after '+wc.fed+' chunks (fmt='+(wc.avcc?'avcc':'annexb')+')');
     }
     if(!ws || ws.readyState!==1) return;
     var b=vv.buffered, r='none';
@@ -2208,9 +2250,9 @@ class WebBridge(
     try{ ws=new WebSocket(wsScheme()+location.host+'/ws'); }
     catch(e){
       ws=null;
-      tip.textContent='连不上车机，正在重试…';
+      tip.textContent='正在连接车机…';
       tip.style.display='block';
-      setTimeout(function(){ if(!ws) openWs(); },1500);
+      setTimeout(function(){ if(!ws) openWs(); },600);
       return;
     }
     ws.binaryType='arraybuffer';
@@ -2239,10 +2281,12 @@ class WebBridge(
         tip.style.display='block';
       }
       dropAudio();
-      // 链路断了画面也断了：清掉缓冲，重连后从头再来
+      // 链路断了画面也断了：清掉缓冲，重连后从头再来。
+      // 600ms 别再等 1.5 秒：刷新 / 切后台回来那一瞬间的空窗，用户看到的就是
+      // 「显示到一半提示连接中断」。服务端 H2 会立刻补发参数集 + 整段 GOP。
       stopMse();
       stopWc();
-      setTimeout(function(){ if(!ws) openWs(); },1500);
+      setTimeout(function(){ if(!ws) openWs(); },600);
     };
     ws.onerror=function(){};
   }
@@ -2268,6 +2312,12 @@ class WebBridge(
     // 服务端每张关键帧都会补发一次参数集；**完全一样就别重建 MSE**
     // （重建会把正在放的画面清掉，看起来就是「每隔几秒黑一下」）
     if(vcfg && vcfg.w===w && vcfg.h===h && sameBytes(vcfg.sps,sps) && sameBytes(vcfg.pps,pps)){
+      // **断线重连后必须重新起步**：onclose 里 stopWc()/stopMse() 把解码器和
+      // MediaSource 都清了，而服务端补发回来的参数集和原来一模一样。以前这里直接
+      // return，页面就再也不会调用 startVideo() —— 表现是「有声音、没画面」，
+      // 直到用户手动刷新整页。参数集没变只是不必重建 MSE 的 init segment，
+      // 不等于解码器还在。
+      if(!wc && !mse) startVideo();
       return;
     }
     vcfg={w:w,h:h,sps:sps,pps:pps,

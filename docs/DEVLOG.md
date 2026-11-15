@@ -16761,3 +16761,112 @@ xcertplay WebDisplays 的工厂类与页面再看一遍，它的形态是：
 真机判据：握手日志里应出现 `Replayed N cached frames`；`P dec=wc ... wcfr` 在
 **1 秒内**开始涨、`wcr=0`、`wcfed` 跟着涨；不再出现 `dec=none`。若仍有 `W ` 行，
 日志里现在会直接写出原因。
+
+---
+
+## 第 173 章 重载后「喂了帧却一帧不吐」：WebCodecs 一直没拿到参数集
+
+用户报三件事：**浏览器端出画面速度特别慢、花屏、显示到一半提示连接中断**。
+日志包 `carlinkmonitor-logs-20261115-165843.zip`（build `2026-11-15 15:11`，即 188）。
+
+### 173.1 先看日志：这次 WebCodecs 本来是好的
+
+```
+16:56:50.446 Video config -> 1920x1356 (sps 18B, pps 4B, profile 66)
+16:56:51.598 P dec=wc ... wcfr=23  wcfed=23  wcerr=0 wcdrop=0 wcr=3
+16:57:25.574 P dec=wc ... wcfr=1498 wcfed=1498 wcerr=0 wcdrop=0 wcr=3
+16:57:27.575 P dec=wc ... wcfr=1530 wcfed=1530 wcerr=0 wcdrop=0 wcr=3
+16:57:27.714 The browser that was playing disconnected
+16:57:27.892 Replayed 55 cached frames (a full GOP from the last IDR)
+16:57:29.853 P dec=wc ... wcfr=0 wcfed=77  wcerr=0 vw=300 wcr=0
+16:57:35.792 P dec=wc ... wcfr=0 wcfed=177 wcerr=0 vw=300 wcr=0
+16:57:37.772 W Page video decoder: no_output_after_216_chunks  → dec=none wcr=1
+16:57:47.821 ... no_output_after_226_chunks → dec=none wcr=2
+16:57:57.774 ... no_output_after_394_chunks → dec=none wcr=3
+16:57:59.140 P dec=none ready=1 ... vw=1920   ← 32 秒后由 MSE 出画
+16:58:19 / 16:58:29 / 16:58:39  reset=1/2/3, d=…/3（丢帧）  ← 花屏
+```
+
+`wcr` 从 3 归 0 说明页面在 16:57:27 整页重载了（用户看到的「连接中断」就是这一下）。
+重载前 WebCodecs 吐了 1530 帧、零错误；重载后服务端按 172 章补发了 **55 帧完整
+GOP**，`wcfed` 一路涨到 216，`wcfr` 却是 0、`wcerr` 也是 0、`vw=300`（canvas 默认宽度）。
+**解码器把 chunk 全收下了，一张都没吐，还不报错** —— 然后被「喂过帧却不吐帧」的
+判死逻辑杀掉三次，退回手写 fMP4 的 MSE，于是花屏 + 反复 reset + 慢。
+
+### 173.2 根因：参数集只给了 MSE，没给 WebCodecs
+
+`AvcStream` 里 `sinkWantsParams=false` 会把 AU 里的 SPS/PPS 剥掉，理由是「浏览器那边
+参数集已经在 init segment 的 `avcC` 里了」。**这句话只对 MSE 成立**：MSE 有
+`initSegment()` 塞 `avcC`；WebCodecs 没有 init segment，我们 169 章写的
+`configure()` 只给了 `codec` 和 `avc:{format:'annexb'}`，**从没给过 `description`**。
+
+`AvcStream.kt` 第 391 行的老注释早就把症状写死了：
+
+> 对端只在「视频初始化的第一帧」把参数集塞进流里，之后每个 IDR 都是裸的 type 5。
+> 喂 `7,8,5` 的每一次都立刻出画，喂裸 `5` 的每一次都是「接受输入、一帧不吐、不报错」。
+
+所以：首次连接碰上流起始那张自带参数集的 IDR → 正常出画 1530 帧；**重载后补发的
+缓存 GOP 第一帧是裸 IDR** → 一帧不吐。172 章的 GOP 补发把「白等 IDR」解决了，却
+把「补发的 IDR 解不开」暴露出来 —— 这是两件事。
+
+再看 `.tmp/xc/carplay-display.html`（xcertplay WebDisplays）：
+
+```js
+const settings={codec:config.string, description:config.description,
+                optimizeForLatency:true};
+```
+
+它的服务端在连上时把参数集（`avcC` / `hvcC`）单独发给页面，页面用它当
+`description`。**172 章说「只差 requestKeyFrame」漏了这一处**：我们连参数集都没给
+WebCodecs。
+
+### 173.3 改了什么
+
+**页面（主修）**
+- `startWebCodecs()` 改成 xcertplay 的配法：`description: vcfg.avcc` + 默认 `avc`
+  格式（4 字节长度前缀），`wcPush()` 用现成的 `toAvcc()` 转 Annex-B → AVCC。
+  `vcfg.avcc` 本来就是标准 `AVCDecoderConfigurationRecord`（`lengthSizeMinusOne=3`），
+  与 `toAvcc()` 的 4 字节前缀一致。
+- 保留两级降级：老 WebView 不接受 `description` 时同步 `close()` 再按
+  `{codec, avc:{format:'annexb'}}` 重建一次，AU 原样喂；两次都抛才 `wcFail()`。
+  这样 172 章那条能出画的路没有丢。
+- 判死等待 8 秒 → **3 秒**（`fed>8 && fr===0`），真坏时从干等 24 秒缩到约 10 秒；
+  `W ` 原因里带上 `fmt=avcc/annexb`，现场一眼看出走的是哪条路。
+- 断线重连两个隐藏 bug：
+  - `onVideoConfig()` 收到**一模一样**的参数集时以前直接 `return`，可 `onclose` 已经
+    `stopWc()/stopMse()` 了 → 页面再也不会 `startVideo()`，只剩声音。改成
+    `if(!wc && !mse) startVideo();`。
+  - `stopWc()` 把 canvas 设成 `none` 却没把 `vShown` 置 0 → 重连后解码器照常吐帧，
+    但「首帧才显示画布」的分支不再执行，画面一直藏着。补 `vShown=0`。
+- `ws.onclose` 重连 1500ms → 600ms；文案改成「画面正在恢复 / 正在连接车机」，
+  不再像断了就回不来。
+
+**服务端**
+- 握手补发的参数集新增 `sendBinaryFirst()` 走 `ctrl` 队列：以前走 `audio`，那条有
+  12 帧 backlog 上限、写循环里还排在音频之后 —— 解码器的前提被拖在十几帧 PCM 后面。
+  现在 `CFG` → config → 回放 GOP → 实时帧，顺序确定。
+- `DbgActivity.watchFirstFrame()` 在浏览器模式直接 return。本机根本不解码，
+  `renderedTotal()` 恒为 0，看门狗会把「没有上屏帧」当黑屏，一路走
+  `retryWithFreshKey()` 清掉缓存 IDR、stop/start 解码器、弹「黑屏自救」，
+  白等一个 IDR 还把日志刷得像解码器坏了（16:56:51 / 16:56:53 / 16:56:54 那三行）。
+
+**注释**：`AvcStream.sinkWantsParams`、`wcSupported()`、`wcFail()` 与页面里「端口 +1」
+等过时说明同步到现状，避免下轮又被自己的注释带偏。
+
+### 173.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩六种场景 | **22 / 23 / 14 / 14 / 17 / 24 项，0 失败** |
+| 新增 `BARE_IDR=1`（重载后只收到裸 IDR） | `description` 到位、`chunk` 是 AVCC 前缀、`wcfr>0`、`wcr=0`、无 `W ` 行 |
+| 新增 `RECONNECT=1`（断线自动重连） | 自动重开 WS + 再握手、重建 WebCodecs 出画、画布重新显示 |
+| 反向验证 ① | 去掉 `description` → `BARE_IDR` 立刻报 `wcfr=0`、`wcr=1`、`W no_output_after_13_chunks`，与现场一致 |
+| 反向验证 ② | 去掉 `vShown=0` 和 `onVideoConfig` 的重建分支 → `RECONNECT` 报 `dec=none`、画布 `display=none` |
+
+出包 189（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+
+真机判据：重载 / 刷新 / 切后台回来之后，`P dec=wc ... wcfr` 应在 **1 秒内**重新涨、
+`wcr=0`、不出现 `dec=none` 和 `W ` 行；`W ` 若还在，现在会写出 `fmt=avcc`。

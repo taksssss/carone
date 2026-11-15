@@ -1735,6 +1735,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * @param deferred 因为「流还没开始」而推迟了几轮。判据见 [WatchGate]。
      */
     private fun watchFirstFrame(why: String, deferred: Int) {
+        // 浏览器模式本机**不解码**（压缩帧原样转给页面），renderedTotal() 永远是 0。
+        // 看门狗会把「没有上屏帧」当成黑屏，一路走到 retryWithFreshKey()：清掉
+        // AvcStream 缓存的 IDR、stopDecoders/startDecoder、弹「黑屏自救」提示 ——
+        // 全是本机解码器的顾虑，在直传链路上只会让页面白等一个 IDR（对端 3~15 秒
+        // 才发一个），还把日志刷得像解码器坏了。整条链在这里直接不跑。
+        if (prefs?.browserMode() == true) {
+            return
+        }
         // 每一轮「等首帧」都有自己的编号：新会话开始时旧的那条链必须立刻作废。
         // 不然旧链会一路数到上限，在新会话刚开始几百毫秒时打出一句「30 秒没出画面」——
         // 那句话在日志里看起来就像解码器出事了，实际只是上一轮的计时还没走完。

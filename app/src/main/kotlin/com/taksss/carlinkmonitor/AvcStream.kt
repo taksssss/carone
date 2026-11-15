@@ -399,9 +399,11 @@ class AvcStream(private val sink: Sink?) {
             val withParams = prependParams(norm, sps, pps) ?: norm
             rememberKey(withParams)
             // **送给页面的那份不带参数集**（见 [sinkWantsParams]）：
-            // 浏览器那边参数集已经在 init segment 的 avcC 里了，样本里再夹一份
-            // SPS/PPS 会让解码器在每个 IDR 上重新解析一遍参数集 —— 有的实现会顺手
-            // 重建解码器，画面就是「每隔几秒闪一下/花一块」。
+            // 页面侧必须自己把参数集交给解码器 —— MSE 靠 init segment 的 avcC，
+            // WebCodecs 靠 configure() 的 description（173 章补的；缺了它裸 IDR 会
+            // 「收下 chunk、一帧不吐、还不报错」）。样本里再夹一份 SPS/PPS 会让
+            // 解码器在每个 IDR 上重新解析参数集 —— 有的实现会顺手重建解码器，
+            // 画面就是「每隔几秒闪一下/花一块」。
             if (sinkWantsParams) {
                 norm = withParams
             }
