@@ -4161,6 +4161,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             sb.append("http://").append(e.address).append(":").append(browserPort())
                 .append("（").append(e.source).append("）")
         }
+        // HTTPS 那条路（端口 +1）能起来时，额外给一条 —— 它才支持 WebCodecs，
+        // 也就是「不走 fMP4 容器、坏数据会明确报错」的那条解码路径
+        val w0 = web
+        val host0 = shown.firstOrNull()?.address
+        if (w0 != null && w0.secureReady() && host0 != null) {
+            sb.append("\nhttps://").append(host0).append(":").append(w0.securePort())
+                .append("（WebCodecs，首次会提示证书）")
+        }
         if (!browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
         } else if (browserUrlExpanded && all.size > 1) {

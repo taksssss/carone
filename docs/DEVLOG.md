@@ -16375,3 +16375,100 @@ H.264 里 **`nal_ref_idc == 0` 的图永远不会被别的图参考**。把这�
    花屏应该随之消失。
 3. 如果 `B seen` 不涨、画面照旧花，那就是对端的编码质量问题（1.2~3Mbps 在 1920×880
    上做快速运动），这一层我们能动的只有分辨率/帧率。
+
+---
+
+## 第 169 章 换一条路：HTTPS + WebCodecs，把 fMP4 整个拿掉
+
+### 169.1 为什么要换
+
+MSE 那条路上，「我们能控的」已经**全部验证过是健康的**：
+
+```
+buf=56.53-67.89/1   ← 时间轴单段，没有洞
+reset=0 quota=0 seek=0 q=0
+d=2236/29           ← 渲染器只丢 1.3%
+seen == sent        ← 一个字节都没有丢
+```
+
+剩下的不确定性只有两段，而且都不在我们手里：**我们拼的 fMP4 容器**、
+**Chrome 的 MP4 解复用器**。fMP4 是手写的（虽然和 xcertplay 逐字节一致），
+容器里任何一处「差一点」都是安静地花屏 —— 没有报错、没有计数器能看出来。
+
+所以换成 **WebCodecs**：一个访问单元一个 `EncodedVideoChunk`，**Annex-B 原样进去**，
+没有 `moof/trun/tfdt`、没有 `avcC`、没有解复用器。这条路上：
+
+- 数据坏了，`VideoDecoder` 会通过 **`error` 回调明确报错**（MSE 是安静地花）
+- `decodeQueueSize` 直接告诉你解码器跟不跟得上
+- 时间戳是我们自己给的 `timestamp`，不用再拼 `tfdt`
+
+### 169.2 代价：必须 HTTPS
+
+Chromium 只在 **secure context** 里提供 `VideoDecoder`。所以加了一条 HTTPS 监听：
+
+```
+HTTP   8099   → 页面走 MSE（不变，老的用法照旧）
+HTTPS  8100   → 页面走 WebCodecs（端口 +1）
+```
+
+证书是编译期写进去的（2048 位 RSA / 10 年 / CN=CarLinkMonitor / SAN 含 127.0.0.1），
+`Https.kt` 里两份 base64：X.509（DER）和 PKCS#8 私钥。**不用 PKCS#12 文件** ——
+它的加密算法各家实现不一致，而「展开 DER 再内存装配 KeyStore」只用
+`KeyFactory` + `CertificateFactory`，没有任何算法协商（第 150 章那种「看着对、实际不生效」
+的坑能少一个是一个）。
+
+浏览器第一次会拦一下「您的连接不是私密连接」，点「高级 → 继续前往」，
+同一设备同一地址只需一次。
+
+### 169.3 页面怎么选
+
+```js
+function wcSupported(){ return !!(window.isSecureContext && window.VideoDecoder && ...); }
+function startVideo(){ if(wcSupported() && startWebCodecs()) return; startMse(); }
+```
+
+`isConfigSupported` 返回不支持就自动退回 MSE —— 两条路并存，不是替换。
+
+WebCodecs 那条路的几个关键点：
+
+- `avc: {format:'annexb'}`：直接把 Annex-B 喂进去，**不做 `toAvcc`**
+- `needKey` 门闸：没接上关键帧之前一张 P 图都不喂
+- `decodeQueueSize > 8` → 丢掉这一串、等下一个关键帧（`wcdrop` 计数）。
+  这和 MSE 不同：MSE 里丢一张是「花到下一个 IDR」，这里等待**是干净的**
+- 出错只置 `needKey`，**不重建解码器**（重建要重新等关键帧，代价更大）
+- 画面画到 `<canvas>`（和 `<video>` 用同一套 CSS：绝对定位 + `object-fit:contain`）
+
+### 169.4 自检行多了几个数
+
+```
+P dec=wc ready=0 ap=0 stall=0 ... vw=1920 ... buf=none wcfr=2410 wcerr=0 wcdrop=3
+```
+
+| 字段 | 怎么读 |
+|---|---|
+| `dec=wc` / `dec=mse` | 走的是哪条解码路径 |
+| `wcfr` | WebCodecs 真正画到画布上的帧数 |
+| `wcerr` | **解码器报错次数**。涨 = 送进去的访问单元是坏的（那就是数据问题，不是容器） |
+| `wcdrop` | 因为我们主动「等关键帧」丢掉的帧 |
+
+**这三个数能把「容器问题」和「源问题」彻底分开**：换成 WebCodecs 之后画面干净了 →
+问题在我们拼的 fMP4；画面照旧花而 `wcerr` 为 0 → 源就是这么糊/这么烂；
+`wcerr` 一直涨 → 源里就有坏数据。
+
+### 169.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes**，OK |
+| `build-test.sh` | **498 通过 / 0 失败** |
+| fMP4 / 时间轴测试 | **26 通过 / 0 失败** |
+| 页面行为桩（MSE 路） | **17 项全过**（新增「非 secure 不走 WebCodecs」） |
+| 页面行为桩（安全上下文） | **18 项全过**（`SECURE=1`：选了 WebCodecs、帧真的画到画布上） |
+| `aapt2 dump badging` | `versionCode='183' versionName='0.3.0'` |
+
+真机怎么看：
+
+1. 首页那条地址下面会多一行 **`https://<ip>:8100（WebCodecs，首次会提示证书）`**。
+2. 用它打开 → 证书提示点「高级 → 继续前往」→ 页面右上角 ⚙ 里「编码格式」那行
+   会显示 `H.264 · WebCodecs`。
+3. 日志里 `P dec=wc … wcfr=… wcerr=… wcdrop=…`。

@@ -128,6 +128,12 @@ class WebBridge(
     }
 
     private var server: ServerSocket? = null
+
+    /** HTTPS 那条监听（WebCodecs 需要 secure context），建不起来就是 null。 */
+    private var secureServer: ServerSocket? = null
+
+    @Volatile
+    private var secureReady = false
     private val running = AtomicBoolean(false)
 
     /** 最新一帧 JPEG，以及它的序号（MJPEG 客户端靠序号判断「有没有新帧」）。 */
@@ -159,11 +165,31 @@ class WebBridge(
         if (running.getAndSet(true)) {
             return
         }
-        val t = Thread({ acceptLoop() }, "carlinkmonitor-web-accept")
+        val t = Thread({ acceptOn(null) }, "carlinkmonitor-web-accept")
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
+        // HTTPS（端口 +1）：Chromium 只在 secure context 里给 VideoDecoder。
+        // 建不起来（证书问题、端口被占）就只跑 HTTP，页面那边继续用 MSE。
+        val ctx = Https.context()
+        if (ctx != null) {
+            val factory = ctx.serverSocketFactory
+            val t2 = Thread({ acceptOn(factory) }, "carlinkmonitor-web-tls")
+            t2.isDaemon = true
+            t2.start()
+        }
     }
+
+    /** HTTPS 端口（HTTP 端口 +1），给界面提示用。 */
+    fun securePort(): Int = port + SECURE_PORT_OFFSET
+
+    /**
+     * HTTPS 那条监听是不是真的起来了。
+     *
+     * 只有起来了才值得在界面上提示「用 https 打开可以走 WebCodecs」——
+     * 提示一个连不上的地址比不提示更糟。
+     */
+    fun secureReady(): Boolean = secureReady
 
     fun stop() {
         if (!running.getAndSet(false)) {
@@ -171,6 +197,9 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
+        closeQuietly(secureServer)
+        secureServer = null
+        secureReady = false
         synchronized(wsClients) {
             for (w in wsClients) {
                 w.close()
@@ -332,18 +361,34 @@ class WebBridge(
 
     // ------------------------------------------------------------------ accept
 
-    private fun acceptLoop() {
+    /**
+     * 监听并服务。
+     *
+     * @param factory `null` = 明文 HTTP；非空 = HTTPS（端口 +1）。两条路服务的是
+     *                同一个页面、同一套协议 —— 页面自己按 `isSecureContext` 选解码器。
+     */
+    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory?) {
+        val secure = factory != null
+        val p = if (secure) port + SECURE_PORT_OFFSET else port
         var ss: ServerSocket? = null
         try {
-            ss = ServerSocket()
+            ss = if (factory != null) factory.createServerSocket() else ServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", port))
-            server = ss
-            AppLog.i("WEB", "Browser mode listening on $port (this device's LAN address)")
+            ss.bind(InetSocketAddress("0.0.0.0", p))
+            if (secure) {
+                secureServer = ss
+                secureReady = true
+            } else {
+                server = ss
+            }
+            AppLog.i("WEB", "Browser mode listening on " + p
+                    + (if (secure) " (HTTPS, WebCodecs)" else " (HTTP, MSE)"))
         } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot listen on $port: " + t.javaClass.simpleName
-                    + " - browser mode stays off")
-            running.set(false)
+            AppLog.w("WEB", "Cannot listen on " + p + ": " + t.javaClass.simpleName
+                    + (if (secure) " - the HTTPS channel stays off" else " - browser mode stays off"))
+            if (!secure) {
+                running.set(false)
+            }
             closeQuietly(ss)
             return
         }
@@ -1050,6 +1095,9 @@ class WebBridge(
         /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。 */
         const val DEFAULT_PORT = 8099
 
+        /** HTTPS 监听 = HTTP 端口 + 这个偏移。 */
+        private const val SECURE_PORT_OFFSET = 1
+
         private const val BOUNDARY = "carlinkmonitor-frame"
 
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -1084,7 +1132,7 @@ class WebBridge(
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
   #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
         touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
-  #vv,#v{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+  #vv,#v,#cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
          background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
@@ -1138,6 +1186,8 @@ class WebBridge(
 <body>
 <div id="wrap">
   <video id="vv" playsinline webkit-playsinline muted autoplay></video>
+  <!-- WebCodecs 那条路把解出来的帧画在这块画布上（MSE 那条路不用它） -->
+  <canvas id="cv"></canvas>
   <img id="v" alt="">
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
@@ -1168,6 +1218,8 @@ class WebBridge(
   // ---------------------------------------------------------------- 坐标换算
   // 画面按 object-fit:contain 铺，左右/上下会有黑边，那部分不算画面
   function frameSize(){
+    // WebCodecs 那条路画面在画布上；MSE 在 <video> 上
+    if(wc && cvEl && cvEl.width) return [cvEl.width, cvEl.height];
     // MSE 起播前 videoWidth 是 0；参数集里的宽高同样是「对端编了多大」，够用
     if(vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
     return [picW, picH];
@@ -1635,8 +1687,121 @@ class WebBridge(
     return dur;
   }
 
+  // ---------------------------------------------------------------- WebCodecs 路线
+  //
+  // **为什么要它**：MSE 那条路上我们能控的都控过了（时间轴、容器、队列，页面自检全部
+  // 健康），剩下的不确定性都在「fMP4 容器 + Chrome 的解复用器」这一段。WebCodecs
+  // 把这一段整个拿掉：一个访问单元一个 `EncodedVideoChunk`，Annex-B 原样进去。
+  // 好处是**坏数据会通过 error 回调明确报错**（MSE 是安静地花屏），还能看到
+  // `decodeQueueSize` 直接判断解码器跟不跟得上。
+  //
+  // 代价：它只在 secure context 里可用 —— 必须用 https 打开（端口 +1，
+  // 首次会有一次自签证书提示）。非 secure 时自动退回 MSE。
+  var cvEl=document.getElementById('cv'), cctx=null;
+  var wc=null, decMode='', wcTs=0, wcErr=0, wcFr=0;
+
+  function wcSupported(){
+    try{
+      return !!(window.isSecureContext && window.VideoDecoder && window.EncodedVideoChunk);
+    }catch(e){ return false; }
+  }
+
+  function stopWc(){
+    if(wc && wc.dec){
+      try{ wc.dec.close(); }catch(e){}
+    }
+    wc=null;
+    decMode='';
+    if(cvEl) cvEl.style.display='none';
+  }
+
+  function startWebCodecs(){
+    if(wc || !vcfg) return false;
+    var settings={codec:vcfg.codec, optimizeForLatency:true, avc:{format:'annexb'}};
+    var my={dec:null, needKey:1, err:0, fr:0, dropped:0};
+    wc=my;
+    decMode='wc';
+    try{
+      VideoDecoder.isConfigSupported(settings).then(function(r){
+        if(!r || !r.supported){ wc=null; decMode=''; startMse(); return; }
+        var dec=new VideoDecoder({
+          output:function(frame){
+            if(wc!==my){ try{frame.close();}catch(e){} return; }
+            var w=frame.displayWidth||0, h=frame.displayHeight||0;
+            if(w && h && (cvEl.width!==w || cvEl.height!==h)){
+              cvEl.width=w; cvEl.height=h;
+              cctx=null;
+            }
+            if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
+            try{ cctx.drawImage(frame,0,0); }catch(e){}
+            try{ frame.close(); }catch(e){}
+            my.fr++; wcFr++;
+            if(!vShown){
+              vShown=1;
+              cvEl.style.display='block';
+              vv.style.display='none'; v.style.display='none';
+              tip.style.display='none';
+              setTimeout(checkAspect,300);
+            }
+          },
+          error:function(e){
+            my.err++; wcErr++;
+            // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
+            my.needKey=1;
+            console.log('webcodecs error', e && e.message);
+          }
+        });
+        dec.configure(settings);
+        my.dec=dec;
+      }, function(){ wc=null; decMode=''; startMse(); });
+      return true;
+    }catch(e){
+      wc=null; decMode='';
+      return false;
+    }
+  }
+
+  function wcPush(key, b){
+    // **先看解码器建好没有**：还没建好就什么都别记 —— 否则这里把 needKey 清了，
+    // 等解码器真的建好时第一帧就是 P 图，参考链从一张没有参考的图开始。
+    var dec=wc.dec;
+    if(!dec) return;
+    if(wc.needKey){
+      if(!key) return;                 // 参考链没接上之前，P 图一律不喂
+      wc.needKey=0;
+    }
+    // 解码器跟不上（排队超过 8 帧）：丢掉这一串、等下一个关键帧。
+    // 这和 MSE 那边「丢一张就花到 IDR」不同 —— 这里的等待是**干净**的。
+    if(dec.decodeQueueSize>8){
+      wc.dropped++;
+      wc.needKey=1;
+      return;
+    }
+    var now=Date.now();
+    if(now<=wcTs) now=wcTs+1;
+    wcTs=now;
+    try{
+      dec.decode(new EncodedVideoChunk({
+        type: key?'key':'delta',
+        timestamp: now*1000,
+        data: b.subarray(2)
+      }));
+    }catch(e){
+      wc.needKey=1;
+    }
+  }
+
+  /** 有参数集了：优先 WebCodecs，不行再 MSE。 */
+  function startVideo(){
+    if(wc) return;
+    if(wcSupported() && startWebCodecs()) return;
+    startMse();
+  }
+
   function onVideoFrame(b){
     var key=(b[1]&1)===1;
+    // WebCodecs 那条路：**不建 MSE、不做 fMP4**，AU 原样交给解码器
+    if(wc){ wcPush(key, b); return; }
     // init 之前只认关键帧，而且**只有真的收下了才清这个闸**：
     // 清早了（比如 MSE 还没建好就把关键帧丢掉）后面会从 P 图开始喂，
     // MediaSource 直接把这个片段丢掉 —— 画面黑着，且不报错。
@@ -1795,10 +1960,13 @@ class WebBridge(
       }
     }catch(e){}
     try{
-      ws.send('P ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
+      var dec=decMode||'none';
+      var vwid=wc?((cvEl&&cvEl.width)||0):(vv.videoWidth||0);
+      var wcinfo=wc?(' wcfr='+wc.fr+' wcerr='+wc.err+' wcdrop='+wc.dropped):'';
+      ws.send('P dec='+dec+' ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
         +' seek='+stat.seek+' quota='+stat.quota+' reset='+stat.reset
-        +' q='+(mse?mse.queue.length:0)+' vw='+(vv.videoWidth||0)
-        +' t='+(vv.currentTime||0).toFixed(2)+' d='+tf+'/'+df+' buf='+r);
+        +' q='+(mse?mse.queue.length:0)+' vw='+vwid
+        +' t='+(vv.currentTime||0).toFixed(2)+' d='+tf+'/'+df+' buf='+r+wcinfo);
     }catch(e){}
   }
   setInterval(reportStat,2000);
@@ -1830,7 +1998,7 @@ class WebBridge(
         tip.textContent='正在连接…';
         tip.style.display='block';
       } else {
-        startMse();
+        startVideo();
       }
     } else if(s==='ARESET'){
       // 服务端说「音频换格式了 / 断了很久」：把环形缓冲清掉，从下一个数据块重新开始。
@@ -1839,9 +2007,13 @@ class WebBridge(
       dropAudio();
     } else if(s==='VRESET'){
       // 服务端那条链路跟不上，整段丢了视频：清掉缓冲，从下一个关键帧重来
-      stopMse();
-      vKeyOnly=1;
-      if(vcfg) startMse();
+      if(wc){
+        wc.needKey=1;
+      } else {
+        stopMse();
+        vKeyOnly=1;
+        if(vcfg) startMse();
+      }
     } else if(s.substring(0,4)==='BUSY'){
       // 同一时刻只允许一个浏览器：另一个页面在放画面
       busyTries++;
@@ -1857,6 +2029,7 @@ class WebBridge(
     } else if(s==='BYE'){
       // 车机（手机端）那块屏上按了「断开」
       stopMse();
+      stopWc();
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上断开。\n到车机上点「重连」重新连接。';
       tip.style.display='block';
@@ -1871,6 +2044,7 @@ class WebBridge(
     } else if(s==='QUIT'){
       // 车机那边退出浏览器模式了：画面留着也没意义
       stopMse();
+      stopWc();
       vv.style.display='none'; v.style.display='none';
       tip.textContent='已在车机上退出浏览器模式。';
       tip.style.display='block';
@@ -1913,6 +2087,7 @@ class WebBridge(
       dropAudio();
       // 链路断了画面也断了：清掉缓冲，重连后从头再来
       stopMse();
+      stopWc();
       setTimeout(function(){ if(!ws) openWs(); },1500);
     };
     ws.onerror=function(){};
@@ -1944,7 +2119,7 @@ class WebBridge(
     vcfg={w:w,h:h,sps:sps,pps:pps,
           codec:'avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]),
           avcc:avcC(sps,pps)};
-    startMse();
+    startVideo();
   }
 
   // ---------------------------------------------------------------- 全屏
