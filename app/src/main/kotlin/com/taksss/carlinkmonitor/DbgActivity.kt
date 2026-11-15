@@ -4137,8 +4137,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun browserHost(): String = browserEntries().firstOrNull()?.address ?: "127.0.0.1"
 
-    /** 车机浏览器要打开的地址（首选那个）。 */
-    private fun browserUrl(): String = "http://" + browserHost() + ":" + browserPort()
+    /** 车机浏览器要打开的地址（首选那个）。现在只有 HTTPS 一条路，端口就是 8099。 */
+    private fun browserUrl(): String = "https://" + browserHost() + ":" + browserPort()
 
     /**
      * 浮层上显示的地址：**全部列出**，一行一个，后面标来源。
@@ -4158,17 +4158,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (sb.isNotEmpty()) {
                 sb.append("\n")
             }
-            sb.append("http://").append(e.address).append(":").append(browserPort())
+            sb.append("https://").append(e.address).append(":").append(browserPort())
                 .append("（").append(e.source).append("）")
         }
-        // HTTPS 那条路（端口 +1）能起来时，额外给一条 —— 它才支持 WebCodecs，
-        // 也就是「不走 fMP4 容器、坏数据会明确报错」的那条解码路径
-        val w0 = web
-        val host0 = shown.firstOrNull()?.address
-        if (w0 != null && w0.secureReady() && host0 != null) {
-            sb.append("\nhttps://").append(host0).append(":").append(w0.securePort())
-                .append("（WebCodecs，首次会提示证书）")
-        }
+        // 自签证书第一次会被浏览器拦一下。写清楚怎么放行，免得以为地址打错了；
+        // 明文那条地址已经删掉，不会再有人打开不支持 WebCodecs 的旧页面。
+        sb.append("\n首次打开点「高级 → 继续前往」（自签证书）")
         if (!browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
         } else if (browserUrlExpanded && all.size > 1) {

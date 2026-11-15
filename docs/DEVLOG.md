@@ -16541,3 +16541,111 @@ SAN 只有 `127.0.0.1` / `localhost`。用局域网 IP 访问会**同时**报「
 - `dec=mse` 且 `sec=0`：浏览器没给安全上下文（证书例外没被认），换台浏览器或把证书
   导入信任；这一版不会白屏，会自动退回 MSE。
 - 一直「连不上车机」且 `ws=wss`：证书例外没覆盖到 WebSocket，按页面提示重进。
+
+## 第 171 章 只剩一条 HTTPS 8099；刷新后「有声音没画面」是 Promise 回调吞了异常
+
+### 171.1 先定案：花屏就是 fMP4 容器
+
+现场日志（V184，OnePlus PLK110 / Android 17）跑满两分钟：
+
+```
+P dec=wc sec=1 ws=wss ... wcfr=2254 wcerr=0 wcdrop=3
+VIDEO forward: seen 4967 | sent 4631 | nobody 336 | queue-dropped 0 | key frames 79
+```
+
+`dec=wc`、`wcerr=0`、`wcfr` 一路稳定涨，**画面不花**。168 章那些修法（B 图、时间轴、
+参数集去重）都是在同一段手写 fMP4 上打磨；换掉容器之后一次都不花。这条结论到此为止，
+MSE / fMP4 那条代码只留作 WebCodecs 起不来时的退路，不再继续投入。
+
+### 171.2 刷新之后：有声音、没画面、一直「正在连接…」
+
+时序（日志 `13:38:34` 起）：
+
+```
+34.233 The browser that was playing disconnected      ← 旧 WS 断开
+35.593 Page started audio playback (48000/2/16)      ← 新页面连上、声音正常
+36.253 P dec=wc ... vw=300 wcfr=0 wcerr=0 wcdrop=0   ← 解码器「显示启用」但一帧没吐
+38.255 P dec=wc ... vw=300 wcfr=0 ...                ← 依旧
+40.038 The browser that was playing disconnected     ← 又断一次
+```
+
+`vw=300` 是 `<canvas>` 的默认宽度 —— `output` 回调一次都没进。而 `dec=wc` 只是
+`decMode` 被设成了那个字符串，并不代表 `VideoDecoder` 真建起来了。
+
+真凶在 `startWebCodecs()`：
+
+```js
+try{
+  VideoDecoder.isConfigSupported(settings).then(function(r){
+    ...
+    var dec=new VideoDecoder({...});
+    dec.configure(settings);      // ← 刷新时这里最容易抛
+    my.dec=dec;
+  }, function(){ wc=null; decMode=''; startMse(); });
+}catch(e){ wc=null; decMode=''; return false; }
+```
+
+**外层 try/catch 管不到 Promise 回调里的异常**（另一个调用栈），`.then(ok, fail)` 的
+`fail` 也只接 `isConfigSupported` 自己的失败，接不住 `ok` 里抛的错。刷新页面时旧标签页
+的硬件解码器实例还没被浏览器回收，新页面紧接着 `configure` 就抛了 —— 于是 `wc`
+永远停在「`dec=null`、`decMode='wc'`」，`wcPush()` 开头 `if(!dec) return` 把每一帧
+静默丢掉，既没有 `wcfr` 也没有 `wcerr`。
+
+「正在连接…」是 `CFG` 分支里 `if(!vcfg)` 写的那句，只有 `output` 回调才会把它藏掉，
+所以用户看到的就是「声音照常、画面空着、提示一直不消失」。
+
+修法：
+
+- 改 `.then(...).catch(...)`，并在回调内部**自己包一层 try/catch**；
+- 统一出口 `wcFail()`：关掉半成品 → 600ms 后重建（最多 2 次）→ 仍不行就 `startMse()`
+  （MSE 在 HTTPS 页面上照样能用，至少能出画）；
+- `reportStat()` 加 5 秒无输出兜底，覆盖所有没想到的卡死；
+- 页面卸载时 `pagehide` 显式 `stopWc()`，把硬件解码器还回去，从源头减少刷新冲突；
+- 自检行加 `wcr=`（重建次数），现场一眼看出有没有走过这条路。
+
+行为桩新增 `WCFAIL=1`：让假 `VideoDecoder.configure()` 抛错，断言页面**不会**停在
+`dec=wc wcfr=0`、且 `wcr` 涨起来。三种场景（无 VideoDecoder / WebCodecs / configure 抛错）
+全过。
+
+### 171.3 偶尔卡顿：丢帧阈值太激进
+
+日志里 `wcdrop` 两分钟涨了 3 次，每涨一次就是「丢掉整串、白等一个 IDR」，正是用户
+感受到的那几下顿挫。当初这条是照 MSE 抄的：**MSE 那边我们自己做时间轴，堆积会花屏**；
+WebCodecs 没有时间轴，队列堆积只是延迟，不会因为多送一张就花。
+
+所以 `decodeQueueSize > 8` 改成 `> 24`（约 0.8 秒），再加两轮滞回避开瞬时抖动。
+`VRESET` / 服务端的整段丢弃逻辑不动 —— 那是链路真跟不上时的最后一道闸。
+
+### 171.4 按反馈收成一条通道
+
+用户要求「去掉 http 版本，https 监听 8099」。删掉：
+
+- `start()` 里的明文 `acceptOn(null)` 线程、`acceptOn` 的可空分支、
+  `secureServer` 字段、`SECURE_PORT_OFFSET`、首页那条 http 地址与「端口 +1」提示；
+- 现在 `DEFAULT_PORT = 8099` **直接就是 TLS 监听**，页面 WebSocket 恒为
+  `wss://<ip>:8099/ws`。证书例外与主页面同 host 同端口，不会再有混合内容问题。
+
+首页地址统一成 `https://<ip>:8099（来源）`，下面加一行
+「首次打开点「高级 → 继续前往」（自签证书）」。TLS 建不起来时浏览器模式**不启动**
+并打一行日志 —— 宁可明确失败，也不要悄悄退回那个会花屏的明文页面。
+
+顺手清掉两处：`onText` 的 `when` 里重复了两遍的 `RTC / MJ` 分支（第二遍永远不可达）；
+`H2` 里旧 `videoClient` 已经 `!isAlive()` 时直接让新页面接管 —— 刷新时旧 Ws 常常还挂着，
+否则会走 `BUSY → 页面发 H → 我们回 GO → 整页重载` 的死循环。
+
+### 171.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩（无 VideoDecoder / WebCodecs / configure 抛错） | **21 / 22 / 12 项，全部 0 失败** |
+| 页面桩断言 | `wss://127.0.0.1:8099/ws`、`pagehide` 不抛、`wcr` 会涨 |
+
+出包 186（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+收尾时把 `wsScheme()` 也写死成 `wss://` —— 170 章那个「按 `location.protocol` 选」的
+分支在只剩一条通道之后就是死代码，留着只会让人以为明文那条还在。
+
+真机再看一次刷新：正常应是刷新后 5 秒内 `wcfr` 重新涨、`wcr=0`；
+若 `wcr>=1` 说明解码器重建过但最终出画了；`wcdrop` 应基本为 0。

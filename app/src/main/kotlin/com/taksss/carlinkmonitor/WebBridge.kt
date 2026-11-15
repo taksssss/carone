@@ -129,9 +129,7 @@ class WebBridge(
 
     private var server: ServerSocket? = null
 
-    /** HTTPS 那条监听（WebCodecs 需要 secure context），建不起来就是 null。 */
-    private var secureServer: ServerSocket? = null
-
+    /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
     @Volatile
     private var secureReady = false
     private val running = AtomicBoolean(false)
@@ -165,28 +163,24 @@ class WebBridge(
         if (running.getAndSet(true)) {
             return
         }
-        val t = Thread({ acceptOn(null) }, "carlinkmonitor-web-accept")
+        // **只有一条 HTTPS 监听，就在 8099**。明文那条删掉不是省事，是为了不再有人
+        // 打开旧地址：http 页面既拿不到 VideoDecoder，又会把人引回 fMP4 那条花屏路。
+        // Chromium 只在 secure context 里给 WebCodecs，所以 TLS 是唯一的入口。
+        val ctx = Https.context()
+        if (ctx == null) {
+            running.set(false)
+            AppLog.w("WEB", "TLS context unavailable - browser mode stays off")
+            return
+        }
+        val factory = ctx.serverSocketFactory
+        val t = Thread({ acceptOn(factory) }, "carlinkmonitor-web-tls")
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
-        // HTTPS（端口 +1）：Chromium 只在 secure context 里给 VideoDecoder。
-        // 建不起来（证书问题、端口被占）就只跑 HTTP，页面那边继续用 MSE。
-        val ctx = Https.context()
-        if (ctx != null) {
-            val factory = ctx.serverSocketFactory
-            val t2 = Thread({ acceptOn(factory) }, "carlinkmonitor-web-tls")
-            t2.isDaemon = true
-            t2.start()
-        }
     }
 
-    /** HTTPS 端口（HTTP 端口 +1），给界面提示用。 */
-    fun securePort(): Int = port + SECURE_PORT_OFFSET
-
     /**
-     * HTTPS 那条监听是不是真的起来了。
-     *
-     * 只有起来了才值得在界面上提示「用 https 打开可以走 WebCodecs」——
+     * 监听是不是真的起来了。只有起来了才值得在界面上给地址 ——
      * 提示一个连不上的地址比不提示更糟。
      */
     fun secureReady(): Boolean = secureReady
@@ -197,8 +191,6 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
-        closeQuietly(secureServer)
-        secureServer = null
         secureReady = false
         synchronized(wsClients) {
             for (w in wsClients) {
@@ -361,34 +353,20 @@ class WebBridge(
 
     // ------------------------------------------------------------------ accept
 
-    /**
-     * 监听并服务。
-     *
-     * @param factory `null` = 明文 HTTP；非空 = HTTPS（端口 +1）。两条路服务的是
-     *                同一个页面、同一套协议 —— 页面自己按 `isSecureContext` 选解码器。
-     */
-    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory?) {
-        val secure = factory != null
-        val p = if (secure) port + SECURE_PORT_OFFSET else port
+    /** 唯一的 TLS 监听，端口就是 [DEFAULT_PORT]。 */
+    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory) {
         var ss: ServerSocket? = null
         try {
-            ss = if (factory != null) factory.createServerSocket() else ServerSocket()
+            ss = factory.createServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", p))
-            if (secure) {
-                secureServer = ss
-                secureReady = true
-            } else {
-                server = ss
-            }
-            AppLog.i("WEB", "Browser mode listening on " + p
-                    + (if (secure) " (HTTPS, WebCodecs)" else " (HTTP, MSE)"))
+            ss.bind(InetSocketAddress("0.0.0.0", port))
+            server = ss
+            secureReady = true
+            AppLog.i("WEB", "Browser mode listening on " + port + " (HTTPS, WebCodecs)")
         } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot listen on " + p + ": " + t.javaClass.simpleName
-                    + (if (secure) " - the HTTPS channel stays off" else " - browser mode stays off"))
-            if (!secure) {
-                running.set(false)
-            }
+            AppLog.w("WEB", "Cannot listen on " + port + ": " + t.javaClass.simpleName
+                    + " - browser mode stays off")
+            running.set(false)
             closeQuietly(ss)
             return
         }
@@ -648,6 +626,9 @@ class WebBridge(
         @Volatile
         var blocked = false
 
+        /** 这一路还活不活。刷新页面时旧连接常常已经 close，但还没从 videoClient 摘掉。 */
+        fun isAlive(): Boolean = alive && !sock.isClosed
+
         @Volatile
         private var alive = true
 
@@ -847,19 +828,6 @@ class WebBridge(
                             + "RTC/MJPEG); asking it to reload")
                     sendText("GO")
                 }
-                // **老页面在用已经删掉的那两条路。**
-                //
-                // 改协议之后，浏览器里可能还跑着更新前就打开着的那个页面（页面是内存里
-                // 的脚本，App 更新不会让它重载）。它会先发 `RTC <offer>`，再发 `MJ`，
-                // 而这两条在服务端已经不存在了 —— 表现就是「只有声音、没有画面，
-                // 还弹了一句切兼容模式」。
-                //
-                // 页面认识 `GO`（= 整页重载），发它一条就自愈了。
-                s.startsWith("RTC ") || s == "MJ" -> {
-                    AppLog.w("WEB", "This page is from an older build (it still speaks "
-                            + "RTC/MJPEG); asking it to reload")
-                    sendText("GO")
-                }
                 // 页面自检：`P ready=1 ap=.. stall=.. seek=.. quota=.. reset=.. q=.. vw=.. t=.. buf=a-b/n`
                 //
                 // 画面出问题时最难分辨的是「数据没送出去」「送出去了页面没解」
@@ -918,7 +886,10 @@ class WebBridge(
                         return
                     }
                     val other = videoClient
-                    if (other != null && other !== this) {
+                    // **旧的一路已经断了就直接接管**：刷新页面时旧 Ws 常常还挂在
+                    // videoClient 上，readLoop 的清理晚半拍。那时把新页面判成 BUSY，
+                    // 它会发 `H` → 我们回 GO → 它整页重载 → 再来一次，永远连不上。
+                    if (other != null && other !== this && other.isAlive()) {
                         AppLog.w("WEB", "Rejecting a second browser: one is already playing")
                         // 挡住之后连音频也不能给：否则第二个页面对着提示文案在放同一份声音
                         blocked = true
@@ -1092,11 +1063,8 @@ class WebBridge(
     private var videoConfig: ByteArray? = null
 
     companion object {
-        /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。 */
+        /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。现在它直接是 HTTPS。 */
         const val DEFAULT_PORT = 8099
-
-        /** HTTPS 监听 = HTTP 端口 + 这个偏移。 */
-        private const val SECURE_PORT_OFFSET = 1
 
         private const val BOUNDARY = "carlinkmonitor-frame"
 
@@ -1698,7 +1666,7 @@ class WebBridge(
   // 代价：它只在 secure context 里可用 —— 必须用 https 打开（端口 +1，
   // 首次会有一次自签证书提示）。非 secure 时自动退回 MSE。
   var cvEl=document.getElementById('cv'), cctx=null;
-  var wc=null, decMode='', wcTs=0, wcErr=0, wcFr=0;
+  var wc=null, decMode='', wcTs=0, wcErr=0, wcFr=0, wcSince=0, wcRetry=0;
 
   function wcSupported(){
     try{
@@ -1719,48 +1687,83 @@ class WebBridge(
     if(cvEl) cvEl.style.display='none';
   }
 
+  /**
+   * WebCodecs 起不来的统一出口。
+   *
+   * **刷新后「有声音没画面、一直显示正在连接」的真凶**：`isConfigSupported().then`
+   * 回调里 `new VideoDecoder().configure()` 抛的异常，外层那个 try/catch 根本管不到
+   * （Promise 回调是另一个调用栈）。于是 `wc` 永远停在「dec=null、decMode=wc」，
+   * 自检看着像启用了一帧不画，也不报错 —— 现场 P 行正是 `dec=wc wcfr=0 wcerr=0`。
+   * 刷新时旧页面的硬件解码器还没被回收，configure 最容易在这一刻抛。
+   */
+  function wcFail(why){
+    if(!wc) return;
+    stopWc();
+    console.log('webcodecs unavailable: '+why);
+    if(wcRetry++ < 2){
+      tip.textContent='解码器没起来，正在重试…';
+      tip.style.display='block';
+      setTimeout(function(){ if(!wc && vcfg) startWebCodecs(); },600);
+    }else{
+      // 两次都不行就别耗着：MSE 在这条 HTTPS 页面上照样能用，至少能出画
+      startMse();
+    }
+  }
+
   function startWebCodecs(){
     if(wc || !vcfg) return false;
     var settings={codec:vcfg.codec, optimizeForLatency:true, avc:{format:'annexb'}};
-    var my={dec:null, needKey:1, err:0, fr:0, dropped:0};
+    var my={dec:null, needKey:1, err:0, fr:0, dropped:0, over:0};
     wc=my;
     decMode='wc';
+    wcSince=Date.now();
     try{
+      // 用 .then(...).catch(...) 而不是 .then(ok, fail)：后者**接不住 ok 里抛的错**，
+      // 刷新页面时正是这个「安静的 unhandled rejection」让画面永远出不来。
       VideoDecoder.isConfigSupported(settings).then(function(r){
-        if(!r || !r.supported){ wc=null; decMode=''; startMse(); return; }
-        var dec=new VideoDecoder({
-          output:function(frame){
-            if(wc!==my){ try{frame.close();}catch(e){} return; }
-            var w=frame.displayWidth||0, h=frame.displayHeight||0;
-            if(w && h && (cvEl.width!==w || cvEl.height!==h)){
-              cvEl.width=w; cvEl.height=h;
-              cctx=null;
+        if(wc!==my) return;
+        if(!r || !r.supported){ wcFail('config unsupported'); return; }
+        var dec=null;
+        try{
+          dec=new VideoDecoder({
+            output:function(frame){
+              if(wc!==my){ try{frame.close();}catch(e){} return; }
+              var w=frame.displayWidth||0, h=frame.displayHeight||0;
+              if(w && h && (cvEl.width!==w || cvEl.height!==h)){
+                cvEl.width=w; cvEl.height=h;
+                cctx=null;
+              }
+              if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
+              try{ cctx.drawImage(frame,0,0); }catch(e){}
+              try{ frame.close(); }catch(e){}
+              my.fr++; wcFr++;
+              if(!vShown){
+                vShown=1;
+                cvEl.style.display='block';
+                vv.style.display='none'; v.style.display='none';
+                tip.style.display='none';
+                setTimeout(checkAspect,300);
+              }
+            },
+            error:function(e){
+              my.err++; wcErr++;
+              // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
+              my.needKey=1;
+              console.log('webcodecs error', e && e.message);
             }
-            if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
-            try{ cctx.drawImage(frame,0,0); }catch(e){}
-            try{ frame.close(); }catch(e){}
-            my.fr++; wcFr++;
-            if(!vShown){
-              vShown=1;
-              cvEl.style.display='block';
-              vv.style.display='none'; v.style.display='none';
-              tip.style.display='none';
-              setTimeout(checkAspect,300);
-            }
-          },
-          error:function(e){
-            my.err++; wcErr++;
-            // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
-            my.needKey=1;
-            console.log('webcodecs error', e && e.message);
-          }
-        });
-        dec.configure(settings);
-        my.dec=dec;
-      }, function(){ wc=null; decMode=''; startMse(); });
+          });
+          dec.configure(settings);
+          my.dec=dec;
+        }catch(e){
+          if(dec){ try{ dec.close(); }catch(ig){} }
+          wcFail('configure: '+(e && e.message));
+        }
+      }).catch(function(e){
+        if(wc===my) wcFail('isConfigSupported: '+(e && e.message));
+      });
       return true;
     }catch(e){
-      wc=null; decMode='';
+      wcFail('ctor: '+(e && e.message));
       return false;
     }
   }
@@ -1774,12 +1777,19 @@ class WebBridge(
       if(!key) return;                 // 参考链没接上之前，P 图一律不喂
       wc.needKey=0;
     }
-    // 解码器跟不上（排队超过 8 帧）：丢掉这一串、等下一个关键帧。
-    // 这和 MSE 那边「丢一张就花到 IDR」不同 —— 这里的等待是**干净**的。
-    if(dec.decodeQueueSize>8){
-      wc.dropped++;
-      wc.needKey=1;
-      return;
+    // 解码器实在跟不上（排队快到一秒）才丢整串等 IDR。
+    // **这里和 MSE 不一样**：WebCodecs 没有我们手写的时间轴，队列堆积只是延迟，
+    // 不会因为多送一张就花屏。早先按 8 帧就丢，反而是现场「偶尔卡一下」的来源
+    // （日志里 wcdrop 每涨一次就白等一个 IDR）。再加两轮滞回，避开瞬时抖动。
+    if(dec.decodeQueueSize>24){
+      if(++wc.over>=2){
+        wc.over=0;
+        wc.dropped++;
+        wc.needKey=1;
+        return;
+      }
+    }else{
+      wc.over=0;
     }
     var now=Date.now();
     if(now<=wcTs) now=wcTs+1;
@@ -1952,6 +1962,9 @@ class WebBridge(
   var stat={ap:0,stall:0,seek:0,quota:0,reset:0}, statAt=0;
   vv.addEventListener('waiting',function(){ stat.stall++; },false);
   function reportStat(){
+    // 建了 WebCodecs 但 5 秒一帧都没吐出来：多半是解码器悄悄死了（刷新时硬件实例
+    // 没回收最容易撞上）。走统一重建，别让用户对着「正在连接…」干等。
+    if(wc && wc.fr===0 && Date.now()-wcSince>5000){ wcFail('no output in 5s'); }
     if(!ws || ws.readyState!==1) return;
     var b=vv.buffered, r='none';
     if(b && b.length){ r=b.start(0).toFixed(2)+'-'+b.end(b.length-1).toFixed(2)+'/'+b.length; }
@@ -1966,7 +1979,8 @@ class WebBridge(
     try{
       var dec=decMode||'none';
       var vwid=wc?((cvEl&&cvEl.width)||0):(vv.videoWidth||0);
-      var wcinfo=wc?(' wcfr='+wc.fr+' wcerr='+wc.err+' wcdrop='+wc.dropped):'';
+      var wcinfo=wc?(' wcfr='+wc.fr+' wcerr='+wc.err+' wcdrop='+wc.dropped+' wcr='+wcRetry)
+                   :(' wcr='+wcRetry);
       ws.send('P dec='+dec+' sec='+(window.isSecureContext?1:0)
         +' ws='+(location.protocol==='https:'?'wss':'ws')
         +' ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
@@ -2059,16 +2073,15 @@ class WebBridge(
     }
   }
   var wsFail=0;
-  function wsScheme(){ return location.protocol==='https:' ? 'wss://' : 'ws://'; }
+  // 只剩一条 HTTPS（8099）通道，scheme 写死 wss：留着按协议判断的分支只会让人
+  // 以为明文那条还在。170 章那个「https 页面发 ws:// 被当混合内容掐掉」就是代价。
+  function wsScheme(){ return 'wss://'; }
   function openWs(){
     if(!window.WebSocket){
       tip.textContent='这个浏览器没有 WebSocket，用不了。';
       tip.style.display='block';
       return;
     }
-    // **scheme 必须跟着页面走**：从 https 打开时浏览器会把 ws:// 当混合内容直接掐掉，
-    // 而且 +1 那个端口只讲 TLS，明文 WS 握手过去必然失败。两条监听跑的是同一套
-    // 协议（同一个页面、同一个 /ws），所以只换 scheme，host/端口都不动。
     try{ ws=new WebSocket(wsScheme()+location.host+'/ws'); }
     catch(e){
       ws=null;
@@ -2403,6 +2416,12 @@ class WebBridge(
       tip.style.display='block';
     }
   },8000);
+
+  // 刷新 / 关标签页时把解码器还回去：不 close 的话浏览器要等一会儿才回收硬件解码器
+  // 实例，新页面紧接着 configure 常常直接抛 —— 正是 wcFail 里那个坑的成因。
+  window.addEventListener('pagehide', function(){
+    try{ stopWc(); stopMse(); dropAudio(); }catch(e){}
+  });
 })();
 </script>
 </body></html>
