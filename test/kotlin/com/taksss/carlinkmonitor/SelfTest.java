@@ -149,6 +149,9 @@ public final class SelfTest {
         System.out.println("[31] 浏览器二进制帧：参数集/视频帧的字节布局");
         testWebFrames();
 
+        System.out.println("[32] B 图识别：slice_type 与 nal_ref_idc");
+        testBSlices();
+
         System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
         if (fail > 0) {
             System.exit(1);
@@ -2495,7 +2498,71 @@ public final class SelfTest {
     }
 
 
-        private static void testPeerPick() {
+    
+    /**
+     * B 图识别。
+     *
+     * <p>浏览器那条路 PTS=DTS，B 图会被「按解码顺序显示」（静态没事、一动就花），
+     * 所以要把**非参考**的 B 图挑出来不送。判据两个：`slice_type % 5 == 1`（B）
+     * 且 `nal_ref_idc == 0`（不被参考，丢了不破链）。
+     */
+    private static void testBSlices() {
+        // type 1 = 非 IDR 切片；nal_ref_idc 在 NAL 头的高两位
+        byte[] p = sliceWithType(2, 1, 0);
+        byte[] bRef = sliceWithType(2, 1, 1);
+        byte[] bNonRef = sliceWithType(0, 1, 1);
+        byte[] iSlice = sliceWithType(0, 1, 2);
+        byte[] idr = sliceWithType(3, 5, 2);
+
+        check("P 切片 slice_type = 0",
+                AvcStream.sliceType(p, 4, p.length - 4) == 0);
+        check("B 切片 slice_type = 1",
+                AvcStream.sliceType(bNonRef, 4, bNonRef.length - 4) == 1);
+        check("I 切片 slice_type = 2",
+                AvcStream.sliceType(iSlice, 4, iSlice.length - 4) == 2);
+        check("非参考 B 图要认出来", AvcStream.isNonRefBSlice(bNonRef));
+        check("被参考的 B 图不能丢（会破链）", !AvcStream.isNonRefBSlice(bRef));
+        check("P 图不是 B 图", !AvcStream.isNonRefBSlice(p));
+        check("I 切片不是 B 图", !AvcStream.isNonRefBSlice(iSlice));
+        check("IDR 不是 B 图", !AvcStream.isNonRefBSlice(idr));
+        check("参数集不算 B 图", !AvcStream.isNonRefBSlice(nal(7, 6)));
+    }
+
+    /** 造一个带 first_mb_in_slice / slice_type 的切片 NAL（指数哥伦布编码）。 */
+    private static byte[] sliceWithType(int nalRefIdc, int type, int sliceType) {
+        StringBuilder sb = new StringBuilder();
+        appendUe(sb, 0);              // first_mb_in_slice = 0（每张图第一片）
+        appendUe(sb, sliceType);
+        while (sb.length() % 8 != 0) {
+            sb.append('0');
+        }
+        int body = sb.length() / 8;
+        byte[] out = new byte[4 + 1 + body];
+        out[3] = 1;
+        out[4] = (byte) (((nalRefIdc & 3) << 5) | (type & 0x1f));
+        for (int i = 0; i < body; i++) {
+            int v = 0;
+            for (int b = 0; b < 8; b++) {
+                v = (v << 1) | (sb.charAt(i * 8 + b) == '1' ? 1 : 0);
+            }
+            out[5 + i] = (byte) v;
+        }
+        return out;
+    }
+
+    private static void appendUe(StringBuilder sb, int value) {
+        int code = value + 1;
+        int nb = 31 - Integer.numberOfLeadingZeros(code);
+        for (int i = 0; i < nb; i++) {
+            sb.append('0');
+        }
+        for (int i = nb; i >= 0; i--) {
+            sb.append(((code >> i) & 1) == 1 ? '1' : '0');
+        }
+    }
+
+
+    private static void testPeerPick() {
         List<String> none = new ArrayList<String>();
         List<String> one = new ArrayList<String>();
         one.add("192.168.31.7");

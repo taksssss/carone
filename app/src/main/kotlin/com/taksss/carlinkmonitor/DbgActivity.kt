@@ -735,10 +735,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         })
 
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
-        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
-        avc?.sinkWantsParams = prefs?.browserMode() != true
-        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
-        avc?.sinkWantsParams = prefs?.browserMode() != true
+        // 浏览器那条路：样本里不夹 SPS/PPS（avcC 里已有），也不送 B 图
+        // （PTS=DTS 时 B 图会按解码顺序显示 —— 静态没事、一动就花）
+        val webNow = prefs?.browserMode() == true
+        avc?.sinkWantsParams = !webNow
+        avc?.dropNonRefB = webNow
 
         Crash.stage(this, "DbgActivity.onCreate: ui")
         buildUi()
@@ -1450,7 +1451,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         videoCfgW = wh[0]
                         videoCfgH = wh[1]
                         AppLog.i("WEB", "Video config -> " + wh[0] + "x" + wh[1]
-                                + " (sps " + sps.size + "B, pps " + pps.size + "B)")
+                                + " (sps " + sps.size + "B, pps " + pps.size + "B, profile "
+                                + ((sps.getOrNull(1)?.toInt() ?: 0) and 0xff) + ")")
                     }
                     // 单独兜一层：参数集这里出错不该把**这一张关键帧**一起吞掉
                     // （第 160 章就是这么丢的：一个越界异常被外层 catch 吃掉，
@@ -4235,6 +4237,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 音频也回到「进声卡」那条路
             audio?.tapOnly = false
             avc?.sinkWantsParams = true
+            avc?.dropNonRefB = false
             syncLocalAudioMute()
             return
         }
@@ -4242,6 +4245,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         audio?.tapOnly = prefs?.localAudio() != true
         // 浏览器那条路不要 AU 自带的 SPS/PPS（见 AvcStream.sinkWantsParams）
         avc?.sinkWantsParams = false
+        // 也不送 B 图：PTS=DTS 时它们会按解码顺序显示（静态没事、一动就花）
+        avc?.dropNonRefB = true
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -5849,10 +5854,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         decoder?.resetSession()
         m3?.resetSession()
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
-        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
-        avc?.sinkWantsParams = prefs?.browserMode() != true
-        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
-        avc?.sinkWantsParams = prefs?.browserMode() != true
+        // 浏览器那条路：样本里不夹 SPS/PPS（avcC 里已有），也不送 B 图
+        // （PTS=DTS 时 B 图会按解码顺序显示 —— 静态没事、一动就花）
+        val webNow = prefs?.browserMode() == true
+        avc?.sinkWantsParams = !webNow
+        avc?.dropNonRefB = webNow
         chunkSeen = 0
         saidFirstChunk = false
         saidPcm = false
@@ -7301,7 +7307,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             AppLog.i("WEB", "VIDEO forward: seen " + v[0] + " | sent " + v[1]
                     + " | nobody " + v[2] + " | queue-dropped " + v[3]
                     + " | key frames " + v[4] + " | config " + v[5]
-                    + " | max AU " + v[6] + "B | " + kbps + "kbps")
+                    + " | max AU " + v[6] + "B | " + kbps + "kbps"
+                    + " | B seen " + (avc?.bSeen() ?: 0L)
+                    + " / dropped " + (avc?.bDropped() ?: 0L))
             return
         }
         val d = decoder

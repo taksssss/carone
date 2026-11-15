@@ -98,6 +98,38 @@ class AvcStream(private val sink: Sink?) {
     @Volatile
     var sinkWantsParams = true
 
+    /**
+     * 丢掉「非参考的 B 图」。
+     *
+     * **浏览器那条路必须打开。** H.264 的 B 图解码顺序和显示顺序不一样（要靠
+     * `ctts` 的交错偏移还原），而我们这套 fMP4 每个样本的 PTS 就等于 DTS ——
+     * 于是 B 图会被**按解码顺序显示**：静态画面没有 B 图，一有动作就冒出一堆，
+     * 看起来就是「一动就花/画面撕裂」。
+     *
+     * 非参考 B 图（`nal_ref_idc == 0`）**永远不会被别的图参考**，直接不送出去：
+     * 剩下的 I/P 图解码顺序就等于显示顺序，画面干净；代价是这类帧被省掉，
+     * 运动稍微不那么顺。
+     */
+    @Volatile
+    var dropNonRefB = false
+
+    /** 被省掉的非参考 B 图数量。 */
+    @Volatile
+    private var bDropped = 0L
+
+    /**
+     * 见过的 B 图数量（**含被参考的那种**）。
+     *
+     * 和 [bDropped] 一起看：`seen` 涨而 `dropped` 不涨，说明对端用的是「参考 B 图」，
+     * 丢不得 —— 那种情况只能靠 `ctts` 还原显示顺序，我们没有。
+     */
+    @Volatile
+    private var bSeen = 0L
+
+    fun bDropped(): Long = bDropped
+
+    fun bSeen(): Long = bSeen
+
     fun units(): Long = units
 
     fun bytes(): Long = bytes
@@ -343,6 +375,15 @@ class AvcStream(private val sink: Sink?) {
         // 必须是「第一个 VCL 就是 IDR」才算干净的关键帧。以前用「里面含 IDR」，
         // 于是「P 图的尾巴 + 下一张 IDR」也会被缓存成关键帧，重放时先给解码器一张
         // 没有参考帧的 P 图 —— 它不报错，只是再也不吐帧。
+        if (isBSlice(norm, false)) {
+            bSeen++
+            if (dropNonRefB) {
+                if (isNonRefBSlice(norm)) {
+                    bDropped++
+                    return
+                }
+            }
+        }
         val key = startsWithIdr(norm)
         if (key) {
             // 每一张 IDR 都补成自带 SPS/PPS —— 不只是「缓存起来供重放的那一份」。
@@ -667,6 +708,89 @@ class AvcStream(private val sink: Sink?) {
                 // 跳过参数集 / SEI / AUD，继续往后找第一个 VCL
             }
             return false
+        }
+
+        /**
+         * 这一张图是不是「非参考的 B 图」。
+         *
+         * 判据：第一个 VCL 是 type 1（非 IDR），`nal_ref_idc == 0`（不被参考），
+         * 且 `slice_type % 5 == 1`（B）。
+         */
+        @JvmStatic
+        fun isNonRefBSlice(au: ByteArray?): Boolean = isBSlice(au, true)
+
+        /** 这张图是不是 B 图（`requireNonRef` = 还要 `nal_ref_idc == 0`）。 */
+        @JvmStatic
+        fun isBSlice(au: ByteArray?, requireNonRef: Boolean): Boolean {
+            if (au == null) {
+                return false
+            }
+            for (r in nals(au)) {
+                val off = r[0]
+                val len = r[1]
+                if (len < 2) {
+                    continue
+                }
+                val head = au[off].toInt() and 0xff
+                val type = head and 0x1f
+                if (type != 1) {
+                    // IDR（5）或参数集：B 图只可能是 type 1
+                    return false
+                }
+                if (requireNonRef && ((head ushr 5) and 3) != 0) {
+                    return false
+                }
+                return sliceType(au, off, len) % 5 == 1
+            }
+            return false
+        }
+
+        /** 切片头里的 slice_type（0=P 1=B 2=I …）；读不出返回 -1。 */
+        @JvmStatic
+        fun sliceType(b: ByteArray, off: Int, len: Int): Int {
+            // len 含 1 字节 NAL 头；后面至少还要 1 字节才读得出两个 ue
+            if (len < 2) {
+                return -1
+            }
+            val rbsp = unescape(b, off + 1, minOf(off + len, off + 48))
+            val bits = rbsp.size * 8
+            var pos = 0
+            fun bit(): Int {
+                if (pos >= bits) {
+                    return -1
+                }
+                val v = (rbsp[pos shr 3].toInt() shr (7 - (pos and 7))) and 1
+                pos++
+                return v
+            }
+            fun ue(): Int {
+                var lz = 0
+                while (true) {
+                    val v = bit()
+                    if (v < 0) {
+                        return -1
+                    }
+                    if (v == 1) {
+                        break
+                    }
+                    if (++lz > 31) {
+                        return -1
+                    }
+                }
+                var value = 0
+                for (i in 0 until lz) {
+                    val v = bit()
+                    if (v < 0) {
+                        return -1
+                    }
+                    value = (value shl 1) or v
+                }
+                return ((1L shl lz) - 1 + value).toInt()
+            }
+            if (ue() < 0) {
+                return -1            // first_mb_in_slice
+            }
+            return ue()
         }
 
         /** NAL 里 first_mb_in_slice 的值；读不出返回 -1。 */

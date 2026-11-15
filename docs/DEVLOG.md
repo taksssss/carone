@@ -16295,3 +16295,83 @@ seen 1415 | sent 1112 | ... | max AU 125280B | 8123kbps
    对端在压码率。
 2. `Page video` 那行如果出现 `buf=a-b/2` 或 `reset` 涨，那才是我们造的。
 3. 如果去掉样本里的 SPS/PPS 之后花屏消失，结论就非常明确：问题在「参数集重复出现」。
+
+---
+
+## 第 168 章 一动就花：B 图被按解码顺序显示了
+
+### 168.1 先把「管道」的嫌疑彻底排掉
+
+这一版日志里的自检（第一次真正拿到）：
+
+```
+11:49:26  ready=1 ap=2220 stall=20 seek=0 quota=0 reset=0 q=0 vw=1920 t=67.81 d=2236/29 buf=56.53-67.89/1
+11:49:30  ready=1 ap=2264 stall=21 seek=0 quota=0 reset=0 q=0 vw=1920 t=71.71 d=2279/30 buf=60.35-71.74/1
+```
+
+`buf` 永远只有 1 段、`reset`/`quota`/`seek`/`q` 全 0、`d` 只丢 1.3% —— 时间轴、追加节奏、
+缓冲区**全都健康**。同时 `VIDEO forward` 的码率也出来了：
+
+```
+seen 1954 | sent 1710 | queue-dropped 0 | key frames 28 | max AU 130408B | 3027kbps
+seen 1254 | sent 1010 | queue-dropped 0 | key frames 17 | max AU 124899B | 1233kbps
+```
+
+1.2～3 Mbps、1920×880 —— 一动就糊是必然的，但**糊不等于花**。而症状是「花」。
+
+### 168.2 B 图：PTS 等于 DTS 就全乱了
+
+我们这套 fMP4 每个样本的 **PTS 就是 DTS**（`trun` 里没写 `sample_composition_time_offset`）。
+这对 I/P 图没问题：解码顺序就是显示顺序。**但 B 图不是** —— 它的显示时间早于它自己
+的解码时间，必须靠 `ctts` 里的偏移还原。
+
+而我们没写 `ctts`。于是 B 图**按解码顺序显示**：上一张、下一张交错着出来，画面就是
+「一块块错位/撕裂」。而 B 图**只在有动作时才会产生**（静态画面编码器只用 P 图）——
+这正好对上「静态没事、一动就花」。
+
+顺带解释了为什么 xcertplay 没这个问题：CarPlay 的流基本不用 B 图。
+
+### 168.3 修法：非参考的 B 图直接不送
+
+H.264 里 **`nal_ref_idc == 0` 的图永远不会被别的图参考**。把这类 B 图直接丢掉：
+
+```
+剩下的 I/P 图：解码顺序 == 显示顺序 → 画面干净
+代价：这类帧被省掉，运动稍微不那么顺（30fps 里少掉几张 B 图）
+```
+
+判据两个都要：`slice_type % 5 == 1`（B）且 `nal_ref_idc == 0`。
+
+- `AvcStream.sliceType()`：读切片的第二个 ue（第一个是 `first_mb_in_slice`）
+- `AvcStream.isBSlice(au, requireNonRef)` / `isNonRefBSlice(au)`
+- `AvcStream.dropNonRefB`：浏览器模式打开，本地解码关闭（本地 MediaCodec 自己能处理 B 图）
+- 自测新增 9 条：P/B/I/IDR 的 slice_type、非参考 B 识别、被参考的 B 不许丢、参数集不算 B
+
+日志里同时给出 **`B seen N / dropped M`**：
+
+- `seen` 涨、`dropped` 跟着涨 → 就是对端在用 B 图，这版把它挡住了
+- `seen` 涨、`dropped` 不涨 → 对端用的是**参考 B 图**（丢不得），那种只能靠 `ctts`，
+  我们这套容器没有
+- 两个都是 0 → 对端根本不用 B 图，花屏另有原因
+
+另外 `Video config` 那行加上了 **profile**（`sps[1]`）：66/77 = Baseline/Main（几乎不可能有 B），
+100 = High（很可能有 B 图）。这一位直接把「有没有 B 图」这件事变成可读的。
+
+### 168.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 54 kt → **146 classes**，OK |
+| `build-test.sh` | **498 通过 / 0 失败**（+9 条 B 图断言） |
+| fMP4 / 时间轴测试 | **26 通过 / 0 失败** |
+| 页面行为桩 | **17 项全过** |
+| `aapt2 dump badging` | `versionCode='182' versionName='0.3.0'` |
+
+真机看点（三条按顺序看）：
+
+1. `Video config -> 1920x880 (… profile 100)` —— profile 是 66/77 就没有 B 图，
+   那这版不会有任何变化，得换方向。
+2. `VIDEO forward: … | B seen 120 / dropped 120` —— 两个数一起涨，说明判断正确；
+   花屏应该随之消失。
+3. 如果 `B seen` 不涨、画面照旧花，那就是对端的编码质量问题（1.2~3Mbps 在 1920×880
+   上做快速运动），这一层我们能动的只有分辨率/帧率。
