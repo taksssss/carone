@@ -16649,3 +16649,115 @@ WebCodecs 没有时间轴，队列堆积只是延迟，不会因为多送一张�
 
 真机再看一次刷新：正常应是刷新后 5 秒内 `wcfr` 重新涨、`wcr=0`；
 若 `wcr>=1` 说明解码器重建过但最终出画了；`wcdrop` 应基本为 0。
+
+---
+
+## 第 172 章 又花屏了：不是解码器坏了，是把「正在等 IDR」当成了「解码器死了」
+
+### 172.1 现场日志：这一轮根本没走 WebCodecs
+
+用户报「连接速度慢、不流畅、又花屏」，日志 `2026-11-15 14:50`：
+
+```
+14:50:03.254 P dec=none ... wcr=3              ← 按连接之前就已烧完三次重试退到 MSE
+14:50:13.437 Video config -> 1920x926 (sps 18B, pps 4B, profile 66)
+14:50:15.523 P dec=wc ... vw=300 wcfr=0 wcerr=0 wcdrop=0 wcr=0
+14:50:19.524 P dec=none ... wcr=1
+14:50:21.523 P dec=wc ... wcfr=0 wcr=1
+14:50:25.524 P dec=none ... wcr=2
+14:50:27.523 P dec=wc ... wcfr=0 wcr=2
+14:50:31.525 P dec=none ... wcr=3
+14:50:33.523 P dec=none ready=1 vw=1920       ← 退到 MSE 才出画
+14:51:09.523 P dec=none ... t=34.02 d=680/50 stall=42 buf=23.42-34.68/1
+```
+
+`wcr` 每约 5.5 秒涨一次，正好是「5 秒兜底 + 600ms 重试」的周期；`wcerr=0`
+说明解码器一次错都没报。按 CONNECT 到出画 **28 秒**，其中约 18 秒耗在这三次
+误杀上。最后 `dec=none` 是 MSE —— 花屏、`stall=42`、丢帧 50 都是老 fMP4 那条路
+回来了，不是 WebCodecs 又坏了。171 章「换容器就不花屏」的结论仍然成立。
+
+### 172.2 真凶：兜底和 IDR 间隔撞上了
+
+171 章为修「刷新后有声音没画面」加了这么一句：
+
+```js
+if(wc && wc.fr===0 && Date.now()-wcSince>5000){ wcFail('no output in 5s'); }
+```
+
+但 `wcPush()` 有 `needKey` 门闸：解码器建好后**必须等下一个 IDR** 才能喂第一帧，
+而 164 章实测对端 IDR 间隔 3~15 秒（这份日志约 3~6 秒一个）。也就是说「建好
+5 秒一帧没吐」在这条链路上是**正常状态**，不是故障。兜底把它杀掉，重建时又把
+`needKey` 置回 1 重新等；运气不好每次都卡在下一个 IDR 到来之前 —— 三次之后
+必然走 `startMse()`。
+
+`wcr=3` 出现在按下 CONNECT 之前，说明这个死循环在上一次连接就已经跑完一轮。
+另一个隐患：`VideoDecoder.isConfigSupported()` 在部分车机 WebView 上会挂起不
+resolve，`my.dec` 一直是 null，期间到达的每一帧（包括 IDR）都被 `wcPush` 开头
+`if(!dec) return` 静默丢掉，表现同样是 `wcfr=0 wcerr=0`。
+
+### 172.3 修法
+
+页面：
+
+- **同步建解码器**：去掉 `isConfigSupported().then()`，直接 `new VideoDecoder()` +
+  `configure()`，用同步 `try/catch` 判断支不支持。没有 Promise 就没有挂起，也没有
+  「decMode=wc 但 dec=null」的半死状态。
+- **兜底改成看「喂进去过没有」**：新增 `fed / firstFed`，只有
+  `fed>3 && fr===0 && 距首次喂帧 >8s` 才判死。等 IDR 期间 `fed=0`，永不触发。
+- 自检行加 `wcfed=`；`wcFail()` 把原因用 `W ` 文本发回车机日志（以前只有
+  `console.log`，现场一个字都看不到）；`ws.onclose` 里「改用 http 地址」的过期
+  提示删掉 —— 明文通道 171 章就没了。
+- `wcPush` 的 `decodeQueueSize>24` 保护，在解码器建好后的 2.5 秒里放宽到 400：
+  握手补发整段 GOP 时几百帧一次性到货，队列堆高是**预期**的，不能让丢帧保护
+  把回放自己打断、页面又白等下一个 IDR。
+
+服务端（首帧不再白等 IDR）：
+
+- 缓存「最近一个 IDR 起的**完整** GOP」，上限 240 帧 / 3MB；超了整段作废、
+  等下一个 IDR 重来（回放半截 GOP 等于从 P 图起步，必花）。
+- `H2` 接管时紧接着参数集把整段补发。接管、取样、入队都在 `gopLock` 内一次做完，
+  `pushVideo` 也在同一把锁里「缓存 + 入队」，不会有实时帧插到回放前面。
+- 回放走独立的 `replay` 队列（优先级在 audio 之后、video 之前）：config 必须先到、
+  回放必须排在实时帧前。不能塞 audio 队列，那条有 12 帧的 backlog 上限。
+- `videoWsFrame()` 只拼一次完整 WS 帧，发送与缓存共用同一份字节 —— 比 166 章
+  修完那次还少一次大帧拷贝。
+- 停止浏览器模式、或 SPS 真的变了，缓存立即作废；每张 IDR 补发的同一份参数集
+  按字节比较，不会误清。
+
+### 172.4 wheelplay / xcertplay 方案：结论是不回退 WebRTC
+
+用户提「既然有 https 了，之前的 wheelplay 方案也可以考虑」。把 `.tmp/xc/` 里
+xcertplay WebDisplays 的工厂类与页面再看一遍，它的形态是：
+
+```
+一个 HTTPS/WSS 端点（注释原话：HTTPS so browsers expose WebCodecs）
+  → VideoDecoder 优先，非 secure context 退 MSE
+  → 页面一连上就 requestKeyFrame(force)，立刻拿到 IDR
+```
+
+**我们已经走在同一条路上**：HTTPS 8099 + WebCodecs 优先 + MSE 退路，唯一缺的就是
+「接上立刻有 IDR」。CarLife 协议没有 `requestKeyFrame` 这条命令，所以用 GOP 缓存
+补发做等价替代 —— 172.3 那一段就是把这个差异补上了。
+
+至于 140 章记的 wheelplay WebRTC（native libdatachannel + mbedTLS）：那条要本机
+「解码 → SurfaceTexture → 硬件 H.264 再编一次」，现场实测 `outbound-rtp fps=13`
+（解码端明明 21fps），还叠着热点/ICE 单向、`org.jni_zero` 被 R8 裁掉直接 JNI abort、
+49MB aar 这些坑。**HTTPS 解决不了重编码帧率和 ICE 连通**，反而多一次编码。
+直传压缩帧之后手机连解码都不用做，没有理由倒回去。
+
+### 172.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩：无 VideoDecoder / WebCodecs / configure 抛错 / 等 IDR 9 秒 | **22 / 23 / 14 / 14 项，0 失败** |
+| 反向验证 | 把旧的 5 秒兜底注入回去，「等 IDR」场景立刻报 `wcr=1` + `W no_output_after_0_chunks`，与现场日志一致 |
+
+出包 188（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+收尾又补了回放窗口的队列阈值与注释里残留的明文 WS 字面量，所以最终包是 188。
+
+真机判据：握手日志里应出现 `Replayed N cached frames`；`P dec=wc ... wcfr` 在
+**1 秒内**开始涨、`wcr=0`、`wcfed` 跟着涨；不再出现 `dec=none`。若仍有 `W ` 行，
+日志里现在会直接写出原因。

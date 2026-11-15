@@ -145,9 +145,9 @@ class WebBridge(
     /**
      * 正在播放画面的那一路。
      *
-     * 同一时刻只服务一个浏览器：`RtcVideo` 只有一条视频轨、一个 PeerConnection，
-     * 第二个页面连上来会把第一个顶掉（`answer()` 开头就 closePeer），两边都黑。
-     * 与其互相踢，不如明确告诉后来者「已经有一个在用了」。
+     * 同一时刻只服务一个浏览器：压缩帧直传虽然不用重编码，但多一路就多一份
+     * 完整码流、多一条发送队列和几 MB 缓冲。与其让两边互相挤，不如明确
+     * 告诉后来者「已经有一个在用了」。
      */
     private var videoClient: Ws? = null
 
@@ -192,6 +192,14 @@ class WebBridge(
         closeQuietly(server)
         server = null
         secureReady = false
+        synchronized(gopLock) {
+            // 缓存属于**这一次连接**：留到下次启动再回放，就是拿旧 SPS 的帧
+            // 配新参数集，页面第一屏必然花。
+            gopFrames.clear()
+            gopBytes = 0
+            gopOpen = false
+        }
+        videoClient = null
         synchronized(wsClients) {
             for (w in wsClients) {
                 w.close()
@@ -255,7 +263,8 @@ class WebBridge(
     }
 
     /**
-     * 浏览器视频直传：把手机的压缩帧**原样**交给页面，由页面用 MSE 解。
+     * 浏览器视频直传：把手机的压缩帧**原样**交给页面，由页面用 WebCodecs 解
+     * （解码器起不来才退 MSE）。
      *
      * 为什么不走 WebRTC 了：那条路要「解到纹理 → 硬件 H.264 再编一次」，
      * 编出来的帧率就是现场日志里的 `outbound-rtp fps=13`，而解码端明明是 21fps ——
@@ -272,21 +281,38 @@ class WebBridge(
         if (au.size > videoMaxAu) {
             videoMaxAu = au.size
         }
-        val w = videoClient
-        if (w == null) {
-            // 没有页面在占位：帧到了也没人收。这个数一直涨就说明「画面没人要」，
-            // 而不是「送出去了但页面解不开」—— 两者排查方向完全不同。
-            videoNoClient++
-            return
-        }
-        if (w.blocked) {
-            videoNoClient++
-            return
-        }
-        w.sendVideo(au, key)
-        videoSent++
-        if (key) {
-            videoKey++
+        // 只拼一次：这一份既进 GOP 缓存，也直接进当前页面的发送队列。
+        // 缓存**不管有没有页面都要更新**，否则刷新页面那一两秒里对端照常出帧，
+        // 缓存停在半截，回放完接实时流就断在参考链中间了。
+        val f = videoWsFrame(au, key)
+        synchronized(gopLock) {
+            if (key) {
+                // 每个 IDR 都重新开始一段：gopFrames[0] 永远是关键帧
+                gopFrames.clear()
+                gopBytes = 0
+                gopOpen = true
+            }
+            if (gopOpen) {
+                gopFrames.addLast(f)
+                gopBytes += f.size.toLong()
+                if (gopFrames.size > MAX_GOP_FRAMES || gopBytes > MAX_GOP_BYTES) {
+                    gopFrames.clear()
+                    gopBytes = 0
+                    gopOpen = false
+                }
+            }
+            val w = videoClient
+            if (w == null || w.blocked) {
+                // 没有页面在占位：帧到了也没人收。这个数一直涨就说明「画面没人要」，
+                // 而不是「送出去了但页面解不开」—— 两者排查方向完全不同。
+                videoNoClient++
+                return
+            }
+            w.sendVideoFrame(f, key)
+            videoSent++
+            if (key) {
+                videoKey++
+            }
         }
     }
 
@@ -324,12 +350,22 @@ class WebBridge(
     }
 
     /**
-     * 视频参数集（SPS/PPS）+ 画面尺寸。页面拿它建 fMP4 的 init segment。
+     * 视频参数集（SPS/PPS）+ 画面尺寸。页面拿它配 WebCodecs / 建 fMP4 的 init segment。
      *
-     * 只在 SPS 变化时调用；新页面连上来时会自动补发一份（见 `H` 的处理）。
+     * 每张关键帧都补发一份（页面按字节去重）；新页面连上来时也会补发一份（见 `H2`）。
      */
     fun pushVideoConfig(w: Int, h: Int, sps: ByteArray?, pps: ByteArray?) {
         val b = WebFrames.videoConfig(w, h, sps, pps) ?: return
+        val old = videoConfig
+        if (old == null || !old.contentEquals(b)) {
+            // 参数集真变了（换分辨率 / 重新握手）：缓存里那些帧是用旧 SPS 编的，
+            // 一次都不能回放。每张 IDR 都补发的同一份参数集不会走到这里。
+            synchronized(gopLock) {
+                gopFrames.clear()
+                gopBytes = 0
+                gopOpen = false
+            }
+        }
         videoConfig = b
         videoCfgSent++
         val cur = videoClient ?: return
@@ -606,6 +642,8 @@ class WebBridge(
         private val qLock = Object()
         private val ctrl = ArrayDeque<ByteArray>()
         private val audio = ArrayDeque<ByteArray>()
+        /** 握手时补发的缓存 GOP。独立队列：不能进 audio（那条有 12 帧的 backlog 上限）。 */
+        private val replay = ArrayDeque<ByteArray>()
         private val video = ArrayDeque<ByteArray>()
 
         /** 视频队列里压着的字节数（比帧数更能反映「这条链路还跟得上吗」）。 */
@@ -644,6 +682,7 @@ class WebBridge(
             synchronized(qLock) {
                 ctrl.clear()
                 audio.clear()
+                replay.clear()
                 video.clear()
                 videoBytes = 0
                 qLock.notifyAll()
@@ -675,23 +714,15 @@ class WebBridge(
          * 链路跟不上时宁可整段丢掉、等下一个关键帧，也不能一张张挤 ——
          * 挤的结果是延迟越堆越长，最后花屏 + 声画不同步。
          */
-        fun sendVideo(au: ByteArray, key: Boolean) {
+        fun sendVideoFrame(f: ByteArray, key: Boolean) {
             if (videoKeyOnly && !key) {
                 droppedVideo++
                 return
             }
-            // 直接拼成一条完整的 WS 帧（头 + 类型字节 + 关键帧标志 + AU）。
-            //
-            // 以前是先让 WebFrames 拼一个 2+N 的 buf、再让 frameOf 把它整段拷进
-            // 「头+N」的新数组 —— 一张 1080p 大帧要额外拷一次两三百 KB。画面动得
-            // 快的时候帧率和大帧同时上来，这类拷贝是唯一会让我们读得比对方发得慢的
-            // 东西（读慢了对方就会自己丢帧，而它丢一帧 = 我们这边花到下一个 IDR）。
-            val head = wsHead(OP_BIN, 2 + au.size)
-            val f = ByteArray(head.size + 2 + au.size)
-            System.arraycopy(head, 0, f, 0, head.size)
-            f[head.size] = WebFrames.TYPE_VIDEO.toByte()
-            f[head.size + 1] = if (key) 1 else 0
-            System.arraycopy(au, 0, f, head.size + 2, au.size)
+            // f 是 pushVideo 里拼好的完整 WS 帧，发送与 GOP 缓存共用同一份字节。
+            // 以前这里自己拼一遍、缓存再拼一遍，一张 1080p 大帧要多拷两三百 KB；
+            // 画面动得快时这类拷贝是唯一会让我们读得比对方发得慢的东西
+            // （读慢了对方就会自己丢帧，而它丢一帧 = 我们这边花到下一个 IDR）。
             synchronized(qLock) {
                 if (!alive) {
                     return
@@ -721,6 +752,23 @@ class WebBridge(
             ctrl.addLast(frameOf(OP_TEXT, b, 0, b.size))
         }
 
+        /**
+         * 握手时**一次性**把缓存 GOP 压进队列。调用方必须持有 `gopLock`：
+         * `pushVideo` 是在同一把锁里「缓存 + 入队」的，这样才不会出现
+         * 「实时帧插到回放前面」或「同一帧既回放又实时发」的竞态。
+         */
+        fun enqueueReplay(frames: List<ByteArray>) {
+            synchronized(qLock) {
+                if (!alive) {
+                    return
+                }
+                for (f in frames) {
+                    replay.addLast(f)
+                }
+                qLock.notifyAll()
+            }
+        }
+
         private fun enqueue(q: ArrayDeque<ByteArray>, f: ByteArray) {
             synchronized(qLock) {
                 if (!alive) {
@@ -742,14 +790,17 @@ class WebBridge(
                 while (alive) {
                     val f: ByteArray?
                     synchronized(qLock) {
-                        if (ctrl.isEmpty() && audio.isEmpty() && video.isEmpty()) {
+                        if (ctrl.isEmpty() && audio.isEmpty() && replay.isEmpty() && video.isEmpty()) {
                             qLock.wait(500)
                         }
                         f = when {
                             ctrl.isNotEmpty() -> ctrl.removeFirst()
+                            // 参数集（config）走 audio 队列，必须比回放的 GOP 先到；
                             // 音频排在视频前面：一帧音频只有 3KB，让它插在 30KB 的
                             // 视频帧后面等，声音就会一顿一顿
                             audio.isNotEmpty() -> audio.removeFirst()
+                            // 回放的整段 GOP 必须排在实时帧之前，否则参考链接不上
+                            replay.isNotEmpty() -> replay.removeFirst()
                             video.isNotEmpty() -> {
                                 val v = video.removeFirst()
                                 videoBytes -= v.size
@@ -840,6 +891,11 @@ class WebBridge(
                         AppLog.i("WEB", "Page video: " + s.substring(2))
                     }
                 }
+                // 页面解码器为什么被放弃 / 重建。以前只 console.log，车机日志里一个字都
+                // 看不到，现场只能靠 P 行的 wcr 猜。前缀 `W ` 不与触摸 `T ` 撞。
+                s.startsWith("W ") -> {
+                    AppLog.w("WEB", "Page video decoder: " + s.substring(2).take(80))
+                }
                 // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
                 // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
@@ -885,30 +941,48 @@ class WebBridge(
                         sendText("GO")
                         return
                     }
-                    val other = videoClient
-                    // **旧的一路已经断了就直接接管**：刷新页面时旧 Ws 常常还挂在
-                    // videoClient 上，readLoop 的清理晚半拍。那时把新页面判成 BUSY，
-                    // 它会发 `H` → 我们回 GO → 它整页重载 → 再来一次，永远连不上。
-                    if (other != null && other !== this && other.isAlive()) {
-                        AppLog.w("WEB", "Rejecting a second browser: one is already playing")
-                        // 挡住之后连音频也不能给：否则第二个页面对着提示文案在放同一份声音
-                        blocked = true
-                        soundOn = false
-                        sendText("BUSY")
-                        return
-                    }
-                    // 画面改成「压缩帧直传 + MSE」之后，占位不再由 RTC 那条路认领 ——
-                    // 页面一开口就把它给它，后面的页面照旧拿 BUSY。
-                    videoClient = this
                     val fmt = listener.audioFormat()
                     val pic = listener.pictureSize()
-                    sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
-                            + " " + fmt.getOrElse(1) { 2 } + " 1")
-                    // 参数集可能早就算出来了（SPS 在页面连上之前就解析过），补发一份；
-                    // 页面靠它建 fMP4 的 init segment，没有它就解不出一帧。
                     val cfg = videoConfig
-                    if (cfg != null) {
-                        sendBinary(cfg, 0, cfg.size)
+                    var replayed = 0
+                    var rejected = false
+                    synchronized(gopLock) {
+                        val other = videoClient
+                        // **旧的一路已经断了就直接接管**：刷新页面时旧 Ws 常常还挂在
+                        // videoClient 上，readLoop 的清理晚半拍。那时把新页面判成 BUSY，
+                        // 它会发 `H` → 我们回 GO → 它整页重载 → 再来一次，永远连不上。
+                        if (other != null && other !== this && other.isAlive()) {
+                            rejected = true
+                            // 挡住之后连音频也不能给：否则第二个页面对着提示文案在放同一份声音
+                            blocked = true
+                            soundOn = false
+                            sendText("BUSY")
+                        } else {
+                            videoClient = this
+                            // 参数集可能早就算出来了（SPS 在页面连上之前就解析过），补发一份；
+                            // 页面靠它建解码器 / fMP4 的 init segment，没有它就解不出一帧。
+                            sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
+                                    + " " + fmt.getOrElse(1) { 2 } + " 1")
+                            if (cfg != null) {
+                                sendBinary(cfg, 0, cfg.size)
+                            }
+                            // **首帧不用等 IDR**：把最近一段完整 GOP 紧接着参数集补发出去。
+                            // 接管 + 取样 + 入队必须在 gopLock 内一次做完，pushVideo 也是
+                            // 在同一把锁里「缓存 + 入队」，否则实时帧会插到回放前面。
+                            val cached = if (gopOpen) gopFrames.toList() else emptyList()
+                            if (cached.isNotEmpty()) {
+                                enqueueReplay(cached)
+                                replayed = cached.size
+                            }
+                        }
+                    }
+                    if (rejected) {
+                        AppLog.w("WEB", "Rejecting a second browser: one is already playing")
+                    } else if (replayed > 0) {
+                        AppLog.i("WEB", "Replayed " + replayed
+                                + " cached frames (a full GOP from the last IDR) so the page starts at once")
+                    } else {
+                        AppLog.i("WEB", "No complete GOP cached yet - the page waits for the next IDR")
                     }
                 }
                 // 认不出的文本：**前 20 条打进日志**。
@@ -1011,6 +1085,23 @@ class WebBridge(
         return f
     }
 
+    /**
+     * 拼一条完整的视频 WS 帧：`[WS 头][类型=2][关键帧标志][AU]`。
+     *
+     * **只拼一次**：这一份既进 GOP 缓存，也直接进当前页面的发送队列。以前在
+     * `Ws.sendVideo` 里拼一次、缓存再拼一遍，一张 1080p 大帧要多拷两三百 KB，
+     * VIDEO 读线程被拖慢就是对端开始丢帧、我们花到下一个 IDR 的起点。
+     */
+    private fun videoWsFrame(au: ByteArray, key: Boolean): ByteArray {
+        val head = wsHead(OP_BIN, 2 + au.size)
+        val f = ByteArray(head.size + 2 + au.size)
+        System.arraycopy(head, 0, f, 0, head.size)
+        f[head.size] = WebFrames.TYPE_VIDEO.toByte()
+        f[head.size + 1] = if (key) 1 else 0
+        System.arraycopy(au, 0, f, head.size + 2, au.size)
+        return f
+    }
+
     private var droppedAudio = 0L
 
     private var droppedVideo = 0L
@@ -1062,6 +1153,22 @@ class WebBridge(
     @Volatile
     private var videoConfig: ByteArray? = null
 
+    /**
+     * 从「最近一个 IDR」开始的**完整一段**压缩帧，已经是拼好的 WS 二进制帧。
+     *
+     * xcertplay / wheelplay 在页面连上时会 `requestKeyFrame(force)`，CarLife 协议里
+     * 没有这条命令，新页面只能干等下一个 IDR（实测 3~15 秒）。这里把对端原始 GOP
+     * 存下来，握手时整段补发：页面一接上就有 IDR 起步，而且**参考链是完整的**
+     * （IDR 之后每一张 P 图都在），回放完接实时流不会花。
+     *
+     * 只存最近一段；超预算就整段作废、等下一个 IDR 重新开始 —— 回放半截 GOP
+     * 等于从 P 图起步，那必然花屏。
+     */
+    private val gopLock = Object()
+    private val gopFrames = ArrayDeque<ByteArray>()
+    private var gopBytes = 0L
+    private var gopOpen = false
+
     companion object {
         /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。现在它直接是 HTTPS。 */
         const val DEFAULT_PORT = 8099
@@ -1083,6 +1190,10 @@ class WebBridge(
         private const val MAX_VIDEO_BYTES = 6 * 1024 * 1024
 
         private const val MAX_VIDEO_FRAMES = 300
+
+        /** GOP 缓存上限：够盖住一个 3~15 秒的关键帧间隔，又不长期占着几 MB。 */
+        private const val MAX_GOP_FRAMES = 240
+        private const val MAX_GOP_BYTES = 3 * 1024 * 1024
 
         /** 二进制帧的类型字节（定义见 [WebFrames]）。 */
         private const val TYPE_AUDIO: Byte = WebFrames.TYPE_AUDIO.toByte()
@@ -1700,6 +1811,12 @@ class WebBridge(
     if(!wc) return;
     stopWc();
     console.log('webcodecs unavailable: '+why);
+    // 只打在浏览器控制台等于没打：现场日志是车机这边的，得把原因送回去，
+    // 否则下回还是只能靠猜「到底是不支持、configure 抛了、还是解码器不吐帧」。
+    try{
+      if(ws && ws.readyState===1)
+        ws.send('W '+String(why).replace(/\s+/g,'_').substring(0,70));
+    }catch(e){}
     if(wcRetry++ < 2){
       tip.textContent='解码器没起来，正在重试…';
       tip.style.display='block';
@@ -1713,57 +1830,52 @@ class WebBridge(
   function startWebCodecs(){
     if(wc || !vcfg) return false;
     var settings={codec:vcfg.codec, optimizeForLatency:true, avc:{format:'annexb'}};
-    var my={dec:null, needKey:1, err:0, fr:0, dropped:0, over:0};
+    // fed / firstFed 是「到底喂进去过没有」的判据。等 IDR 那些秒里 fed=0 是**正常**的，
+    // 不能拿它当解码器死了（172 章那个 5 秒兜底就是这么把 WebCodecs 反复杀掉的）。
+    var my={dec:null, needKey:1, err:0, fr:0, fed:0, firstFed:0, dropped:0, over:0,
+            born:Date.now()};
     wc=my;
     decMode='wc';
     wcSince=Date.now();
+    var dec=null;
     try{
-      // 用 .then(...).catch(...) 而不是 .then(ok, fail)：后者**接不住 ok 里抛的错**，
-      // 刷新页面时正是这个「安静的 unhandled rejection」让画面永远出不来。
-      VideoDecoder.isConfigSupported(settings).then(function(r){
-        if(wc!==my) return;
-        if(!r || !r.supported){ wcFail('config unsupported'); return; }
-        var dec=null;
-        try{
-          dec=new VideoDecoder({
-            output:function(frame){
-              if(wc!==my){ try{frame.close();}catch(e){} return; }
-              var w=frame.displayWidth||0, h=frame.displayHeight||0;
-              if(w && h && (cvEl.width!==w || cvEl.height!==h)){
-                cvEl.width=w; cvEl.height=h;
-                cctx=null;
-              }
-              if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
-              try{ cctx.drawImage(frame,0,0); }catch(e){}
-              try{ frame.close(); }catch(e){}
-              my.fr++; wcFr++;
-              if(!vShown){
-                vShown=1;
-                cvEl.style.display='block';
-                vv.style.display='none'; v.style.display='none';
-                tip.style.display='none';
-                setTimeout(checkAspect,300);
-              }
-            },
-            error:function(e){
-              my.err++; wcErr++;
-              // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
-              my.needKey=1;
-              console.log('webcodecs error', e && e.message);
-            }
-          });
-          dec.configure(settings);
-          my.dec=dec;
-        }catch(e){
-          if(dec){ try{ dec.close(); }catch(ig){} }
-          wcFail('configure: '+(e && e.message));
+      // **同步建，不再等 isConfigSupported()**。那个 Promise 在部分车机 WebView 上
+      // 会挂起不 resolve：my.dec 一直是 null，wcPush 把期间到达的每一帧（包括 IDR）
+      // 全静默丢掉，然后又被 5 秒兜底杀掉重建 —— 三次之后退到花屏的 MSE。
+      // 支不支持，new + configure 自己会抛，同步 try/catch 接得住；真不支持就走 wcFail。
+      dec=new VideoDecoder({
+        output:function(frame){
+          if(wc!==my){ try{frame.close();}catch(e){} return; }
+          var w=frame.displayWidth||0, h=frame.displayHeight||0;
+          if(w && h && (cvEl.width!==w || cvEl.height!==h)){
+            cvEl.width=w; cvEl.height=h;
+            cctx=null;
+          }
+          if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
+          try{ cctx.drawImage(frame,0,0); }catch(e){}
+          try{ frame.close(); }catch(e){}
+          my.fr++; wcFr++;
+          if(!vShown){
+            vShown=1;
+            cvEl.style.display='block';
+            vv.style.display='none'; v.style.display='none';
+            tip.style.display='none';
+            setTimeout(checkAspect,300);
+          }
+        },
+        error:function(e){
+          my.err++; wcErr++;
+          // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
+          my.needKey=1;
+          console.log('webcodecs error', e && e.message);
         }
-      }).catch(function(e){
-        if(wc===my) wcFail('isConfigSupported: '+(e && e.message));
       });
+      dec.configure(settings);
+      my.dec=dec;
       return true;
     }catch(e){
-      wcFail('ctor: '+(e && e.message));
+      if(dec){ try{ dec.close(); }catch(ig){} }
+      wcFail('configure: '+(e && e.message));
       return false;
     }
   }
@@ -1781,7 +1893,11 @@ class WebBridge(
     // **这里和 MSE 不一样**：WebCodecs 没有我们手写的时间轴，队列堆积只是延迟，
     // 不会因为多送一张就花屏。早先按 8 帧就丢，反而是现场「偶尔卡一下」的来源
     // （日志里 wcdrop 每涨一次就白等一个 IDR）。再加两轮滞回，避开瞬时抖动。
-    if(dec.decodeQueueSize>24){
+    // 握手时服务端会补发整段 GOP（172 章），几百帧一次性到货，解码队列瞬间堆高是
+    // **预期**的，不是「解码器跟不上」。建好解码器后的 2.5 秒里放宽阈值，否则
+    // 回放会被自己的丢帧保护打断，页面又要白等下一个 IDR。之后恢复 24 帧的正常保护。
+    var qLimit=(Date.now()-wc.born<2500) ? 400 : 24;
+    if(dec.decodeQueueSize>qLimit){
       if(++wc.over>=2){
         wc.over=0;
         wc.dropped++;
@@ -1800,6 +1916,8 @@ class WebBridge(
         timestamp: now*1000,
         data: b.subarray(2)
       }));
+      wc.fed++;
+      if(!wc.firstFed) wc.firstFed=Date.now();
     }catch(e){
       wc.needKey=1;
     }
@@ -1962,9 +2080,14 @@ class WebBridge(
   var stat={ap:0,stall:0,seek:0,quota:0,reset:0}, statAt=0;
   vv.addEventListener('waiting',function(){ stat.stall++; },false);
   function reportStat(){
-    // 建了 WebCodecs 但 5 秒一帧都没吐出来：多半是解码器悄悄死了（刷新时硬件实例
-    // 没回收最容易撞上）。走统一重建，别让用户对着「正在连接…」干等。
-    if(wc && wc.fr===0 && Date.now()-wcSince>5000){ wcFail('no output in 5s'); }
+    // **只有「确实喂进去过、却一帧都不吐」才算解码器死了。**
+    // 等 IDR 期间 fed=0 是正常状态：对端 3~15 秒才给一个关键帧（171 章实测约 3~6 秒），
+    // 按「建好后 5 秒没输出」计时会把正在等关键帧的解码器反复杀掉；每次重建又把
+    // needKey 置回 1 重新等，三次之后必然退到花屏的 MSE —— 172 章现场日志
+    // dec=wc wcfr=0 → dec=none wcr=1/2/3 就是这个死循环。
+    if(wc && wc.fed>3 && wc.fr===0 && wc.firstFed && Date.now()-wc.firstFed>8000){
+      wcFail('no output after '+wc.fed+' chunks');
+    }
     if(!ws || ws.readyState!==1) return;
     var b=vv.buffered, r='none';
     if(b && b.length){ r=b.start(0).toFixed(2)+'-'+b.end(b.length-1).toFixed(2)+'/'+b.length; }
@@ -1979,7 +2102,7 @@ class WebBridge(
     try{
       var dec=decMode||'none';
       var vwid=wc?((cvEl&&cvEl.width)||0):(vv.videoWidth||0);
-      var wcinfo=wc?(' wcfr='+wc.fr+' wcerr='+wc.err+' wcdrop='+wc.dropped+' wcr='+wcRetry)
+      var wcinfo=wc?(' wcfr='+wc.fr+' wcfed='+wc.fed+' wcerr='+wc.err+' wcdrop='+wc.dropped+' wcr='+wcRetry)
                    :(' wcr='+wcRetry);
       ws.send('P dec='+dec+' sec='+(window.isSecureContext?1:0)
         +' ws='+(location.protocol==='https:'?'wss':'ws')
@@ -2074,7 +2197,7 @@ class WebBridge(
   }
   var wsFail=0;
   // 只剩一条 HTTPS（8099）通道，scheme 写死 wss：留着按协议判断的分支只会让人
-  // 以为明文那条还在。170 章那个「https 页面发 ws:// 被当混合内容掐掉」就是代价。
+  // 以为明文那条还在。170 章那个「https 页面发明文 WS 被当混合内容掐掉」就是代价。
   function wsScheme(){ return 'wss://'; }
   function openWs(){
     if(!window.WebSocket){
@@ -2112,7 +2235,7 @@ class WebBridge(
       // wss 连不上多半不是网络问题，而是证书例外没覆盖到 WebSocket：
       // 光写「正在重试」用户会一直等。给一句能照做的话。
       if(location.protocol==='https:' && wsFail>=3){
-        tip.textContent='wss 连不上车机。\n先回到证书提示页点「高级 → 继续前往」，再刷新本页；\n或者改用首页的 http 地址（走 MSE）。';
+        tip.textContent='wss 连不上车机。\n先回到证书提示页点「高级 → 继续前往」，再刷新本页；\n地址请照抄首页那条 https://…:8099（明文 http 那条已经删了）。';
         tip.style.display='block';
       }
       dropAudio();
