@@ -1,0 +1,1147 @@
+package com.taksss.carlinkmonitor
+
+/**
+ * 浏览器页：一张自包含的 HTML（CSS/JS 全内联，无任何外部依赖）。
+ *
+ * ## 为什么单独一个文件
+ *
+ * 以前它和 `WebBridge`（监听、握手、队列、音频 tap）挤在同一个类里，页面脚本长到
+ * 一千四百多行，改一处要在两千多行里翻。174 章之后决定按「服务端」和「页面」
+ * 彻底分开重写：这个文件只负责**一个页面该做的事**，服务端只负责搬运字节。
+ *
+ * ## 一条链路，两条解码路径
+ *
+ * WebSocket（TLS 8099）同时承载四样东西：视频、音频、触摸、遥控指令。
+ *
+ * ```
+ *   视频  压缩帧直传（Annex-B），页面自己解
+ *   音频  PCM S16LE，页面用 AudioWorklet 放
+ *   触摸  T <action> <x> <y>，归一化坐标
+ *   遥控  CFG / VRESET / ARESET / BYE / GO / BUSY
+ * ```
+ *
+ * 视频解码有两条路，**由浏览器能力决定，而不是由地址决定**：
+ *
+ * - 有 `VideoDecoder` → WebCodecs。低延迟，坏数据会明确报错（见下）。
+ * - 没有 → 缓冲播放（MediaSource + 自封装的 fMP4）。延迟略高，但没有 WebCodecs
+ *   的浏览器也得能看。
+ *
+ * ## 唯一的恢复路径
+ *
+ * 前几轮的病灶是「遇到问题就地打补丁」：有的地方置 `needKey`、有的地方重建、
+ * 有的地方退到另一条路，结果谁也没真正恢复，现场表现是画面永久冻在最后一帧。
+ * 现在所有异常只有一个出口 [recover]：关掉解码器 → 重建 → 向服务端要一段
+ * **缓存好的完整 GOP**（`RQ`）。服务端本来就有这段缓存，所以恢复是即时的，
+ * 不用等对端下一个 IDR（1~4 秒）。
+ *
+ * 判据也都收在一处（每 500ms 一次）：
+ *
+ * - 喂进去 10 帧以上、一帧没吐、且已经喂了 2.5 秒 → 解码器没起来。
+ * - 已经出过画，但在**仍在喂帧**的情况下 1.8 秒没有新画面 → 解码器哑了。
+ * - 等关键帧超过 2.5 秒 → 不是故障，只是补一份 `RQ`（对端 IDR 间隔可以是十几秒）。
+ */
+object BrowserPage {
+
+    val PAGE: String = """
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>车联小屏</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
+  #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
+        touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
+  #vv,#cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+          background:#000;display:none;-webkit-user-drag:none}
+  #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
+       font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
+  #fs{position:absolute;right:10px;top:10px;z-index:9;
+      padding:7px 12px;border-radius:18px;
+      background:rgba(0,0,0,.45);color:#fff;font:13px sans-serif;
+      opacity:.25;-webkit-transition:opacity .3s;transition:opacity .3s;
+      -webkit-user-select:none;user-select:none;cursor:pointer}
+  #fs.on{opacity:.9}
+  #asp{position:absolute;left:8px;right:8px;bottom:10px;z-index:9;display:none;
+       padding:9px 10px;border-radius:14px;background:rgba(0,0,0,.74);
+       color:#eee;font:12px/1.6 sans-serif;text-align:center;
+       -webkit-user-select:none;user-select:none}
+  #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
+          background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
+  #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;
+       background:rgba(0,0,0,.22);display:flex;align-items:flex-end;justify-content:center;
+       padding-bottom:16%;box-sizing:border-box;
+       -webkit-user-select:none;user-select:none;cursor:pointer}
+  #tap div{color:#fff;font:15px/1.7 sans-serif;text-align:center;
+           background:rgba(0,0,0,.62);padding:10px 18px;border-radius:22px}
+  #tap em{display:block;margin-top:4px;color:#bbb;font-size:12px;font-style:normal}
+  #gear{position:absolute;right:10px;top:46px;z-index:10;
+        padding:7px 11px;border-radius:18px;background:rgba(0,0,0,.45);color:#fff;
+        font:13px sans-serif;opacity:.35;-webkit-user-select:none;user-select:none;
+        cursor:pointer;-webkit-transition:opacity .3s;transition:opacity .3s}
+  #gear.on{opacity:.95}
+  #cfg{position:absolute;right:10px;top:84px;z-index:10;display:none;min-width:200px;
+       padding:8px 10px;border-radius:14px;background:rgba(0,0,0,.8);color:#eee;
+       font:12px/1.9 sans-serif;-webkit-user-select:none;user-select:none}
+  #cfg .r{display:flex;justify-content:space-between;align-items:center;
+          -webkit-box-pack:justify;padding:1px 0}
+  #cfg .k{color:#bbb;margin-right:14px}
+  #cfg .v{color:#fff}
+  #cfg .v.tap{cursor:pointer;color:#8cc4ff}
+</style></head>
+<body>
+<div id="wrap">
+  <video id="vv" playsinline webkit-playsinline muted autoplay></video>
+  <canvas id="cv"></canvas>
+  <div id="tip">正在连接…</div>
+  <div id="fs">全屏</div>
+  <div id="asp"><span id="aspText"></span><br>
+    <span class="b" id="aspScale">缩放分辨率</span><span class="b" id="aspScreen">屏幕分辨率</span><span class="b" id="aspIg">忽略</span><span class="b" id="aspNo">不再提醒</span>
+  </div>
+  <div id="gear">⚙</div>
+  <div id="cfg">
+    <div class="r"><span class="k">自动全屏</span><span class="v tap" id="cfgFs">开</span></div>
+    <div class="r"><span class="k">解码方式</span><span class="v" id="cfgCodec">—</span></div>
+    <div class="r"><span class="k">实测帧率</span><span class="v" id="cfgFps">—</span></div>
+  </div>
+  <div id="tap"><div>点一下开启声音和全屏<em>画面会照常播放，声音要一次点击才能放</em></div></div>
+</div>
+<script>
+(function(){
+'use strict';
+
+var wrap=document.getElementById('wrap'),
+    vv=document.getElementById('vv'),
+    cv=document.getElementById('cv'),
+    tip=document.getElementById('tip'),
+    fsBtn=document.getElementById('fs'),
+    gear=document.getElementById('gear'),
+    cfgBox=document.getElementById('cfg'),
+    cfgFs=document.getElementById('cfgFs'),
+    cfgCodec=document.getElementById('cfgCodec'),
+    cfgFps=document.getElementById('cfgFps'),
+    aspEl=document.getElementById('asp'),
+    aspText=document.getElementById('aspText'),
+    aspScale=document.getElementById('aspScale'),
+    aspScreen=document.getElementById('aspScreen'),
+    aspIg=document.getElementById('aspIg'),
+    aspNo=document.getElementById('aspNo'),
+    tapEl=document.getElementById('tap');
+
+function now(){ return Date.now(); }
+function later(fn,ms){ return setTimeout(fn,ms); }
+function has(s,p){ return s.lastIndexOf(p,0)===0; }
+
+// ---------------------------------------------------------------- 状态
+var picW=1920, picH=880;      // 对端编了多大（CFG / 参数集里来）
+var rate=44100, ch=2;         // 音频格式（CFG 里来）
+var vcfg=null;                // {w,h,codec,avcc,sps,pps}：视频参数集
+var sink=null;                // 当前解码器（kind = 'wc' | 'mse'）
+var restarts=0;               // 重建次数（自检用）
+var shown=0;                  // 画面出过没有（比例提示、遮罩都看它）
+var lastKeyAsk=0;             // RQ 节流
+var autoFs=1, fsIdle=0;
+
+function tipShow(t){
+  if(!t){ tip.style.display='none'; return; }
+  tip.textContent=t;
+  tip.style.display='block';
+}
+
+// ---------------------------------------------------------------- 连接
+var ws=null, wsTries=0;
+
+function wsUrl(){
+  // 现在是单一 TLS 监听（8099），所以正常情况下是 wss。
+  // 留 http 分支只是为了让「以后想开一条明文兼容通道」不用改页面。
+  return (location.protocol==='http:' ? 'ws://' : 'wss://') + location.host + '/ws';
+}
+
+function send(t){
+  if(ws && ws.readyState===1){
+    try{ ws.send(t); return true; }catch(e){}
+  }
+  return false;
+}
+
+function askKey(force){
+  if(!force && now()-lastKeyAsk<800) return;
+  lastKeyAsk=now();
+  send('RQ');
+}
+
+function connect(){
+  if(ws) return;
+  if(!window.WebSocket){
+    tipShow('这个浏览器没有 WebSocket，用不了。');
+    return;
+  }
+  var s=null;
+  try{ s=new WebSocket(wsUrl()); }catch(e){ s=null; }
+  if(!s){
+    tipShow('连不上车机，正在重试…');
+    later(connect,800);
+    return;
+  }
+  ws=s;
+  s.binaryType='arraybuffer';
+  s.onopen=function(){
+    wsTries=0;
+    send('H3 ${Ver.STAMP}');
+    sendViewport();
+    tipShow('等待画面…');
+    unlockAudio();
+  };
+  s.onmessage=function(ev){ onMessage(ev.data); };
+  s.onclose=function(){
+    if(ws!==s) return;
+    ws=null;
+    dropAudio();
+    stopSink();
+    shown=0;
+    var wait=Math.min(500+wsTries*400,3000);
+    wsTries++;
+    tipShow(wsTries>3 ? '连接中断，正在重连…\n（一直不行就重新打开这个页面）' : '正在重连…');
+    later(connect,wait);
+  };
+  s.onerror=function(){};
+}
+
+function onMessage(d){
+  if(typeof d==='string'){ onText(d); return; }
+  var b;
+  try{ b=new Uint8Array(d); }catch(e){ return; }
+  if(b.length<1) return;
+  if(b[0]===0){ onPcm(d,b); return; }
+  if(b[0]===1){ onConfig(b); return; }
+  if(b[0]===2){ onFrame(b); return; }
+}
+
+function onText(s){
+  if(s==='GO'){ try{ location.reload(); }catch(e){} return; }
+  if(s==='BYE'){ stopSink(); shown=0; send('IDLE'); tipShow('车机已断开投屏'); return; }
+  if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
+  if(s==='BUSY'){ tipShow('已经有一个页面在放画面了\n请关掉其它标签页再试'); return; }
+  if(s==='ARESET'){ dropAudio(); return; }
+  if(s==='VRESET'){ recover('server-reset'); return; }
+  if(has(s,'CFG ')){
+    var p=s.split(' ');
+    var w=parseInt(p[1],10)||0, h=parseInt(p[2],10)||0;
+    var r=parseInt(p[3],10)||0, c=parseInt(p[4],10)||0;
+    if(w>0 && h>0){ picW=w; picH=h; }
+    if(r>0) rate=r;
+    if(c>0) ch=c;
+    return;
+  }
+}
+
+// ---------------------------------------------------------------- 触摸
+function frameSize(){
+  if(sink && sink.kind==='wc' && cv.width) return [cv.width, cv.height];
+  if(vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
+  return [picW, picH];
+}
+function pos(e){
+  if(!e || e.clientX===undefined || e.clientY===undefined) return null;
+  var r=wrap.getBoundingClientRect(), cw=r.width, chh=r.height;
+  var fs=frameSize(), iw=fs[0], ih=fs[1];
+  if(!iw || !ih || !cw || !chh) return null;
+  // 画面按 object-fit:contain 铺，黑边不算画面
+  var sc=Math.min(cw/iw, chh/ih), dw=iw*sc, dh=ih*sc;
+  var ox=(cw-dw)/2, oy=(chh-dh)/2;
+  var x=(e.clientX-r.left-ox)/dw, y=(e.clientY-r.top-oy)/dh;
+  if(x<0)x=0; if(x>1)x=1; if(y<0)y=0; if(y>1)y=1;
+  return [x,y];
+}
+var down=false, lastT=0, lx=0, ly=0;
+function sendT(a,x,y){
+  // 空格分隔而不是 JSON：一秒几十条，少一层解析就少一点抖动
+  send('T '+a+' '+x.toFixed(4)+' '+y.toFixed(4));
+}
+function onDown(e){
+  if(e && e.preventDefault) e.preventDefault();
+  fsAuto();
+  unlockAudio();
+  down=true; lastT=0;
+  if(e && e.pointerId!==undefined && wrap.setPointerCapture){
+    try{ wrap.setPointerCapture(e.pointerId); }catch(ig){}
+  }
+  var p=pos(e); if(!p) return;
+  lx=p[0]; ly=p[1]; sendT(0,lx,ly);
+}
+function onMove(e){
+  if(!down) return;
+  if(e && e.preventDefault) e.preventDefault();
+  var t=now(); if(t-lastT<16) return; lastT=t;
+  var p=pos(e); if(!p) return;
+  lx=p[0]; ly=p[1]; sendT(2,lx,ly);
+}
+function onUp(e){
+  if(!down) return;
+  down=false;
+  if(e && e.preventDefault) e.preventDefault();
+  sendT(1,lx,ly);
+}
+function bindTouch(){
+  if(window.PointerEvent){
+    wrap.addEventListener('pointerdown',onDown,false);
+    wrap.addEventListener('pointermove',onMove,false);
+    wrap.addEventListener('pointerup',onUp,false);
+    wrap.addEventListener('pointercancel',onUp,false);
+  }else{
+    wrap.addEventListener('touchstart',function(e){ onDown(e.touches[0]); },false);
+    wrap.addEventListener('touchmove',function(e){ onMove(e.touches[0]); },false);
+    wrap.addEventListener('touchend',onUp,false);
+    wrap.addEventListener('mousedown',onDown,false);
+    wrap.addEventListener('mousemove',onMove,false);
+    wrap.addEventListener('mouseup',onUp,false);
+  }
+}
+
+// ---------------------------------------------------------------- 音频
+// PCM 走 WS 的二进制帧（[0][pad] + S16LE），播放交给 AudioWorklet：
+// 环形缓冲 + 目标水位 80ms（欠载过就加到最多 300ms）+ ±1% 变速消除晶振漂移，
+// 超过 1.5 秒直接跳到目标水位（切后台回来不补放旧声音）。
+var actx=null, anode=null, legacy=0, asr=0;
+var chunk=null, clen=0, nextAt=0, phase=0, step=0, prev=0, havePrev=false;
+
+var PLAYER=[
+  "const MIN_T=0.08,MAX_T=0.30,STEP_T=0.04,LIMIT=1.50;",
+  "registerProcessor('carlink-audio',class extends AudioWorkletProcessor{",
+  "  constructor(){super();this.s=null;this.port.onmessage=e=>this.recv(e.data);}",
+  "  recv(m){",
+  "    if(m.reset){this.s=null;return;}",
+  "    let s=this.s;",
+  "    if(!s||s.rate!==m.rate||s.ch!==m.ch){",
+  "      const cap=Math.ceil(m.rate*LIMIT*2);",
+  "      s={rate:m.rate,ch:m.ch,cap:cap,ring:new Float32Array(cap*m.ch),",
+  "         w:0,r:0,playing:false,target:MIN_T,starvedAt:-1};",
+  "      this.s=s;",
+  "    }",
+  "    const pcm=new Int16Array(m.pcm, m.off||0),frames=(pcm.length/s.ch)|0;",
+  "    for(let i=0;i<frames;i++){",
+  "      const at=((s.w+i)%s.cap)*s.ch;",
+  "      for(let c=0;c<s.ch;c++)s.ring[at+c]=pcm[i*s.ch+c]/32768;",
+  "    }",
+  "    s.w+=frames;",
+  "    if(s.w-s.r>s.rate*LIMIT)s.r=s.w-s.rate*s.target;",
+  "  }",
+  "  process(_,outputs){",
+  "    const out=outputs[0],n=out[0].length,s=this.s;",
+  "    if(!s)return true;",
+  "    let fill=s.w-s.r;",
+  "    if(!s.playing){",
+  "      if(fill<s.rate*s.target)return true;",
+  "      if(s.starvedAt>=0&&currentTime-s.starvedAt<0.5)s.target=Math.min(MAX_T,s.target+STEP_T);",
+  "      s.playing=true;",
+  "    }",
+  "    const err=fill/s.rate-s.target;",
+  "    const speed=1+Math.max(-0.01,Math.min(0.01,err*0.05));",
+  "    const stepS=s.rate/sampleRate*speed,C=s.ch;",
+  "    for(let i=0;i<n;i++){",
+  "      const index=Math.floor(s.r);",
+  "      if(index+1>=s.w){s.playing=false;s.starvedAt=currentTime;break;}",
+  "      const f=s.r-index,p=(index%s.cap)*C,q=((index+1)%s.cap)*C;",
+  "      for(let c=0;c<out.length;c++){",
+  "        const k=Math.min(c,C-1),a=s.ring[p+k];",
+  "        out[c][i]+=a+(s.ring[q+k]-a)*f;",
+  "      }",
+  "      s.r+=stepS;",
+  "    }",
+  "    return true;",
+  "  }",
+  "});"
+].join('\n');
+
+function unlockAudio(){
+  if(actx){
+    try{ if(actx.state==='suspended' && actx.resume) actx.resume(); }catch(e){}
+    // 已经有上下文了：这一次点击可能正是「第一次手势」，补一句「可以发声音了」
+    askSound();
+    return;
+  }
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC) return;
+  try{ actx=new AC(); }catch(e){ return; }
+  asr=actx.sampleRate||48000;
+  try{ if(actx.state==='suspended' && actx.resume) actx.resume(); }catch(e){}
+  if(!actx.audioWorklet){ legacyStart(); return; }
+  var url=null;
+  try{
+    url=URL.createObjectURL(new Blob([PLAYER],{type:'text/javascript'}));
+    actx.audioWorklet.addModule(url).then(function(){
+      try{ URL.revokeObjectURL(url); }catch(e){}
+      try{
+        anode=new AudioWorkletNode(actx,'carlink-audio',{numberOfInputs:0,outputChannelCount:[2]});
+        anode.connect(actx.destination);
+        askSound();
+      }catch(e){ anode=null; legacyStart(); }
+    },function(){
+      try{ URL.revokeObjectURL(url); }catch(e){}
+      legacyStart();
+    });
+  }catch(e){ legacyStart(); }
+}
+
+function askSound(){
+  // **只在 AudioContext 真的在跑的时候才要声音**：自动播放策略下，用户第一次点击
+  // 之前它是 suspended，这时让服务端开音频只会把 PCM 灌进一个不出声的环形缓冲，
+  // 攒满 1.5 秒再被丢掉 —— 用户听到的是「点开之后先静一下」。
+  if(!actx) return;
+  try{ if(actx.state!=='running') return; }catch(e){}
+  send('S');
+}
+
+function dropAudio(){
+  if(anode){ try{ anode.port.postMessage({reset:true}); }catch(e){} }
+  if(legacy){ clen=0; nextAt=0; phase=0; step=0; havePrev=false; }
+}
+
+function legacyStart(){
+  if(legacy) return;
+  legacy=1;
+  chunk=new Float32Array(4096);
+  clen=0;
+  askSound();
+}
+function schedule(buf){
+  var t=nextAt;
+  if(t < actx.currentTime+0.02) t=actx.currentTime+0.2;
+  var src=actx.createBufferSource();
+  src.buffer=buf;
+  src.connect(actx.destination);
+  try{ src.start(t); }catch(e){ return; }
+  nextAt=t+buf.duration;
+}
+function flushChunk(){
+  if(!actx || clen<=0) return;
+  var n=clen; clen=0;
+  var buf=actx.createBuffer(1,n,asr);
+  buf.getChannelData(0).set(chunk.subarray(0,n));
+  schedule(buf);
+}
+function push(x){
+  if(!actx) return;
+  chunk[clen++]=x;
+  if(clen>=chunk.length) flushChunk();
+}
+function feed(x){
+  if(!asr || asr===rate){ push(x); return; }
+  if(step===0) step=asr/rate;
+  if(!havePrev){ prev=x; havePrev=true; return; }
+  while(phase<1){ push(prev+(x-prev)*phase); phase+=step; }
+  phase-=1; prev=x;
+}
+function onPcm(buf,b){
+  if(b.length<=2) return;
+  if(anode){
+    try{ anode.port.postMessage({rate:rate,ch:ch,pcm:buf,off:2},[buf]); return; }catch(e){}
+  }
+  if(!legacy || !actx) return;
+  var i16=new Int16Array(buf,2), n=(i16.length/ch)|0, k, c, v;
+  for(k=0;k<n;k++){
+    v=0;
+    for(c=0;c<ch;c++) v+=i16[k*ch+c];
+    feed(v/ch/32768);
+  }
+}
+
+// ---------------------------------------------------------------- 视频
+// 服务端把 H.264 **原样**转发，页面只做两件事：把 Annex-B 转 AVCC（长度前缀），
+// 交给解码器；把解出来的帧画到 canvas（或交给 <video> 缓冲播放）。
+var hex2=function(n){ n=n&255; return (n<16?'0':'')+n.toString(16); };
+
+// Annex-B → AVCC（4 字节长度前缀）。混进一个没改写长度的 NAL，整个样本就废了，
+// 解码器不报错、只是不出画 —— 所以这函数有独立的字节测试（.tmp/mse_test.js）。
+function toAvcc(b){
+  var at=[], p=0, n=b.length;
+  while(p+3<n){
+    if(b[p]===0 && b[p+1]===0){
+      if(b[p+2]===1){ at.push([p,3]); p+=3; continue; }
+      if(b[p+3]===1){ at.push([p,4]); p+=4; continue; }
+    }
+    p++;
+  }
+  if(!at.length) return null;
+  var total=0, k, s0, e0;
+  for(k=0;k<at.length;k++){
+    s0=at[k][0]+at[k][1];
+    e0=(k+1<at.length)?at[k+1][0]:n;
+    if(e0>s0) total+=4+(e0-s0);
+  }
+  if(!total) return null;
+  var out=new Uint8Array(total), w=0, len;
+  for(k=0;k<at.length;k++){
+    s0=at[k][0]+at[k][1];
+    e0=(k+1<at.length)?at[k+1][0]:n;
+    if(e0<=s0) continue;
+    len=e0-s0;
+    out[w++]=(len>>>24)&255; out[w++]=(len>>>16)&255; out[w++]=(len>>>8)&255; out[w++]=len&255;
+    out.set(b.subarray(s0,e0),w); w+=len;
+  }
+  return out;
+}
+
+function avcC(sps,pps){
+  var out=new Uint8Array(11+sps.length+pps.length), a=0;
+  out[a++]=1;
+  out[a++]=sps[1];
+  out[a++]=sps[2];
+  out[a++]=sps[3];
+  out[a++]=0xff;                  // lengthSizeMinusOne = 3（4 字节长度前缀）
+  out[a++]=0xe1;                  // numOfSPS = 1
+  out[a++]=(sps.length>>8)&255; out[a++]=sps.length&255;
+  out.set(sps,a); a+=sps.length;
+  out[a++]=1;                     // numOfPPS = 1
+  out[a++]=(pps.length>>8)&255; out[a++]=pps.length&255;
+  out.set(pps,a);
+  return out;
+}
+
+var ascii=function(t){ var o=new Uint8Array(t.length); for(var i=0;i<t.length;i++)o[i]=t.charCodeAt(i); return o; };
+function concat(parts){
+  var n=0,i,o,at=0;
+  for(i=0;i<parts.length;i++)n+=parts[i].length;
+  o=new Uint8Array(n);
+  for(i=0;i<parts.length;i++){ o.set(parts[i],at); at+=parts[i].length; }
+  return o;
+}
+function uint(bytes,value){
+  var o=new Uint8Array(bytes);
+  for(var i=bytes-1;i>=0;i--){ o[i]=value%256; value=Math.floor(value/256); }
+  return o;
+}
+var u8=function(v){return uint(1,v);}, u16=function(v){return uint(2,v);},
+    u24=function(v){return uint(3,v);}, u32=function(v){return uint(4,v);},
+    u64=function(v){return uint(8,v);}, zero=function(n){return new Uint8Array(n);};
+function box(type){
+  var parts=[],i;
+  for(i=1;i<arguments.length;i++)parts.push(arguments[i]);
+  var body=concat(parts);
+  return concat([u32(body.length+8),ascii(type),body]);
+}
+function fullBox(type,version,flags){
+  var parts=[u8(version),u24(flags)],i;
+  for(i=3;i<arguments.length;i++)parts.push(arguments[i]);
+  return box.apply(null,[type].concat(parts));
+}
+function initSegment(cfg){
+  var matrix=[0x10000,0,0,0,0x10000,0,0,0,0x40000000], m=[],i;
+  for(i=0;i<matrix.length;i++)m.push(u32(matrix[i]));
+  var entry=box('avc1',zero(6),u16(1),zero(16),u16(cfg.w),u16(cfg.h),
+    u32(0x480000),u32(0x480000),u32(0),u16(1),zero(32),u16(0x18),u16(0xffff),
+    box('avcC',cfg.avcc));
+  var stbl=box('stbl',fullBox('stsd',0,0,u32(1),entry),
+    fullBox('stts',0,0,u32(0)),fullBox('stsc',0,0,u32(0)),
+    fullBox('stsz',0,0,u32(0),u32(0)),fullBox('stco',0,0,u32(0)));
+  var minf=box('minf',fullBox('vmhd',0,1,zero(8)),
+    box('dinf',fullBox('dref',0,0,u32(1),fullBox('url ',0,1))),stbl);
+  var mdia=box('mdia',
+    fullBox('mdhd',0,0,u32(0),u32(0),u32(90000),u32(0),u16(0x55c4),u16(0)),
+    fullBox('hdlr',0,0,u32(0),ascii('vide'),zero(12),ascii('VideoHandler'),u8(0)),minf);
+  var trak=box('trak',
+    fullBox('tkhd',0,3,u32(0),u32(0),u32(1),u32(0),u32(0),zero(8),
+      u16(0),u16(0),u16(0),u16(0),m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],
+      u32(cfg.w*65536),u32(cfg.h*65536)),mdia);
+  var moov=box('moov',
+    fullBox('mvhd',0,0,u32(0),u32(0),u32(1000),u32(0),u32(0x10000),u16(0x100),zero(10),
+      m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],zero(24),u32(2)),
+    trak,box('mvex',fullBox('trex',0,0,u32(1),u32(1),u32(0),u32(0),u32(0))));
+  return concat([box('ftyp',ascii('isom'),u32(0x200),ascii('isom'),ascii('iso6'),ascii('mp41')),moov]);
+}
+function mediaSegment(seq,data,key,dts,dur){
+  function moof(off){
+    return box('moof',fullBox('mfhd',0,0,u32(seq)),
+      box('traf',fullBox('tfhd',0,0x020000,u32(1)),
+        fullBox('tfdt',1,0,u64(dts)),
+        fullBox('trun',0,0x000701,u32(1),u32(off),u32(dur),u32(data.length),
+          u32(key?0x02000000:0x01010000))));
+  }
+  return concat([moof(moof(0).length+8),box('mdat',data)]);
+}
+function frameDurationMs(t,last){
+  if(!last) return 33;
+  var d=t-last;
+  if(!(d>0)) return 5;
+  if(d<5) return 5;
+  if(d>100) return 100;
+  return d;
+}
+
+// ---------------------------------------------------------------- 解码器
+// 两条路共用同一套接口：push(key, au) / stop()。
+// **所有异常都走 recover()**：关掉 → 重建 → 要一段缓存好的 GOP。
+var cctx=null, cw=0, chh=0, vvKeyOk=0;
+
+function startSink(){
+  if(!vcfg || sink) return;
+  if(window.VideoDecoder && window.EncodedVideoChunk && vcfg.avcc && startWc()) return;
+  startMse();
+}
+
+function stopSink(){
+  var s=sink;
+  sink=null;
+  if(s){ try{ s.stop(); }catch(e){} }
+  if(cv) cv.style.display='none';
+  if(vv) vv.style.display='none';
+  vvKeyOk=0;
+  cfgPaint();
+}
+
+function recover(reason){
+  if(!vcfg) return;
+  warn(reason);
+  stopSink();
+  restarts++;
+  // 指数退避：真碰上一个解不了的浏览器，不应该每 180ms 就把硬件解码器砸一次
+  var wait=Math.min(180*Math.pow(2,Math.min(restarts-1,4)),3000);
+  if(restarts>=6){
+    tipShow('画面解不开，正在重试…\n如果一直这样，请换个浏览器或重新打开本页');
+  }else{
+    tipShow('画面正在恢复…');
+  }
+  later(function(){
+    if(!vcfg || sink) return;
+    startSink();
+    askKey(true);
+  },wait);
+}
+
+function warn(why){
+  // 页面控制台在现场看不到，原因必须回传到车机日志
+  try{ console.log('video: '+why); }catch(e){}
+  send('W '+String(why).replace(/\s+/g,'_').substring(0,70));
+}
+
+function markShown(){
+  if(shown) return;
+  shown=1;
+  tip.style.display='none';
+  later(checkAspect,300);
+}
+
+// ---- WebCodecs ----
+function startWc(){
+  var list=[
+    {codec:vcfg.codec, description:vcfg.avcc, optimizeForLatency:true},
+    // 个别老 WebView 不认 description：退回 Annex-B 原样喂（流开头自带参数集时能起步）
+    {codec:vcfg.codec, avc:{format:'annexb'}, optimizeForLatency:true}
+  ];
+  for(var i=0;i<list.length;i++){
+    var st=list[i], dec=null;
+    var my={kind:'wc', fmt:st.description?'avcc':'annexb', dec:null,
+            needKey:1, fed:0, fr:0, err:0, over:0, dead:0,
+            firstFed:0, lastFed:0, lastOut:0, push:null, stop:null};
+    try{
+      dec=new VideoDecoder(wcCallbacks(my));
+      my.dec=dec;
+      my.push=function(key,au){ wcPush(my,key,au); };
+      my.stop=function(){
+        if(my.dec){ try{ my.dec.close(); }catch(e){} }
+        my.dec=null;
+      };
+      // **先挂上再 configure**：configure 里如果同步触发 error 回调，recover() 需要
+      // 看见一个真的 sink 才能把它关掉；否则会留下一个「已死但仍挂在全局」的解码器。
+      sink=my;
+      dec.configure(st);
+      cv.style.display='block';
+      vv.style.display='none';
+      tipShow('等待画面…');
+      cfgPaint();
+      return true;
+    }catch(e){
+      if(sink===my) stopSink();
+      if(dec){ try{ dec.close(); }catch(ig){} }
+      if(i===list.length-1) warn('configure:'+(e&&e.message?e.message:'?'));
+    }
+  }
+  return false;
+}
+
+function wcCallbacks(my){
+  return {
+    output:function(frame){
+      if(sink!==my){ try{ frame.close(); }catch(e){} return; }
+      var w=frame.displayWidth||0, h=frame.displayHeight||0;
+      if(w>0 && h>0 && (cw!==w || chh!==h)){
+        cv.width=w; cv.height=h; cw=w; chh=h; cctx=null;
+      }
+      // **不开低延迟画布选项**：它会把 canvas 直接交给合成器，
+      // 硬件 VideoFrame 的 drawImage 拷贝还没落到 GPU 上就把 frame 归还解码器 ——
+      // 画面一块块残影/撕裂，而且解码器一声不响。
+      if(!cctx){
+        try{ cctx=cv.getContext('2d',{alpha:false}); }catch(e){ cctx=null; }
+      }
+      if(!cctx){ try{ frame.close(); }catch(e){} my.dead=1; recover('no-2d-context'); return; }
+      try{ cctx.drawImage(frame,0,0); }catch(e){}
+      try{ frame.close(); }catch(e){}
+      my.fr++;
+      my.lastOut=now();
+      markShown();
+    },
+    error:function(e){
+      my.err++;
+      // **报错就必须重建**：Chromium 的 VideoDecoder 进了 error 就是不可 decode 状态，
+      // 之后每次 decode() 都抛。只置 needKey 会让它每个 IDR 失败一次，画面永久冻住。
+      if(!my.dead){
+        my.dead=1;
+        recover('decoder:'+(e&&e.message?e.message:'?'));
+      }
+    }
+  };
+}
+
+var tsUs=0;
+function nextTs(){
+  var t=Math.round(now()*1000);
+  if(t<=tsUs) t=tsUs+1000;
+  tsUs=t;
+  return t;
+}
+
+function wcPush(my,key,au){
+  var dec=my.dec;
+  if(!dec) return;
+  if(my.needKey){
+    if(!key) return;          // 参考链没接上：P 图一律不喂
+    my.needKey=0;
+  }
+  var data=au;
+  if(my.fmt==='avcc'){
+    data=toAvcc(au);
+    if(!data){
+      my.needKey=1;
+      my.err++;
+      askKey();
+      return;
+    }
+  }
+  // 解码器真的跟不上（排队接近一秒）才整段重来：不丢单帧、不许花屏，
+  // 置 needKey 并要一段 GOP。两轮确认，避开瞬时抖动。
+  if((dec.decodeQueueSize||0)>60){
+    if(++my.over>=2){
+      my.over=0;
+      my.needKey=1;
+      recover('overload:'+dec.decodeQueueSize);
+    }
+    return;
+  }
+  my.over=0;
+  try{
+    dec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:nextTs(),data:data}));
+    my.fed++;
+    my.lastFed=now();
+    if(!my.firstFed) my.firstFed=my.lastFed;
+  }catch(e){
+    my.needKey=1;
+    my.err++;
+    if(++my.over>=3){
+      my.over=0;
+      if(!my.dead){ my.dead=1; recover('decode-threw:'+(e&&e.message?e.message:'?')); }
+    }
+  }
+}
+
+// ---- 缓冲播放（没有 WebCodecs 时的退路）----
+function startMse(){
+  var MS=window.ManagedMediaSource||window.MediaSource;
+  if(!MS){
+    tipShow('这个浏览器放不了画面（没有 Media Source）。\n请用 Chromium 内核的浏览器。');
+    return;
+  }
+  var mime='video/mp4; codecs="'+vcfg.codec+'"', ok=false;
+  try{ ok=MS.isTypeSupported(mime); }catch(e){ ok=false; }
+  if(!ok){
+    tipShow('这个浏览器解不了 '+vcfg.codec+'（'+vcfg.w+'×'+vcfg.h+'）。\n请换 Chromium 内核的浏览器。');
+    return;
+  }
+  var src;
+  try{ src=new MS(); }catch(e){ return; }
+  var my={kind:'mse', src:src, buffer:null, blob:null, ready:false, initing:false,
+          busy:false, seq:0, dts:0, fdur:0, t0:0, lastAt:0, queue:[],
+          fed:0, fr:0, err:0, lastOut:0, lastFed:0, ct:0, dead:0, push:null, stop:null};
+  my.push=function(key,au){ msePush(my,key,au); };
+  my.stop=function(){
+    try{ if(src.readyState==='open') src.endOfStream(); }catch(e){}
+    try{ vv.pause(); }catch(e){}
+    try{ vv.removeAttribute('src'); vv.load(); }catch(e){}
+    if(my.blob){ try{ URL.revokeObjectURL(my.blob); }catch(e){} my.blob=null; }
+    my.buffer=null;
+    my.ready=false;
+    my.queue=[]; 
+  };
+  src.addEventListener('sourceopen',function(){
+    if(sink!==my) return;
+    var buf=null;
+    try{ buf=src.addSourceBuffer(mime); }catch(e){}
+    if(!buf){ recover('mse:buffers'); return; }
+    my.buffer=buf;
+    buf.mode='segments';
+    try{ src.duration=Infinity; }catch(e){}
+    buf.addEventListener('updateend',function(){ onAppend(my); },false);
+    buf.addEventListener('error',function(){
+      if(sink===my){ my.err++; recover('mse:buffer'); }
+    },false);
+    try{ buf.appendBuffer(initSegment(vcfg)); }
+    catch(e){ recover('mse:init'); return; }
+    // **init 的 updateend 之后才算 ready**：appendBuffer 在 updating 期间再调会抛
+    // InvalidStateError，而这里接不住就变成 recover 死循环。
+    my.initing=true;
+    vvKeyOk=0;
+  },false);
+  src.addEventListener('error',function(){
+    if(sink===my){ my.err++; recover('mse:source'); }
+  },false);
+  try{
+    my.blob=URL.createObjectURL(src);
+    vv.src=my.blob;
+    vv.style.display='block';
+    cv.style.display='none';
+    try{ vv.play(); }catch(e){}
+    sink=my;
+    tipShow('等待画面…');
+    cfgPaint();
+  }catch(e){ recover('mse:start'); }
+}
+
+function msePush(my,key,au){
+  if(!my.ready){ return; }
+  if(!vvKeyOk && !key) return;
+  if(key) vvKeyOk=1;
+  var avcc=toAvcc(au);
+  if(!avcc) return;
+  var dur=mseDuration(my);
+  var frag=mediaSegment(++my.seq,avcc,key,my.dts,dur*90);
+  my.dts+=dur*90;
+  // 落后实时太多就对齐过去（只往前，保证单调递增）
+  var abs=(now()-my.t0)*90;
+  if(abs-my.dts>450000) my.dts=abs;
+  my.queue.push(frag);
+  my.fed++;
+  my.lastFed=now();
+  if(my.queue.length>90){
+    // 攒太多（三秒以上）说明送进来远快于播出去：整段丢掉，从下一个关键帧重来
+    my.queue=[];
+    vvKeyOk=0;
+    recover('mse:backlog');
+    return;
+  }
+  drainMse(my);
+}
+
+function mseDuration(my){
+  if(!my.t0) my.t0=now();
+  var raw=frameDurationMs(now(),my.lastAt);
+  my.fdur=my.fdur ? (my.fdur*0.9+raw*0.1) : raw;
+  my.lastAt=now();
+  var d=Math.round(my.fdur);
+  if(d<10) d=10;
+  if(d>100) d=100;
+  return d;
+}
+
+function drainMse(my){
+  if(!my.ready || my.busy || !my.buffer) return;
+  if(!my.queue.length) return;
+  // **一次合并多帧再 append**。直播流里一帧一个 appendBuffer 会被每次
+  // updateend 的回调开销拖死（桩里 4 帧/500ms 就能把队列顶到 40 帧），
+  // 合并成一段既省调用也省容器头。
+  var parts=[], bytes=0, f;
+  while(my.queue.length && parts.length<32 && bytes<512*1024){
+    f=my.queue.shift();
+    parts.push(f);
+    bytes+=f.length;
+  }
+  var buf=(parts.length===1)?parts[0]:concat(parts);
+  try{
+    my.buffer.appendBuffer(buf);
+    my.busy=true;
+  }catch(e){
+    my.err++;
+    recover('mse:append');
+  }
+}
+
+function onAppend(my){
+  my.busy=false;
+  if(sink!==my) return;
+  if(my.initing){
+    my.initing=false;
+    my.ready=true;
+    // init 刚落地：这时候要一段新鲜 GOP 最划算（缓存里那段可能是上一轮的）
+    askKey(true);
+  }
+  drainMse(my);
+}
+
+function updateLiveEdge(my){
+  if(!vv.buffered || !vv.buffered.length) return;
+  var end=vv.buffered.end(vv.buffered.length-1);
+  var behind=end-vv.currentTime;
+  if(behind>1.5){
+    try{ vv.currentTime=Math.max(0,end-0.35); }catch(e){}
+  }
+  if(vv.currentTime!==my.ct){
+    my.ct=vv.currentTime;
+    my.fr++;
+    my.lastOut=now();
+    markShown();
+  }
+}
+
+// ---------------------------------------------------------------- 参数集 / 帧
+function sameBytes(a,b){
+  if(!a || !b || a.length!==b.length) return false;
+  for(var i=0;i<a.length;i++) if(a[i]!==b[i]) return false;
+  return true;
+}
+
+function onConfig(b){
+  if(b.length<9) return;
+  var w=(b[1]<<8)|b[2], h=(b[3]<<8)|b[4];
+  var sn=(b[5]<<8)|b[6];
+  if(sn<=0 || 7+sn+2>b.length) return;
+  var sps=b.subarray(7,7+sn);
+  var at=7+sn;
+  var pn=(b[at]<<8)|b[at+1];
+  if(pn<=0 || at+2+pn>b.length) return;
+  var pps=b.subarray(at+2,at+2+pn);
+  picW=w; picH=h;
+  var same=vcfg && vcfg.w===w && vcfg.h===h
+      && sameBytes(vcfg.sps,sps) && sameBytes(vcfg.pps,pps);
+  if(!same){
+    vcfg={w:w,h:h,sps:sps,pps:pps,
+          codec:'avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]),
+          avcc:avcC(sps,pps)};
+    // 参数集变了：旧解码器一律作废（尺寸/档次可能都变了）
+    stopSink();
+  }
+  if(!sink) startSink();
+  cfgPaint();
+}
+
+function onFrame(b){
+  if(b.length<3) return;
+  var key=(b[1]&1)===1;
+  if(!vcfg) return;             // 参数集还没到，等它（服务端会补）
+  if(!sink) startSink();
+  if(!sink) return;
+  sink.push(key,b.subarray(2));
+}
+
+// ---------------------------------------------------------------- 看门狗
+var lastFpsFr=-1, fpsAt=0, fpsVal=0, lastStat=0;
+
+function tick(){
+  var t=now();
+  // 帧率
+  if(sink && typeof sink.fr==='number'){
+    if(lastFpsFr<0){ lastFpsFr=sink.fr; fpsAt=t; }
+    else if(t-fpsAt>=1000){
+      fpsVal=Math.round((sink.fr-lastFpsFr)*1000/(t-fpsAt));
+      lastFpsFr=sink.fr;
+      fpsAt=t;
+      if(cfgFps) cfgFps.textContent=fpsVal>0?(fpsVal+' fps'):'—';
+    }
+  }else{ lastFpsFr=-1; }
+
+  if(sink && sink.kind==='wc'){
+    var d=sink;
+    if(d.dec){
+      if(d.fed>10 && d.fr===0 && d.firstFed && t-d.firstFed>2500){
+        // 喂了十几帧一帧不吐：解码器没起来（参数集/格式不对）
+        if(!d.dead){ d.dead=1; recover('no-output:'+d.fed); }
+      }else if(d.fr>0 && d.lastOut && t-d.lastOut>1800 && d.lastFed && t-d.lastFed<1200){
+        // 已经出过画、还在喂、却 1.8 秒没有新帧：解码器哑了
+        if(!d.dead){ d.dead=1; recover('stalled:'+d.fr); }
+      }else if(d.needKey && t-lastKeyAsk>2500){
+        // 等关键帧不是故障（对端 IDR 可能十几秒一个），补一份请求就好
+        askKey(true);
+      }
+    }
+  }else if(sink && sink.kind==='mse'){
+    var m=sink;
+    // **播放进度必须在这里采**：`drainMse` 只在队列排空时才会更新它，
+    // 而真实流里帧一直进来、队列几乎不空 —— 那样 fr/lastOut 永远不动，
+    // 一次误判就会把正常的缓冲播放反复重启（桩里已经复现过）。
+    updateLiveEdge(m);
+    // 只有「还在收帧、却一直不出新画面」才算卡死；上游本来没帧不算
+    if(m.buffer && m.fr>0 && m.lastOut && m.lastFed
+       && t-m.lastOut>3000 && t-m.lastFed<1500){
+      if(!m.dead){ m.dead=1; recover('mse:stalled'); }
+    }
+  }
+
+  if(t-lastStat>2000){ lastStat=t; statLine(); }
+}
+
+function statLine(){
+  var s=sink;
+  var dec=s?s.kind:'none';
+  var fr=s&&s.fr?s.fr:0, fed=s&&s.fed?s.fed:0, err=s&&s.err?s.err:0;
+  var q=0;
+  if(s && s.kind==='wc' && s.dec && s.dec.decodeQueueSize!=null) q=s.dec.decodeQueueSize;
+  var dlast=(s && s.lastOut) ? ((now()-s.lastOut)/1000).toFixed(1) : '-';
+  var kf=(s && s.needKey) ? 1 : 0;
+  var fmt=(s && s.fmt) ? s.fmt : '-';
+  var buf='none';
+  if(s && s.kind==='mse' && vv.buffered && vv.buffered.length){
+    buf=vv.buffered.start(0).toFixed(2)+'-'+vv.buffered.end(vv.buffered.length-1).toFixed(2);
+  }
+  send('P dec='+dec+' fr='+fr+' fed='+fed+' err='+err+' rst='+restarts
+      +' q='+q+' kf='+kf+' fmt='+fmt+' dlast='+dlast+' shown='+shown
+      +' buf='+buf+' fps='+fpsVal);
+}
+
+// ---------------------------------------------------------------- 全屏
+function fsElement(){
+  return document.fullscreenElement || document.webkitFullscreenElement
+      || document.webkitCurrentFullScreenElement || document.msFullscreenElement;
+}
+function fsRequest(el){
+  var fn=el.requestFullscreen||el.webkitRequestFullscreen
+      || el.webkitRequestFullScreen||el.msRequestFullscreen;
+  if(fn){ try{ fn.call(el); }catch(e){} }
+}
+function fsExit(){
+  var fn=document.exitFullscreen||document.webkitExitFullscreen
+      || document.msExitFullscreen;
+  if(fn){ try{ fn.call(document); }catch(e){} }
+}
+function fsToggle(e){
+  if(e && e.preventDefault) e.preventDefault();
+  if(e && e.stopPropagation) e.stopPropagation();
+  if(fsElement()) fsExit(); else fsRequest(document.documentElement);
+  fsWake();
+}
+function fsLabel(){
+  fsBtn.textContent=fsElement()?'退出':'全屏';
+}
+function fsAuto(){
+  if(!autoFs || fsElement()) return;
+  fsRequest(document.documentElement);
+}
+function fsWake(){
+  fsBtn.className='on';
+  gear.className='on';
+  if(fsIdle) clearTimeout(fsIdle);
+  fsIdle=later(function(){
+    fsBtn.className='';
+    gear.className='';
+  },3000);
+}
+function fsStop(e){ if(e && e.stopPropagation) e.stopPropagation(); fsWake(); }
+
+// ---------------------------------------------------------------- 比例提示
+var noAspectTip=0, aspViewKey='';
+try{ if(localStorage.getItem('cmNoAspectTip')==='1') noAspectTip=1; }catch(e){}
+
+function sendViewport(){
+  var dpr=window.devicePixelRatio||1;
+  var w=Math.round((window.innerWidth||0)*dpr), h=Math.round((window.innerHeight||0)*dpr);
+  if(w>0 && h>0) send('VW '+w+' '+h+' '+(fsElement()?1:0));
+}
+function hideAspect(){ if(aspEl) aspEl.style.display='none'; }
+function checkAspect(){
+  if(noAspectTip || !shown || !fsElement()){ hideAspect(); return; }
+  var f=frameSize(), pw=f[0], ph=f[1];
+  var dpr=window.devicePixelRatio||1;
+  var bw=(window.innerWidth||0)*dpr, bh=(window.innerHeight||0)*dpr;
+  if(!pw || !ph || !bw || !bh){ hideAspect(); return; }
+  var pr=pw/ph, br=bw/bh;
+  var diff=Math.abs(pr-br)/Math.max(pr,br);
+  if(diff<0.05){ hideAspect(); return; }
+  var key=Math.round(bw)+'x'+Math.round(bh)+'/'+pw+'x'+ph;
+  if(key===aspViewKey){ return; }
+  aspViewKey=key;
+  aspText.innerHTML='画面 '+pw+'×'+ph+'（'+pr.toFixed(2)+':1）与浏览器 '
+      +Math.round(bw)+'×'+Math.round(bh)+'（'+br.toFixed(2)+':1）比例不同'
+      +((pr>1)!==(br>1) ? '，方向也相反 —— 可以在车机「屏幕方向」里改' : '')
+      +'。改分辨率要和车机重新握手，下一次连接生效。';
+  aspEl.style.display='block';
+}
+function sendSizeMode(scaled){ send('SZ '+(scaled?'0':'1')); }
+function aspPick(scaled){
+  sendSizeMode(scaled);
+  hideAspect();
+  tipShow('已选择'+(scaled?'缩放分辨率':'屏幕分辨率')+'，重连后生效');
+  later(function(){ if(shown) tip.style.display='none'; },2500);
+}
+function aspIgnore(){ hideAspect(); }
+function aspNever(){
+  noAspectTip=1;
+  try{ localStorage.setItem('cmNoAspectTip','1'); }catch(e){}
+  hideAspect();
+}
+function onViewportChanged(){
+  sendViewport();
+  aspViewKey='';
+  if(shown) later(checkAspect,200);
+}
+
+// ---------------------------------------------------------------- 遮罩 / 齿轮
+function tapStart(e){
+  if(e && e.preventDefault) e.preventDefault();
+  tapEl.style.display='none';
+  unlockAudio();
+  if(autoFs && !fsElement()) fsRequest(document.documentElement);
+}
+
+function cfgPaint(){
+  if(cfgCodec){
+    cfgCodec.textContent = sink ? (sink.kind==='wc'?'H.264 · WebCodecs':'H.264 · 缓冲播放')
+                               : '等待参数集';
+  }
+  if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
+}
+
+bindTouch();
+fsBtn.addEventListener('click',fsToggle,false);
+fsBtn.addEventListener('pointerdown',fsStop,false);
+fsBtn.addEventListener('mousemove',fsWake,false);
+
+gear.addEventListener('click',function(e){
+  if(e && e.preventDefault) e.preventDefault();
+  if(e && e.stopPropagation) e.stopPropagation();
+  cfgBox.style.display = (cfgBox.style.display==='block') ? 'none' : 'block';
+  cfgPaint();
+  fsWake();
+},false);
+cfgBox.addEventListener('click',function(e){ if(e && e.stopPropagation) e.stopPropagation(); },false);
+cfgFs.addEventListener('click',function(e){
+  if(e && e.preventDefault) e.preventDefault();
+  autoFs = autoFs?0:1;
+  cfgPaint();
+},false);
+
+aspScale.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspPick(1); },false);
+aspScreen.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspPick(0); },false);
+aspIg.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspIgnore(); },false);
+aspNo.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspNever(); },false);
+aspEl.addEventListener('click',function(e){ if(e && e.stopPropagation) e.stopPropagation(); },false);
+
+tapEl.addEventListener('click',tapStart,false);
+
+document.addEventListener('fullscreenchange',function(){
+  fsLabel(); sendViewport(); if(shown) later(checkAspect,300);
+},false);
+document.addEventListener('webkitfullscreenchange',function(){
+  fsLabel(); sendViewport(); if(shown) later(checkAspect,300);
+},false);
+window.addEventListener('resize',onViewportChanged,false);
+window.addEventListener('orientationchange',onViewportChanged,false);
+window.addEventListener('pagehide',function(){
+  stopSink();
+  if(anode){ try{ anode.port.postMessage({reset:true}); }catch(e){} }
+},false);
+
+cfgPaint();
+fsLabel();
+connect();
+setInterval(tick,500);
+})();
+</script>
+</body></html>
+""".trimIndent()
+}
