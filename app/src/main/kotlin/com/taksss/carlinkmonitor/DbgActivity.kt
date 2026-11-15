@@ -536,6 +536,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 资源遥测（内存/线程/fd）与 TTS 诊断的节流时间戳。 */
     private var lastResourceAt = 0L
 
+    /** 上一次视频计数的字节数与时刻（算对端码率用）。 */
+    private var lastVideoBytes = 0L
+    private var lastVideoBytesAt = 0L
+
     /** 上一次打解码计数的时间（见 [logVideoCounters]）。 */
     private var lastVideoStatAt = 0L
     private var lastTtsRaw = 0L
@@ -731,6 +735,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         })
 
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
+        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
+        avc?.sinkWantsParams = prefs?.browserMode() != true
+        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
+        avc?.sinkWantsParams = prefs?.browserMode() != true
 
         Crash.stage(this, "DbgActivity.onCreate: ui")
         buildUi()
@@ -4226,11 +4234,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着），
             // 音频也回到「进声卡」那条路
             audio?.tapOnly = false
+            avc?.sinkWantsParams = true
             syncLocalAudioMute()
             return
         }
         // 浏览器模式：音频改由网络侧直送（不走声卡），退出时恢复
         audio?.tapOnly = prefs?.localAudio() != true
+        // 浏览器那条路不要 AU 自带的 SPS/PPS（见 AvcStream.sinkWantsParams）
+        avc?.sinkWantsParams = false
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -5838,6 +5849,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         decoder?.resetSession()
         m3?.resetSession()
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
+        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
+        avc?.sinkWantsParams = prefs?.browserMode() != true
+        // 浏览器那条路不需要在样本里夹 SPS/PPS（参数集在 avcC 里）
+        avc?.sinkWantsParams = prefs?.browserMode() != true
         chunkSeen = 0
         saidFirstChunk = false
         saidPcm = false
@@ -7276,10 +7291,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val bw = web
         if (browserPass() && bw != null) {
             val v = bw.videoStats()
+            // 对端实际给过来的码率：画面动得快时如果这个数被顶在某个上限，
+            // 说明对端在按固定码率压（画面糊/花是编码端的选择，不是我们的链路）
+            val secs = if (lastVideoBytesAt > 0) (now - lastVideoBytesAt) / 1000.0 else 0.0
+            val kbps = if (secs > 0.5)
+                Math.round((v[7] - lastVideoBytes) * 8 / 1000.0 / secs).toLong() else 0L
+            lastVideoBytes = v[7]
+            lastVideoBytesAt = now
             AppLog.i("WEB", "VIDEO forward: seen " + v[0] + " | sent " + v[1]
                     + " | nobody " + v[2] + " | queue-dropped " + v[3]
                     + " | key frames " + v[4] + " | config " + v[5]
-                    + " | max AU " + v[6] + "B")
+                    + " | max AU " + v[6] + "B | " + kbps + "kbps")
             return
         }
         val d = decoder

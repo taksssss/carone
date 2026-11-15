@@ -247,6 +247,7 @@ class WebBridge(
             return
         }
         videoSeen++
+        videoBytesSeen += au.size.toLong()
         if (au.size > videoMaxAu) {
             videoMaxAu = au.size
         }
@@ -275,7 +276,7 @@ class WebBridge(
      */
     fun videoStats(): LongArray =
         longArrayOf(videoSeen, videoSent, videoNoClient, droppedVideo, videoKey, videoCfgSent,
-                videoMaxAu.toLong())
+                videoMaxAu.toLong(), videoBytesSeen)
 
     /**
      * 让页面把音频环形缓冲清掉，从下一个数据块重新锁相。
@@ -1031,6 +1032,10 @@ class WebBridge(
      */
     @Volatile
     private var videoMaxAu = 0
+
+    /** 累计收到的 AU 字节（用来算对端给我们的实际码率）。 */
+    @Volatile
+    private var videoBytesSeen = 0L
 
     /**
      * 最近一次的「视频参数集 + 尺寸」帧（带类型字节的那个 ByteArray）。

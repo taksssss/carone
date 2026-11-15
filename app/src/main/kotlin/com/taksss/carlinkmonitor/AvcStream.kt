@@ -88,6 +88,16 @@ class AvcStream(private val sink: Sink?) {
     private var leadNoted = 0
     private var splitNoted = 0
 
+    /**
+     * 送给下游的 AU 要不要自带 SPS/PPS。
+     *
+     * 本地 MediaCodec 必须带（喂裸 type 5 它一帧都不吐，见 [emitOne] 里那段）；
+     * 浏览器那条路**不能带** —— 参数集在 init segment 的 avcC 里，样本里再来一份
+     * 等于让解码器每个 IDR 重新解析一次参数集。
+     */
+    @Volatile
+    var sinkWantsParams = true
+
     fun units(): Long = units
 
     fun bytes(): Long = bytes
@@ -345,8 +355,15 @@ class AvcStream(private val sink: Sink?) {
             //
             // 所以补在这里：拼帧层是两条通路唯一的共同上游，补一次，下游全是自洽的 AU。
             // 重复一个合法的 SPS/PPS 只多二十几个字节，每个 IDR 才补一次。
-            norm = prependParams(norm, sps, pps) ?: norm
-            rememberKey(norm)
+            val withParams = prependParams(norm, sps, pps) ?: norm
+            rememberKey(withParams)
+            // **送给页面的那份不带参数集**（见 [sinkWantsParams]）：
+            // 浏览器那边参数集已经在 init segment 的 avcC 里了，样本里再夹一份
+            // SPS/PPS 会让解码器在每个 IDR 上重新解析一遍参数集 —— 有的实现会顺手
+            // 重建解码器，画面就是「每隔几秒闪一下/花一块」。
+            if (sinkWantsParams) {
+                norm = withParams
+            }
         }
         if (awaitKey) {
             if (!key) {
