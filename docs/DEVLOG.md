@@ -16472,3 +16472,72 @@ P dec=wc ready=0 ap=0 stall=0 ... vw=1920 ... buf=none wcfr=2410 wcerr=0 wcdrop=
 2. 用它打开 → 证书提示点「高级 → 继续前往」→ 页面右上角 ⚙ 里「编码格式」那行
    会显示 `H.264 · WebCodecs`。
 3. 日志里 `P dec=wc … wcfr=… wcerr=… wcdrop=…`。
+
+## 第 170 章 169 那条路真机连不上：WebSocket 写死了 `ws://`
+
+出包 183 后回头核产物，dex 里 `VideoDecoder` / `dec=wc` / `isSecureContext` 都在，
+版本号和签名也对，**但页面里有一行把整条 HTTPS 路掐死了**：
+
+```js
+try{ ws=new WebSocket('ws://'+location.host+'/ws'); }
+```
+
+从 `https://<ip>:8100` 打开时，两个彼此独立的理由都让它必失败：
+
+1. Chromium 把 https 页面里的 `ws://` 当**混合内容**，连接根本发不出去；
+2. 就算发出去，`+1` 那个端口挂的是 `SSLServerSocket`，明文握手过去直接被掐断。
+
+结果：页面能打开、遮罩能点，但永远在「连不上车机，正在重试…」里转圈，
+一帧数据都收不到 —— 169 章写的真机判据一条都读不到。上一轮的页面桩没抓到，
+因为 `FakeWS` 只记录 url、不断言 scheme，`location.protocol` 甚至没造。
+
+### 170.1 修法
+
+```js
+function wsScheme(){ return location.protocol==='https:' ? 'wss://' : 'ws://'; }
+ws=new WebSocket(wsScheme()+location.host+'/ws');
+```
+
+两条监听跑的是**同一套协议**（同一个 PAGE、同一个 `/ws` 升级处理），所以只换
+scheme，host / 端口都不动。从 https 打开时 `wss://<ip>:8100/ws` 走的还是那条
+TLS 监听，证书例外与主页面同 host 同端口，天然一致。
+
+顺带三处加固：
+
+- `wcSupported()` **不再拿 `isSecureContext` 当闸门**，只认 `VideoDecoder` 有没有挂在
+  window 上。自签证书被「高级 → 继续前往」放行之后，各家 Chromium 对
+  `isSecureContext` 的判定并不一致；真不支持时 `isConfigSupported` 会失败并退回 MSE，
+  不会因为多放行一步而白屏。
+- 自检行加 `sec=` / `ws=`，现场一眼看出「浏览器给没给安全上下文、WebSocket 走的哪种」。
+- `wss` 连续断 3 次给一句能照做的话（先回证书页点继续、或改用 http 地址），
+  不再只写「正在重试」。
+
+### 170.2 证书那头也核了一遍
+
+`Https.kt` 里两份 base64 展开成 DER：X.509 与 PKCS#8 私钥的 modulus 一致
+（MD5 `e996eff0…`），有效期 2026-11-15 → 2036-11-12，`CN=CarLinkMonitor`，
+SAN 只有 `127.0.0.1` / `localhost`。用局域网 IP 访问会**同时**报「证书不受信任」
+和「名称不匹配」，两者都能在警告页点「高级 → 继续前往」放行；这是静态证书
+没法预知每台车机 IP 的必然代价。没做运行时签证书 —— Android 上要自己拼 X.509，
+比这一行麻烦得多，而且是另一个坑。
+
+### 170.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes** |
+| `build-test.sh` | **498 通过 / 0 失败** |
+| `.tmp/mse_test.js` | **26 / 0**（顺手修抽取边界：WebCodecs 那段插进 `toAvcc`..`onVideoFrame` 之间后，eval 会把 `document.getElementById` 一起执行） |
+| 页面桩（HTTP） | **20 / 0**（新增 ws URL 断言、`sec/ws` 自检断言） |
+| 页面桩（`SECURE=1`） | **21 / 0**（`wss://127.0.0.1:8100/ws`、`P dec=wc`、帧画到 canvas） |
+| TLS 数据 | 证书 / 私钥 modulus 匹配、未过期 |
+
+出包 184（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名仍是原来那把，可直接覆盖安装。
+
+真机判据（这次终于能读到了）：
+
+- 用 `https://<ip>:8100` 打开 → 自检行应是 `P dec=wc sec=? ws=wss … wcfr=…`；
+  `wcfr` 涨 = 真的在解码，画面干净就说明问题在 168 章那个手写 fMP4 容器。
+- `dec=mse` 且 `sec=0`：浏览器没给安全上下文（证书例外没被认），换台浏览器或把证书
+  导入信任；这一版不会白屏，会自动退回 MSE。
+- 一直「连不上车机」且 `ws=wss`：证书例外没覆盖到 WebSocket，按页面提示重进。

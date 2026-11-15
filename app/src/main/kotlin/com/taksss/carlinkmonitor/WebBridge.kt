@@ -1702,7 +1702,11 @@ class WebBridge(
 
   function wcSupported(){
     try{
-      return !!(window.isSecureContext && window.VideoDecoder && window.EncodedVideoChunk);
+      // **不拿 isSecureContext 当闸门**：自签证书被「高级 → 继续前往」放行之后，
+      // 各家 Chromium 对 isSecureContext 的判定并不一致，但 VideoDecoder 有没有挂到
+      // window 上是确定的（不安全上下文里浏览器压根不给这个构造器）。真正不支持时
+      // isConfigSupported 会失败，startWebCodecs 自己会退回 MSE，不会白屏。
+      return !!(window.VideoDecoder && window.EncodedVideoChunk);
     }catch(e){ return false; }
   }
 
@@ -1963,7 +1967,9 @@ class WebBridge(
       var dec=decMode||'none';
       var vwid=wc?((cvEl&&cvEl.width)||0):(vv.videoWidth||0);
       var wcinfo=wc?(' wcfr='+wc.fr+' wcerr='+wc.err+' wcdrop='+wc.dropped):'';
-      ws.send('P dec='+dec+' ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
+      ws.send('P dec='+dec+' sec='+(window.isSecureContext?1:0)
+        +' ws='+(location.protocol==='https:'?'wss':'ws')
+        +' ready='+(mse&&mse.ready?1:0)+' ap='+stat.ap+' stall='+stat.stall
         +' seek='+stat.seek+' quota='+stat.quota+' reset='+stat.reset
         +' q='+(mse?mse.queue.length:0)+' vw='+vwid
         +' t='+(vv.currentTime||0).toFixed(2)+' d='+tf+'/'+df+' buf='+r+wcinfo);
@@ -2052,13 +2058,18 @@ class WebBridge(
       try{ window.close(); }catch(ign){}
     }
   }
+  var wsFail=0;
+  function wsScheme(){ return location.protocol==='https:' ? 'wss://' : 'ws://'; }
   function openWs(){
     if(!window.WebSocket){
       tip.textContent='这个浏览器没有 WebSocket，用不了。';
       tip.style.display='block';
       return;
     }
-    try{ ws=new WebSocket('ws://'+location.host+'/ws'); }
+    // **scheme 必须跟着页面走**：从 https 打开时浏览器会把 ws:// 当混合内容直接掐掉，
+    // 而且 +1 那个端口只讲 TLS，明文 WS 握手过去必然失败。两条监听跑的是同一套
+    // 协议（同一个页面、同一个 /ws），所以只换 scheme，host/端口都不动。
+    try{ ws=new WebSocket(wsScheme()+location.host+'/ws'); }
     catch(e){
       ws=null;
       tip.textContent='连不上车机，正在重试…';
@@ -2072,7 +2083,7 @@ class WebBridge(
     // 握手带上**页面自己的构建戳**（编译时写死）。服务端拿它和 App 的构建戳比 ——
     // 不一致就说明这个标签页跑的是更新前那份脚本（覆盖安装不会让页面重载），
     // 回一条 GO 让它整页重来。靠「页面发不发 RTC/MJ」猜版本太脆，第 162 章栽过一次。
-    ws.onopen=function(){ started=1; ws.send('H2 ${Ver.STAMP}'); };
+    ws.onopen=function(){ started=1; wsFail=0; ws.send('H2 ${Ver.STAMP}'); };
     ws.onmessage=function(e){
       if(typeof e.data==='string'){ onText(e.data); return; }
       // 二进制帧第一个字节是类型：0 = PCM，1 = 视频参数集，2 = 视频帧
@@ -2084,6 +2095,13 @@ class WebBridge(
     };
     ws.onclose=function(){
       ws=null;
+      wsFail++;
+      // wss 连不上多半不是网络问题，而是证书例外没覆盖到 WebSocket：
+      // 光写「正在重试」用户会一直等。给一句能照做的话。
+      if(location.protocol==='https:' && wsFail>=3){
+        tip.textContent='wss 连不上车机。\n先回到证书提示页点「高级 → 继续前往」，再刷新本页；\n或者改用首页的 http 地址（走 MSE）。';
+        tip.style.display='block';
+      }
       dropAudio();
       // 链路断了画面也断了：清掉缓冲，重连后从头再来
       stopMse();
