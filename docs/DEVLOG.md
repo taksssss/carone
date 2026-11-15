@@ -16870,3 +16870,109 @@ WebCodecs。
 
 真机判据：重载 / 刷新 / 切后台回来之后，`P dec=wc ... wcfr` 应在 **1 秒内**重新涨、
 `wcr=0`、不出现 `dec=none` 和 `W ` 行；`W ` 若还在，现在会写出 `fmt=avcc`。
+
+---
+
+## 第 174 章 依旧花屏：解码器悄悄废掉之后，没人重建它
+
+### 174.1 现场
+
+装的是 189（构建戳 `2026-11-15 23:45`），用户只回了三个字「依旧花屏」。
+日志包覆盖 23:49:44~23:51:15，这一轮和前面几轮**完全不一样**：
+
+```
+23:50:09.762  Replayed 59 cached frames (a full GOP from the last IDR)
+23:50:11.775  P dec=wc ... wcfr=97  wcfed=99  wcerr=0 wcdrop=0 wcr=0
+23:50:13.727  P dec=wc ... wcfr=97  wcfed=101 wcerr=1 wcdrop=0 wcr=0
+23:50:15.748  P dec=wc ... wcfr=97  wcfed=101 wcerr=1 ...      ← 一直不涨
+...（每 2 秒一行，全是 97 / 101）
+23:50:33.723  P dec=wc ... wcfr=97  wcfed=101 wcerr=1 ...      ← 整整 20 秒
+23:50:34.858  The browser that was playing disconnected
+23:50:35.004  Replayed 52 cached frames ...
+23:50:36.970  P dec=wc ... wcfr=77  wcfed=78  wcerr=0 wcr=0
+23:51:14.971  P dec=wc ... wcfr=1431 wcfed=1449 wcerr=0 wcdrop=0 wcr=0
+```
+
+- **WebCodecs 全程都没退**：`dec=wc`、`wcr=0`、没有一行 `W `，更没有 `dec=none`；
+  `reset=0`、`q=0`、`buf=none`，MSE 那条路一次都没启动。
+- **服务端一帧没丢**：`VIDEO forward: seen 2558 | sent 1896 | nobody 662 |
+  queue-dropped 0 | key frames 32 | max AU 145324B | 3168kbps`，没有 `VRESET`。
+- 也就是说：**不是容器、不是丢帧、不是等 IDR、不是参数集**（169~173 章那几个
+  根因这次全都不成立）。真机上 20 秒里服务端送了 827 帧、14 个 IDR，页面
+  `wcfed` 却连一帧都没再喂进去。
+
+### 174.2 根因：`error` 之后解码器已经不能再用，但我们只让它「等下一个 IDR」
+
+`wcCallbacks.error` 从 169 章起就是一句 `my.needKey=1` —— 当初的理由是
+「解码器报错 = 这一串参考链断了，等下一个关键帧重新起步，不重建」。
+这在**参考链断**的时候成立，在**解码器实例本身废了**的时候不成立：
+
+Chromium 的 `VideoDecoder` 进入 `error` 回调之后会变成不可 `decode()` 的状态，
+之后每次 `decode()` 都抛 `InvalidStateError`。而 `wcPush` 的 `catch` 也只是
+`needKey=1`。于是形成闭环：
+
+```
+error → needKey=1 → 收到 IDR → 清 needKey → decode() 抛 → catch 再置 needKey=1
+     → 下一个 IDR …… wcfed 永远不涨，wcfr 停在 97
+```
+
+`reportStat` 那个「喂过帧却一帧不吐」的判死条件写着 **`wc.fr===0`**。本次
+已经出画 97 帧，`fr>0`，看门狗一次都没触发 —— 页面就一直挂在最后一张
+（可能是损坏的）画面上。用户看到的「花屏」实际上是**解码器悄悄废掉之后
+画布停住的残影/撕裂**，直到 23:50:34 那条 WS 断开、重连回放才恢复；
+恢复之后 `wcfr` 一路涨到 1431、`wcerr=0`，也印证了解码器和源数据本身是好的。
+
+次因：`cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true})`。
+低延迟 2D canvas 会直接把内容交给合成器，与硬件 `VideoFrame` 的
+`drawImage` + 立即 `frame.close()` 组合时，Chromium 上会出现块状残影/撕裂，
+而且解码器一声不响 —— 与「画面花但 `wcerr=0`」正好对上。
+
+### 174.3 改了什么
+
+**页面（`WebBridge.PAGE`）**
+- `error` 回调不再只置 `needKey`：把 `e.message` 用 `W decoder_error:...`
+  回传车机日志，然后**直接 `wcFail()` 重建**（带 `dead` 标记防重入）。
+- `wcPush` 的 `catch` 里连续 3 次 `decode()` 抛异常也触发重建；`toAvcc`
+  连续 3 次找不到起始码同样上报。整个函数改用局部 `my`：重建可能在
+  `error` 回调里同步发生，那时全局 `wc` 已是 null，再写 `wc.xxx` 只会
+  抛一个更深的 `TypeError`。
+- `reportStat` 补「**已经出过画却停滞**」判据：`fr>0` 且 `lastFr` 超过 8 秒
+  没更新、同时 `lastFed` 在最近 3 秒内还在涨 → `W stalled_after_N_frames`
+  并重建。两个附加条件把 172 章「等 IDR 是正常状态」（`fr=0`、`lastFed` 不涨）
+  完整排除，不会重蹈覆辙。
+- `wcFail()` 重建成功后发 **`RQ`**；服务端在 `gopLock` 内把缓存的那段完整
+  GOP 再补发一遍，首帧就是 IDR。重建不必白等 1~4 秒的下一个关键帧，
+  和 172 章握手补发是同一套机制。
+- 第一帧出画时把全局 `wcRetry` 清零：以前它是累加的，长会话里只要累计
+  三次抖动，之后任何一次重建都会直接退到花屏的 MSE。
+- 去掉 `desynchronized:true`；拿不到 2D 上下文时不再吞异常，而是回报
+  `W no_2d_context`（旧代码 `fr` 照涨、画面不动，连停滞看门狗都会被骗过）。
+- 自检行新增 `fmt=avcc/annexb` 与 `wclast=<距上次出画秒数>`，现场能一眼
+  分辨「在等 IDR」和「卡死了」。
+
+**服务端（`WebBridge.onText`）**
+- 新增 `RQ` 分支：只对正在播放的那一路、且 `gopOpen` 时取样并
+  `enqueueReplay()`，日志写 `Replayed N cached frames for a decoder restart`。
+  取样与 `pushVideo` 共用 `gopLock`，实时帧不会插到回放前面。
+
+### 174.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **147 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩八种场景 | **22 / 23 / 14 / 14 / 17 / 24 / 18 / 18 项，0 失败** |
+| 新增 `DECODER_ERROR=1` | 报错 → `W decoder_error:...` → `RQ` → 第二个解码器实例出画、预算清零 |
+| 新增 `STALL=1` | 出画后不吐帧 → `W stalled_after_3_frames` → `RQ` → 重新出画 |
+| 反向验证 ① | 注入旧 `error` 处理 + 去掉停滞判据 → `DECODER_ERROR` 报 `wcfr=3 wcfed=3 wcerr=1 wcr=0`，与现场一字不差 |
+| 反向验证 ② | 同一次注入下 `STALL` 报 `wcfr=3 wcfed=25 wclast=11.5`、`instances=1`，永久卡死 |
+
+出包 190（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+
+真机判据：看 `P ... wclast=` 应该一直是小数值（画面在动）；万一解码器再出问题，
+车机日志会出现 `W decoder_error:...` / `W stalled_after_...` 紧接着
+`Replayed N cached frames for a decoder restart`，然后 `wcfr` 重新涨、
+`wcr=0`（出画后预算清零）。**这一行 `W ` 的内容就是下一轮要找的根**：
+如果报的是解码器错误，说明某一帧 AU 数据有问题；如果一直没 `W ` 却还是花，
+问题就在渲染层，把 `P ... fmt=` 那几行发我。

@@ -907,6 +907,27 @@ class WebBridge(
                 s.startsWith("W ") -> {
                     AppLog.w("WEB", "Page video decoder: " + s.substring(2).take(80))
                 }
+                // 页面重建解码器后要一份完整 GOP。重建时 needKey=1，本来得白等
+                // 下一个 IDR（1~4 秒）；缓存那段的首帧就是 IDR，补发过去立刻起步。
+                // 取样必须在 gopLock 内做：pushVideo 也是「缓存 + 入队」同锁，
+                // 否则实时帧会插到回放前面，参考链就断了。
+                s == "RQ" -> {
+                    var n = 0
+                    synchronized(gopLock) {
+                        if (videoClient === this && gopOpen) {
+                            val cached = gopFrames.toList()
+                            if (cached.isNotEmpty()) {
+                                enqueueReplay(cached)
+                                n = cached.size
+                            }
+                        }
+                    }
+                    AppLog.i("WEB", if (n > 0) {
+                        "Replayed " + n + " cached frames for a decoder restart"
+                    } else {
+                        "No complete GOP cached for the decoder restart - waiting for the next IDR"
+                    })
+                }
                 // 页面尺寸：`VW <w> <h> <full>`，w/h 是**物理像素**（页面乘过 dpr）。
                 // full=1 表示全屏时测的 —— 只有这一份会被当成「车机屏幕有多大」。
                 s.startsWith("VW ") -> {
@@ -1833,7 +1854,13 @@ class WebBridge(
     if(wcRetry++ < 2){
       tip.textContent='画面正在恢复，请稍等…';
       tip.style.display='block';
-      setTimeout(function(){ if(!wc && vcfg) startWebCodecs(); },600);
+      setTimeout(function(){
+        if(wc || !vcfg || !startWebCodecs()) return;
+        // 重建出来的解码器 needKey=1，本来要白等下一个 IDR（1~4 秒）。
+        // 让服务端把缓存的那段完整 GOP 再发一遍，首帧就是 IDR —— 立刻起步，
+        // 和页面第一次握手时的补发是同一套机制（172 章）。
+        try{ if(ws && ws.readyState===1) ws.send('RQ'); }catch(e){}
+      },600);
     }else{
       // 两次都不行就别耗着：MSE 在这条 HTTPS 页面上照样能用，至少能出画
       startMse();
@@ -1849,10 +1876,24 @@ class WebBridge(
           cvEl.width=w; cvEl.height=h;
           cctx=null;
         }
-        if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false, desynchronized:true}); }
+        // **不要开低延迟画布选项**：它会把 2D canvas 直接交给合成器，硬件
+        // VideoFrame 的 drawImage 拷贝还在 GPU 队列里就把 frame 归还了解码器 ——
+        // 画面上就是一块块的残影/撕裂，而且解码器一声不响。
+        if(!cctx){ cctx=cvEl.getContext('2d',{alpha:false}); }
+        if(!cctx){
+          // 拿不到 2D 上下文时旧代码把 drawImage 的异常吞掉，fr 照涨、画面却在原地 ——
+          // 连「画面停滞」看门狗都会被骗过去。至少让车机日志看到原因。
+          try{ frame.close(); }catch(e){}
+          if(wc===my && !my.dead){ my.dead=1; wcFail('no 2d context'); }
+          return;
+        }
         try{ cctx.drawImage(frame,0,0); }catch(e){}
         try{ frame.close(); }catch(e){}
         my.fr++; wcFr++;
+        my.lastFr=Date.now();
+        // 真的出过画就把重建预算还回来：wcRetry 是全局累加的，不清零的话
+        // 一次长会话里只要重建三次，之后任何一次抖动都会直接退到花屏的 MSE。
+        if(my.fr===1) wcRetry=0;
         if(!vShown){
           vShown=1;
           cvEl.style.display='block';
@@ -1863,9 +1904,17 @@ class WebBridge(
       },
       error:function(e){
         my.err++; wcErr++;
-        // 解码器报错 = 这一串参考链断了。等下一个关键帧重新起步（不重建解码器）
-        my.needKey=1;
+        // **报错就必须重建，不能只置 needKey**。Chromium 的 VideoDecoder 进 error
+        // 回调之后会变成不可 decode 的状态：此后每次 decode() 都抛，wcPush 的 catch
+        // 又只把 needKey 置回 1 —— 每来一个 IDR 失败一次，wcfed/wcfr 永远停在原地。
+        // 174 章现场：wcerr=1 之后 20 秒 wcfed=101、wcfr=97 一动不动，而服务端
+        // 同期送了 827 帧、14 个关键帧。看门狗又因为条件是 fr===0（本次 fr=97）
+        // 完全没救它。这里一次重建 + 让服务端补发 GOP，比等下一个 IDR 快得多。
         console.log('webcodecs error', e && e.message);
+        if(wc===my && !my.dead){
+          my.dead=1;
+          wcFail('decoder error: '+(e && e.message ? e.message : 'unknown'));
+        }
       }
     };
   }
@@ -1875,7 +1924,7 @@ class WebBridge(
     // fed / firstFed 是「到底喂进去过没有」的判据。等 IDR 那些秒里 fed=0 是**正常**的，
     // 不能拿它当解码器死了（172 章那个 5 秒兜底就是这么把 WebCodecs 反复杀掉的）。
     var my={dec:null, needKey:1, err:0, fr:0, fed:0, firstFed:0, dropped:0, over:0,
-            born:Date.now(), avcc:1};
+            born:Date.now(), avcc:1, lastFr:0, lastFed:0, decodeFail:0, badAu:0, dead:0};
     wc=my;
     decMode='wc';
     wcSince=Date.now();
@@ -1913,13 +1962,14 @@ class WebBridge(
   }
 
   function wcPush(key, b){
-    // **先看解码器建好没有**：还没建好就什么都别记 —— 否则这里把 needKey 清了，
-    // 等解码器真的建好时第一帧就是 P 图，参考链从一张没有参考的图开始。
-    var dec=wc.dec;
+    // **全程用局部的 my**：重建（wcFail）可能在 decode 的 error 回调里同步发生，
+    // 那时全局 wc 已经是 null 了，再写 wc.xxx 只会抛 TypeError 把这一帧吞得更深。
+    var my=wc;
+    var dec=my && my.dec;
     if(!dec) return;
-    if(wc.needKey){
+    if(my.needKey){
       if(!key) return;                 // 参考链没接上之前，P 图一律不喂
-      wc.needKey=0;
+      my.needKey=0;
     }
     // 解码器实在跟不上（排队快到一秒）才丢整串等 IDR。
     // **这里和 MSE 不一样**：WebCodecs 没有我们手写的时间轴，队列堆积只是延迟，
@@ -1928,16 +1978,16 @@ class WebBridge(
     // 握手时服务端会补发整段 GOP（172 章），几百帧一次性到货，解码队列瞬间堆高是
     // **预期**的，不是「解码器跟不上」。建好解码器后的 2.5 秒里放宽阈值，否则
     // 回放会被自己的丢帧保护打断，页面又要白等下一个 IDR。之后恢复 24 帧的正常保护。
-    var qLimit=(Date.now()-wc.born<2500) ? 400 : 24;
+    var qLimit=(Date.now()-my.born<2500) ? 400 : 24;
     if(dec.decodeQueueSize>qLimit){
-      if(++wc.over>=2){
-        wc.over=0;
-        wc.dropped++;
-        wc.needKey=1;
+      if(++my.over>=2){
+        my.over=0;
+        my.dropped++;
+        my.needKey=1;
         return;
       }
     }else{
-      wc.over=0;
+      my.over=0;
     }
     var now=Date.now();
     if(now<=wcTs) now=wcTs+1;
@@ -1946,9 +1996,16 @@ class WebBridge(
     try{
       // description 那条路用默认 avc 格式（4 字节长度前缀），Annex-B 得转一次；
       // 降级路（annexb）原样喂。toAvcc 和 MSE 用的是同一个函数，26 项字节测试钉着。
-      if(wc.avcc){
+      if(my.avcc){
         var av=toAvcc(payload);
-        if(!av){ wc.needKey=1; return; }
+        if(!av){
+          my.needKey=1;
+          // 连着三帧连起始码都找不到 = 送来的字节根本不是 Annex-B，等 IDR 也等不来
+          if(++my.badAu>=3 && !my.dead && wc===my){
+            my.dead=1; wcFail('bad AU: no start code');
+          }
+          return;
+        }
         payload=av;
       }
       dec.decode(new EncodedVideoChunk({
@@ -1956,10 +2013,18 @@ class WebBridge(
         timestamp: now*1000,
         data: payload
       }));
-      wc.fed++;
-      if(!wc.firstFed) wc.firstFed=Date.now();
+      my.fed++;
+      my.lastFed=Date.now();
+      my.decodeFail=0; my.badAu=0;
+      if(!my.firstFed) my.firstFed=Date.now();
     }catch(e){
-      wc.needKey=1;
+      my.needKey=1;
+      // decode() 连续抛 = 解码器已经不可恢复（error 回调之后就是这个状态）。
+      // 只置 needKey 会让它每个 IDR 都失败一次，页面永远卡在最后一帧。
+      if(++my.decodeFail>=3 && !my.dead && wc===my){
+        my.dead=1;
+        wcFail('decode threw: '+(e && e.message ? e.message : 'unknown'));
+      }
     }
   }
 
@@ -2130,6 +2195,16 @@ class WebBridge(
     if(wc && wc.fed>8 && wc.fr===0 && wc.firstFed && Date.now()-wc.firstFed>3000){
       wcFail('no output after '+wc.fed+' chunks (fmt='+(wc.avcc?'avcc':'annexb')+')');
     }
+    // **已经出过画，却 8 秒不再吐帧，而且这期间还在不停喂帧** = 解码器/渲染卡死了。
+    // 这条专门补 174 章的漏洞：上面那个判死条件写着 fr===0，可现场 fr=97，
+    // 解码器报错后 wcfed/wcfr 停在 101/97 整整 20 秒，看门狗一次都没触发。
+    // fr>0 排除「刚建好还等 IDR」，lastFed 在涨排除「上游本来就没帧」，两者合起来
+    // 不会把 172 章那个「等 IDR 是正常状态」误判成故障。
+    if(wc && wc.fr>0 && wc.lastFr && wc.lastFed && !wc.dead
+       && Date.now()-wc.lastFr>8000 && Date.now()-wc.lastFed<3000){
+      wc.dead=1;
+      wcFail('stalled after '+wc.fr+' frames');
+    }
     if(!ws || ws.readyState!==1) return;
     var b=vv.buffered, r='none';
     if(b && b.length){ r=b.start(0).toFixed(2)+'-'+b.end(b.length-1).toFixed(2)+'/'+b.length; }
@@ -2144,7 +2219,9 @@ class WebBridge(
     try{
       var dec=decMode||'none';
       var vwid=wc?((cvEl&&cvEl.width)||0):(vv.videoWidth||0);
-      var wcinfo=wc?(' wcfr='+wc.fr+' wcfed='+wc.fed+' wcerr='+wc.err+' wcdrop='+wc.dropped+' wcr='+wcRetry)
+      var wcinfo=wc?(' wcfr='+wc.fr+' wcfed='+wc.fed+' wcerr='+wc.err+' wcdrop='+wc.dropped
+                     +' wcr='+wcRetry+' fmt='+(wc.avcc?'avcc':'annexb')
+                     +' wclast='+(wc.lastFr?((Date.now()-wc.lastFr)/1000).toFixed(1):'-'))
                    :(' wcr='+wcRetry);
       ws.send('P dec='+dec+' sec='+(window.isSecureContext?1:0)
         +' ws='+(location.protocol==='https:'?'wss':'ws')
