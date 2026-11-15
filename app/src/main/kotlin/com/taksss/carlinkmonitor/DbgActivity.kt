@@ -735,10 +735,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         })
 
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
-        // 浏览器那条路：样本里不夹 SPS/PPS（avcC 里已有），也不送 B 图
-        // （PTS=DTS 时 B 图会按解码顺序显示 —— 静态没事、一动就花）
+        // 样本一律自带 SPS/PPS（175 章）：浏览器和本机解码器吃同一份字节。
+        // B 图只在浏览器那条路丢，因为那边没有 ctts（PTS=DTS），B 图会按解码顺序显示。
         val webNow = prefs?.browserMode() == true
-        avc?.sinkWantsParams = !webNow
+        avc?.sinkWantsParams = true
         avc?.dropNonRefB = webNow
 
         Crash.stage(this, "DbgActivity.onCreate: ui")
@@ -4254,8 +4254,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         // 浏览器模式：音频改由网络侧直送（不走声卡），退出时恢复
         audio?.tapOnly = prefs?.localAudio() != true
-        // 浏览器那条路不要 AU 自带的 SPS/PPS（见 AvcStream.sinkWantsParams）
-        avc?.sinkWantsParams = false
+        // **浏览器那条路也要 AU 自带 SPS/PPS**（175 章改了）。
+        //
+        // 以前浏览器样本里剥掉参数集、靠页面的 `description` 提供 —— 但那是一条
+        // 只有页面才走的配法，本机解码器从来没这么用过。现在两边喂**完全相同**的字节：
+        // 本机解出来是干净的，页面就没有理由不干净。
+        avc?.sinkWantsParams = true
         // 也不送 B 图：PTS=DTS 时它们会按解码顺序显示（静态没事、一动就花）
         avc?.dropNonRefB = true
         startBrowser()
@@ -5865,10 +5869,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         decoder?.resetSession()
         m3?.resetSession()
         avc = AvcStream { au, ts, chunks -> onAccessUnit(au, ts, chunks) }
-        // 浏览器那条路：样本里不夹 SPS/PPS（avcC 里已有），也不送 B 图
-        // （PTS=DTS 时 B 图会按解码顺序显示 —— 静态没事、一动就花）
+        // 样本一律自带 SPS/PPS（175 章）：浏览器和本机解码器吃同一份字节。
+        // B 图只在浏览器那条路丢，因为那边没有 ctts（PTS=DTS），B 图会按解码顺序显示。
         val webNow = prefs?.browserMode() == true
-        avc?.sinkWantsParams = !webNow
+        avc?.sinkWantsParams = true
         avc?.dropNonRefB = webNow
         chunkSeen = 0
         saidFirstChunk = false

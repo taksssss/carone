@@ -17078,3 +17078,90 @@ error → needKey=1 → 收到 IDR → 清 needKey → decode() 抛 → catch �
   `W <原因>` 和 `Replayed N cached frames for a decoder restart`。
 - `fmt=avcc` 是正路（带参数集）；变成 `annexb` 说明落到了降级配置。
 - `dec=mse` 说明这台浏览器没有 `VideoDecoder`，走的是缓冲播放（能看，但延迟略高）。
+
+---
+
+## 第 176 章 花屏的真正候选：我们喂给页面的字节，和喂给本机解码器的不是同一份
+
+### 176.1 这次日志说明了什么
+
+装的是 191（构建戳 `2026-11-16 00:48`），用户「还是花屏」。日志里：
+
+```
+01:14:43  P dec=wc fr=75  fed=77  err=0 rst=0 fmt=avcc dlast=0.1 shown=1
+01:15:10  P dec=wc fr=1052 fed=1069 err=0 rst=0 fmt=avcc dlast=0.0
+01:15:14  W/WEB: Page video decoder: stalled:1116
+01:15:15  P dec=wc fr=43  fed=45  err=0 rst=1
+01:15:18  W/WEB: Page video decoder: stalled:80
+01:15:20  P dec=wc fr=85  fed=87  err=0 rst=2
+```
+
+- **字节全进去了**：`VIDEO forward: seen 1195 | sent 540 | nobody 655 | queue-dropped 0`，
+  页面 `fed=595 = sent 540 + replay 55` —— 服务端送的每一帧都进了解码器，没有丢。
+- **解码器没报错**：`err=0`，一千多帧。
+- **两次重启是我们自己干的**：`W stalled:1116` / `W stalled:80`。判据是
+  「已出画、还在喂、3 秒没新帧」—— 但它是在解码器**正在工作**时把它砸掉重建，
+  重建又要回放一段旧 GOP，观众看到的就是一顿 ＋ 跳回旧帧。
+- 拼帧层干净：没有 `Dropped a half frame`、没有 `Still waiting for a key frame`。
+- 源流：1920x880、profile 66、AU 最大 200KB、约 3~4Mbps、IDR 每 3~4 秒。
+
+结论：**不是丢帧、不是等 IDR、不是容器**。要么喂进去的字节和本机解码器吃的不一样，
+要么「解出来之后画到屏幕上」这一步坏了。
+
+### 176.2 一处确定的差异：浏览器那份样本被剥掉了 SPS/PPS
+
+`DbgActivity` 一直在做这件事：
+
+```kotlin
+avc?.sinkWantsParams = !webNow   // 浏览器 false、本机 true
+```
+
+也就是说：**本机解码器吃的是「每张 IDR 都自带 SPS/PPS」的 AU，浏览器吃的是原始裸 IDR**，
+参数集靠页面 `configure({description})` 另外给。这条差异从 169 章一直存在，
+173 章只在「一帧不吐」时才发现它的一半影响（缺 description 会静默不出画）。
+
+既然两路是同一路流，就没有理由喂两份不同的字节 —— 本机解出来是干净的，浏览器按
+同样方式喂也应该干净。**于是把浏览器那份改回自带参数集**（`sinkWantsParams = true`
+写死），页面也改成**首选 Annex-B 原样喂**（服务端已经给了参数集，不需要
+`toAvcc` 再转一道），只有实现不认 Annex-B 时才退到 `description + AVCC`。
+
+### 176.3 另一处：渲染从 2D canvas 换成 WebGL
+
+`drawImage(VideoFrame)` 到 2D canvas，在 Android 的 Chromium 上要走一次 GPU 拷贝；
+硬件解码帧是私有格式，个别驱动上这次拷贝会失败或只拷贝一半 —— 表现就是
+**花屏/绿块，而解码器一声不响**（`err=0`、帧数照涨）。这和日志完全对得上。
+
+现在用 WebGL：`texImage2D(TEXTURE_2D, ..., VideoFrame)` + 一个全屏 quad。
+这是各家播放器实际在用的路径，拷贝时机由 GL 队列管，不会「画到一半被回收」。
+拿不到 WebGL 才退 2D canvas；两样都失败就 `W paint-failed` 并重建，
+不再「假装画了」。
+
+### 176.4 顺手去掉的两个自伤
+
+- **解码队列超过 60 帧就重建解码器** → 改成只丢新帧 + 要一段 GOP。重建会砸掉硬件
+  实例、把正在解的那串全作废，日志里两次 `W stalled:` 就是这么来的。
+- **停机判据 1.8 秒**太紧（对端一卡就中），放到 3 秒，并要求「最近 1.5 秒还在喂」。
+- 帧率显示在换解码器实例时会算成 `fps=-722`，改成负值显示 0。
+
+### 176.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **148 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩九种场景 | **21 / 24 / 24 / 20 / 24 / 27 / 26 / 24 / 24 项，0 失败**（含 `GL=1` 与 `BARE_IDR=1`） |
+| 新增断言 | 首选 `fmt=annexb`；样本原样带起始码；**关键帧自带 SPS/PPS（7,8,5）** |
+| 反向验证 | 把关键帧的 SPS/PPS 去掉 → `draw=0`、`fr=0`、`rst=3`、`fmt=annexb`（复现「安静地不吐帧」） |
+
+出包 192（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+
+### 176.6 真机判据
+
+- `fmt=annexb` 是现在的正路（服务端给参数集，页面原样喂）；出现 `fmt=avcc`
+  说明这台浏览器不认 Annex-B，退到了 description 那条。
+- `rst` 应保持 **0**。再出现 `W stalled:`，说明是真的「在喂却不吐」，
+  那时把同一时刻的前后 20 行发我 —— 现在它已经不会自己重启了。
+- 如果还是花，且 `rst=0`、`err=0`、`dlast` 正常，那就只剩「渲染」这一层：
+  看页面里有没有 `W gl-failed:`；有就是这台车机的 GL 驱动不吃 `texImage2D(VideoFrame)`，
+  下一步换 `createImageBitmap(frame)` 中转（那会多一次拷贝，但不依赖驱动）。

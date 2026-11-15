@@ -623,10 +623,13 @@ function markShown(){
 
 // ---- WebCodecs ----
 function startWc(){
+  // **首选 Annex-B 原样喂**。服务端现在给浏览器的字节和给本机解码器的**完全相同**
+  // （每张 IDR 都自带 SPS/PPS）——本机解出来是干净的，那就先按同一个方式喂，中间
+  // 不经过 toAvcc 这一步转换（少一道可能出错的手续）。
+  // 不认 Annex-B 的实现再试 description + AVCC（173 章那条路）。
   var list=[
-    {codec:vcfg.codec, description:vcfg.avcc, optimizeForLatency:true},
-    // 个别老 WebView 不认 description：退回 Annex-B 原样喂（流开头自带参数集时能起步）
-    {codec:vcfg.codec, avc:{format:'annexb'}, optimizeForLatency:true}
+    {codec:vcfg.codec, avc:{format:'annexb'}, optimizeForLatency:true},
+    {codec:vcfg.codec, description:vcfg.avcc, optimizeForLatency:true}
   ];
   for(var i=0;i<list.length;i++){
     var st=list[i], dec=null;
@@ -659,23 +662,99 @@ function startWc(){
   return false;
 }
 
+// ---------------------------------------------------------------- 渲染
+// **为什么用 WebGL 画，而不是 2D canvas**：`drawImage(VideoFrame)` 到 2D canvas
+// 在 Android 的 Chromium 上要走一次 GPU 拷贝，硬件解码帧又是「私有格式」——
+// 个别驱动上这次拷贝会失败或读到半张，表现出来的就是**花屏/绿块，而且解码器
+// 一声不响**（err=0、帧数照涨）。WebGL 的 `texImage2D(..., VideoFrame)` 是各家
+// 播放器实际在用的路径，拷贝时机由 GL 队列管，不会出现「画到一半被回收」。
+// 2D canvas 只作为拿不到 WebGL 时的兜底。
+var gl=null, glProg=null, glTex=null, glQuad=null, glMode='';
+var cctx=null, cw=0, chh=0;
+
+function glInit(){
+  if(glMode==='gl') return true;
+  if(glMode==='2d') return false;
+  var g=null;
+  try{
+    g=cv.getContext('webgl',{alpha:false,antialias:false,depth:false,
+                             premultipliedAlpha:false,preserveDrawingBuffer:false})
+      || cv.getContext('experimental-webgl');
+  }catch(e){ g=null; }
+  if(!g){ glMode='2d'; return false; }
+  try{
+    var vs='attribute vec2 p;varying vec2 uv;void main(){uv=vec2((p.x+1.0)*0.5,1.0-(p.y+1.0)*0.5);gl_Position=vec4(p,0.0,1.0);}';
+    var fs='precision mediump float;varying vec2 uv;uniform sampler2D tex;void main(){gl_FragColor=texture2D(tex,uv);}';
+    function sh(t,src){
+      var o=g.createShader(t);
+      g.shaderSource(o,src); g.compileShader(o);
+      if(!g.getShaderParameter(o,g.COMPILE_STATUS)) throw new Error(g.getShaderInfoLog(o));
+      return o;
+    }
+    var prog=g.createProgram();
+    g.attachShader(prog,sh(g.VERTEX_SHADER,vs));
+    g.attachShader(prog,sh(g.FRAGMENT_SHADER,fs));
+    g.linkProgram(prog);
+    if(!g.getProgramParameter(prog,g.LINK_STATUS)) throw new Error('link');
+    g.useProgram(prog);
+    glQuad=g.createBuffer();
+    g.bindBuffer(g.ARRAY_BUFFER,glQuad);
+    g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),g.STATIC_DRAW);
+    var loc=g.getAttribLocation(prog,'p');
+    g.enableVertexAttribArray(loc);
+    g.vertexAttribPointer(loc,2,g.FLOAT,false,0,0);
+    glTex=g.createTexture();
+    g.bindTexture(g.TEXTURE_2D,glTex);
+    g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.LINEAR);
+    g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.LINEAR);
+    g.texParameteri(g.TEXTURE_2D,g.TEXTURE_WRAP_S,g.CLAMP_TO_EDGE);
+    g.texParameteri(g.TEXTURE_2D,g.TEXTURE_WRAP_T,g.CLAMP_TO_EDGE);
+    gl=g; glProg=prog;
+    glMode='gl';
+    return true;
+  }catch(e){
+    gl=null; glProg=null; glMode='2d';
+    return false;
+  }
+}
+
+function paintFrame(frame){
+  var w=frame.displayWidth||0, h=frame.displayHeight||0;
+  if(w>0 && h>0 && (cw!==w || chh!==h)){
+    cv.width=w; cv.height=h; cw=w; chh=h; cctx=null;
+  }
+  if(glInit()){
+    try{
+      gl.bindTexture(gl.TEXTURE_2D,glTex);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,frame);
+      gl.viewport(0,0,cv.width,cv.height);
+      gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+      return true;
+    }catch(e){
+      // 这个驱动连 texImage2D(VideoFrame) 都不认：退到 2D，并且只报一次
+      warn('gl-failed:'+(e&&e.message?e.message:'?'));
+      glMode='2d';
+      gl=null;
+    }
+  }
+  if(!cctx){
+    try{ cctx=cv.getContext('2d',{alpha:false}); }catch(e){ cctx=null; }
+  }
+  if(!cctx) return false;
+  try{ cctx.drawImage(frame,0,0); return true; }catch(e){ return false; }
+}
+
 function wcCallbacks(my){
   return {
     output:function(frame){
       if(sink!==my){ try{ frame.close(); }catch(e){} return; }
-      var w=frame.displayWidth||0, h=frame.displayHeight||0;
-      if(w>0 && h>0 && (cw!==w || chh!==h)){
-        cv.width=w; cv.height=h; cw=w; chh=h; cctx=null;
-      }
-      // **不开低延迟画布选项**：它会把 canvas 直接交给合成器，
-      // 硬件 VideoFrame 的 drawImage 拷贝还没落到 GPU 上就把 frame 归还解码器 ——
-      // 画面一块块残影/撕裂，而且解码器一声不响。
-      if(!cctx){
-        try{ cctx=cv.getContext('2d',{alpha:false}); }catch(e){ cctx=null; }
-      }
-      if(!cctx){ try{ frame.close(); }catch(e){} my.dead=1; recover('no-2d-context'); return; }
-      try{ cctx.drawImage(frame,0,0); }catch(e){}
+      var okPaint=paintFrame(frame);
       try{ frame.close(); }catch(e){}
+      if(!okPaint){
+        // 画不上去就别装作画了：重建一次，并把原因带回去
+        if(!my.dead){ my.dead=1; recover('paint-failed'); }
+        return;
+      }
       my.fr++;
       my.lastOut=now();
       markShown();
@@ -717,17 +796,14 @@ function wcPush(my,key,au){
       return;
     }
   }
-  // 解码器真的跟不上（排队接近一秒）才整段重来：不丢单帧、不许花屏，
-  // 置 needKey 并要一段 GOP。两轮确认，避开瞬时抖动。
-  if((dec.decodeQueueSize||0)>60){
-    if(++my.over>=2){
-      my.over=0;
-      my.needKey=1;
-      recover('overload:'+dec.decodeQueueSize);
-    }
+  // 解码器跟不上（排队超过 ~1.5 秒）时**只丢新帧并要一段 GOP**，不重建解码器。
+  // 重建会把硬件实例砸掉、把正在解的那一串全作废，日志里那两次 `W stalled:`
+  // 就是这么做出来的 —— 明明在解，却被自己重启，观众看到的就是画面一顿＋跳回旧帧。
+  if((dec.decodeQueueSize||0)>90){
+    my.needKey=1;
+    askKey();
     return;
   }
-  my.over=0;
   try{
     dec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:nextTs(),data:data}));
     my.fed++;
@@ -939,7 +1015,8 @@ function tick(){
   if(sink && typeof sink.fr==='number'){
     if(lastFpsFr<0){ lastFpsFr=sink.fr; fpsAt=t; }
     else if(t-fpsAt>=1000){
-      fpsVal=Math.round((sink.fr-lastFpsFr)*1000/(t-fpsAt));
+      var delta=sink.fr-lastFpsFr;
+      fpsVal = delta>0 ? Math.round(delta*1000/(t-fpsAt)) : 0;
       lastFpsFr=sink.fr;
       fpsAt=t;
       if(cfgFps) cfgFps.textContent=fpsVal>0?(fpsVal+' fps'):'—';
@@ -952,7 +1029,7 @@ function tick(){
       if(d.fed>10 && d.fr===0 && d.firstFed && t-d.firstFed>2500){
         // 喂了十几帧一帧不吐：解码器没起来（参数集/格式不对）
         if(!d.dead){ d.dead=1; recover('no-output:'+d.fed); }
-      }else if(d.fr>0 && d.lastOut && t-d.lastOut>1800 && d.lastFed && t-d.lastFed<1200){
+      }else if(d.fr>0 && d.lastOut && t-d.lastOut>3000 && d.lastFed && t-d.lastFed<1500){
         // 已经出过画、还在喂、却 1.8 秒没有新帧：解码器哑了
         if(!d.dead){ d.dead=1; recover('stalled:'+d.fr); }
       }else if(d.needKey && t-lastKeyAsk>2500){

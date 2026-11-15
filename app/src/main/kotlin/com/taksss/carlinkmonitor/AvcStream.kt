@@ -398,12 +398,10 @@ class AvcStream(private val sink: Sink?) {
             // 重复一个合法的 SPS/PPS 只多二十几个字节，每个 IDR 才补一次。
             val withParams = prependParams(norm, sps, pps) ?: norm
             rememberKey(withParams)
-            // **送给页面的那份不带参数集**（见 [sinkWantsParams]）：
-            // 页面侧必须自己把参数集交给解码器 —— MSE 靠 init segment 的 avcC，
-            // WebCodecs 靠 configure() 的 description（173 章补的；缺了它裸 IDR 会
-            // 「收下 chunk、一帧不吐、还不报错」）。样本里再夹一份 SPS/PPS 会让
-            // 解码器在每个 IDR 上重新解析参数集 —— 有的实现会顺手重建解码器，
-            // 画面就是「每隔几秒闪一下/花一块」。
+            // **只在调用方明确要求时剥掉**（[sinkWantsParams]）。175 章之后浏览器
+            // 那条路也要求保留：本机解码器吃的一直是「每张 IDR 自带 SPS/PPS」的
+            // 字节，而浏览器那版曾经剥掉、只靠 `description` 供给 —— 同一路流，
+            // 两种喂法。既然是同一份流，就让它喂**完全相同**的字节。
             if (sinkWantsParams) {
                 norm = withParams
             }
