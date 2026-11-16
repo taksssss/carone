@@ -4172,6 +4172,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 自签证书第一次会被浏览器拦一下。写清楚怎么放行，免得以为地址打错了；
         // 明文那条地址已经删掉，不会再有人打开不支持 WebCodecs 的旧页面。
         sb.append("\n首次打开点「高级 → 继续前往」（自签证书）")
+        // 明文入口：同一个页面，没有证书提示，但浏览器不给 WebCodecs，走缓冲播放
+        val first = shown.firstOrNull()?.address
+        if (first != null) {
+            sb.append("\nhttp://").append(first).append(":").append(WebBridge.PLAIN_PORT)
+                .append("（免证书，缓冲播放）")
+        }
         if (!browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
         } else if (browserUrlExpanded && all.size > 1) {
@@ -4348,6 +4354,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             w = WebBridge(port, object : WebBridge.Listener {
                 override fun onBrowserTouch(action: Int, x: Float, y: Float) {
                     sendBrowserTouch(action, x, y)
+                }
+
+                override fun onBrowserTouch2(
+                    action: Int, x1: Float, y1: Float, x2: Float, y2: Float
+                ) {
+                    sendBrowserTouch2(action, x1, y1, x2, y2)
                 }
 
                 override fun stateJson(): String {
@@ -4622,6 +4634,40 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /** 浏览器里的触摸 → 车联触摸消息。坐标按画面尺寸换算，和本机投屏页同一套编码。 */
+    /**
+     * 双指：一条消息带两个坐标。
+     *
+     * `action` 直接用 Android 的动作码（页面发过来的就是 261/262/2），
+     * `CarlifeTouch.actionBody` 的第二组坐标就是 pointerx/pointery。
+     * 这条路径和本机投屏完全一致 —— 「双指缩放地图」靠的就是它。
+     */
+    private fun sendBrowserTouch2(action: Int, x1: Float, y1: Float, x2: Float, y2: Float) {
+        val lk = link ?: return
+        if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
+            return
+        }
+        val pic = pictureSize()
+        if (pic[0] <= 0 || pic[1] <= 0) {
+            return
+        }
+        fun cx(v: Float): Int = (v * pic[0]).toInt().coerceIn(0, pic[0] - 1)
+        fun cy(v: Float): Int = (v * pic[1]).toInt().coerceIn(0, pic[1] - 1)
+        val ok = lk.sendTouch(CarlifeTouch.MSG_ACTION,
+                CarlifeTouch.actionBody(action, cx(x1), cy(y1), cx(x2), cy(y2)))
+        if (!ok) {
+            touchFail++
+            if (touchFail <= 3) {
+                AppLog.w("WEB", "TOUCH channel is not connected, two-finger gesture dropped")
+            }
+            return
+        }
+        touchSent++
+        if (action != CarlifeTouch.ACTION_MOVE || touchSent % 20 == 0L) {
+            AppLog.i("WEB", "Browser two-finger action=" + action
+                    + " p0=(" + cx(x1) + "," + cy(y1) + ") p1=(" + cx(x2) + "," + cy(y2) + ")")
+        }
+    }
+
     private fun sendBrowserTouch(action: Int, x: Float, y: Float) {
         val lk = link ?: return
         // 页面那边已经把坐标夹到 0..1；这里再挡一道 NaN —— 老浏览器在某些事件上

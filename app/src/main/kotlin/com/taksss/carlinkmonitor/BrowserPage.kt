@@ -70,7 +70,10 @@ object BrowserPage {
        -webkit-user-select:none;user-select:none}
   #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
           background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
-  #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;
+  /* pointer-events:none —— 这层只是提示，不该拦点击。以前它盖在最上面，
+     第一次点击被它吃掉（页面自己把遮罩收起来，但按钮那一下没了），
+     PC 上表现就是「比例条/设置/全屏都要点两次」。 */
+  #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;pointer-events:none;
        background:rgba(0,0,0,.22);display:flex;align-items:flex-end;justify-content:center;
        padding-bottom:16%;box-sizing:border-box;
        -webkit-user-select:none;user-select:none;cursor:pointer}
@@ -245,134 +248,158 @@ function frameSize(){
   if(vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
   return [picW, picH];
 }
-// 缩放：双指捏合放大/缩小、双指拖动、双击复位。**只影响浏览器这侧的显示**，
-// 不转发给手机 —— 单指仍然照常转发触摸，否则地图那种应用会被"缩放"抢走手势。
-var zoom=1, panX=0, panY=0, pinch=null, lastTapAt=0;
+// ---------------------------------------------------------------- 触摸
+// 单指走 `T <action> <x> <y>`；**第二根手指按下后走 `T2 <action> <x1> <y1> <x2> <y2>`**，
+// 对端按 Android 的动作码处理（261 = POINTER_DOWN|1<<8，262 = POINTER_UP|1<<8）。
+//
+// **这里绝不缩放画面**：用户要的是「像本机投屏那样缩放地图」—— 两根手指必须原样
+// 转给手机，让应用自己处理。在浏览器里 transform 放大只会把画面拉糊，地图并不会动。
+var pts={}, order=[], down=false, lastT=0, lx=0, ly=0;
 
-function applyZoom(){
-  var t='translate('+panX+'px,'+panY+'px) scale('+zoom+')';
-  cv.style.transform=t; cv.style.transformOrigin='0 0';
-  vv.style.transform=t; vv.style.transformOrigin='0 0';
+function pid(e){ return (e && e.pointerId!==undefined) ? e.pointerId : 0; }
+function addPt(e){
+  var id=pid(e);
+  if(pts[id]) return;
+  pts[id]={ x:(e.clientX||0), y:(e.clientY||0) };
+  order.push(id);
 }
-function clampPan(){
-  var r=wrap.getBoundingClientRect();
-  var mx=Math.max(0,(zoom-1)*r.width), my=Math.max(0,(zoom-1)*r.height);
-  if(panX>0) panX=0;
-  if(panY>0) panY=0;
-  if(panX<-mx) panX=-mx;
-  if(panY<-my) panY=-my;
+function delPt(e){
+  var id=pid(e);
+  if(pts[id]) delete pts[id];
+  var i=order.indexOf(id);
+  if(i>=0) order.splice(i,1);
 }
-function zoomTo(z,cx,cy){
-  var r=wrap.getBoundingClientRect();
-  var ox=(cx===undefined)?r.width/2:cx;
-  var oy=(cy===undefined)?r.height/2:cy;
-  var px=(ox-panX)/zoom, py=(oy-panY)/zoom;
-  zoom=Math.min(4,Math.max(1,z));
-  panX=ox-px*zoom;
-  panY=oy-py*zoom;
-  clampPan();
-  applyZoom();
-}
-function zoomReset(){ zoom=1; panX=0; panY=0; applyZoom(); }
-
-function pos(e){
-  if(!e || e.clientX===undefined || e.clientY===undefined) return null;
+function normXY(x,y){
   var r=wrap.getBoundingClientRect(), cw=r.width, chh=r.height;
   var fs=frameSize(), iw=fs[0], ih=fs[1];
   if(!iw || !ih || !cw || !chh) return null;
-  // 先去掉缩放/平移，再按 object-fit:contain 的规则换算（黑边不算画面）
-  var x0=(e.clientX-r.left-panX)/zoom, y0=(e.clientY-r.top-panY)/zoom;
+  // 画面按 object-fit:contain 铺，黑边不算画面
   var sc=Math.min(cw/iw, chh/ih), dw=iw*sc, dh=ih*sc;
   var ox=(cw-dw)/2, oy=(chh-dh)/2;
-  var x=(x0-ox)/dw, y=(y0-oy)/dh;
-  if(x<0)x=0; if(x>1)x=1; if(y<0)y=0; if(y>1)y=1;
-  return [x,y];
+  var nx=(x-r.left-ox)/dw, ny=(y-r.top-oy)/dh;
+  if(nx<0)nx=0; if(nx>1)nx=1; if(ny<0)ny=0; if(ny>1)ny=1;
+  return [nx,ny];
+}
+function ptNorm(i){
+  var q=pts[order[i]];
+  return q ? normXY(q.x,q.y) : null;
+}
+function p1(e){ return normXY(e.clientX||0, e.clientY||0); }
+
+function sendT(a,x,y){ send('T '+a+' '+x.toFixed(4)+' '+y.toFixed(4)); }
+function sendT2(a,b,c){
+  send('T2 '+a+' '+b[0].toFixed(4)+' '+b[1].toFixed(4)
+      +' '+c[0].toFixed(4)+' '+c[1].toFixed(4));
 }
 
-var pts={}, down=false, sentDown=false, lastT=0, lx=0, ly=0;
-function pid(e){ return (e && e.pointerId!==undefined) ? e.pointerId : 0; }
-function twoPts(){ var a=[],k; for(k in pts) a.push(pts[k]); return a; }
-function dist(a,b){ var dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy); }
-function mid(a,b){ return { x:(a.x+b.x)/2, y:(a.y+b.y)/2 }; }
-
-function sendT(a,x,y){
-  // 空格分隔而不是 JSON：一秒几十条，少一层解析就少一点抖动
-  send('T '+a+' '+x.toFixed(4)+' '+y.toFixed(4));
+// 点在按钮/面板上就交给它们自己的 click —— 在 pointerdown 里 preventDefault
+// 会把随后的 click 一起吞掉（PC 上「点一下没反应、点两下才行」就是这个）
+function uiTarget(t){
+  while(t && t.id!==undefined){
+    if(t.id==='fs'||t.id==='gear'||t.id==='cfg'||t.id==='asp') return true;
+    t=t.parentNode;
+  }
+  return false;
 }
 
 function onDown(e){
-  if(e && e.preventDefault) e.preventDefault();
-  // **遮罩必须在这里收**：PC 上点一下会先触发 pointerdown，随后的 click 会被
-  // 全屏切换吞掉 —— 只在 click 里收的话，PC 全屏之后遮罩一直挂着。
-  hideTap();
-  fsAuto();
-  unlockAudio();
-  var r=wrap.getBoundingClientRect();
-  pts[pid(e)]={ x:(e.clientX||0), y:(e.clientY||0) };
-  if(twoPts().length>=2){
-    // 双指：进入缩放。已经发给手机的单指 DOWN 要补一个 UP，别让对端一直按着
-    if(sentDown){ sendT(1,lx,ly); sentDown=false; }
+  if(!e) return;
+  if(uiTarget(e.target)) return;
+  if(e.preventDefault) e.preventDefault();
+  firstGesture();
+  addPt(e);
+  if(order.length===1){
+    var p=p1(e); if(!p) return;
+    down=true; lastT=0; lx=p[0]; ly=p[1];
+    if(e.pointerId!==undefined && wrap.setPointerCapture){
+      try{ wrap.setPointerCapture(e.pointerId); }catch(ig){}
+    }
+    sendT(0,lx,ly);
+    return;
+  }
+  if(order.length===2){
+    var a=ptNorm(0), b=ptNorm(1);
+    if(!a || !b) return;
+    // 第二根按下：这一笔从单指切到复合通道
+    sendT2(261,a,b);
     down=false;
-    var a=twoPts();
-    pinch={ d:dist(a[0],a[1]), z:zoom, px:panX, py:panY,
-            mid:mid(a[0],a[1]), left:r.left, top:r.top };
     return;
   }
-  // 双击：放大到 2 倍 / 复位
-  var t=now();
-  if(t-lastTapAt<300){
-    lastTapAt=0;
-    if(zoom>1.02) zoomReset();
-    else zoomTo(2,(e.clientX||0)-r.left,(e.clientY||0)-r.top);
-    return;
-  }
-  lastTapAt=t;
-  down=true; sentDown=false; lastT=0;
-  if(e && e.pointerId!==undefined && wrap.setPointerCapture){
-    try{ wrap.setPointerCapture(e.pointerId); }catch(ig){}
-  }
-  var p=pos(e); if(!p) return;
-  lx=p[0]; ly=p[1]; sendT(0,lx,ly); sentDown=true;
 }
 
 function onMove(e){
+  if(!e) return;
   var id=pid(e);
   if(pts[id]){ pts[id].x=(e.clientX||0); pts[id].y=(e.clientY||0); }
-  if(pinch && twoPts().length>=2){
-    if(e && e.preventDefault) e.preventDefault();
-    var a=twoPts();
-    var d=dist(a[0],a[1]);
-    if(pinch.d>8){
-      zoom=Math.min(4,Math.max(1,pinch.z*(d/pinch.d)));
-      var m=mid(a[0],a[1]);
-      // 以两指中点为锚：缩放前后，中点下面的那块内容不动
-      var ax=(pinch.mid.x-pinch.left-pinch.px)/pinch.z;
-      var ay=(pinch.mid.y-pinch.top-pinch.py)/pinch.z;
-      panX=(m.x-pinch.left)-ax*zoom;
-      panY=(m.y-pinch.top)-ay*zoom;
-      clampPan();
-      applyZoom();
-    }
+  var t=now();
+  if(order.length>=2){
+    if(e.preventDefault) e.preventDefault();
+    if(t-lastT<16) return; lastT=t;
+    var a=ptNorm(0), b=ptNorm(1);
+    if(a && b) sendT2(2,a,b);
     return;
   }
   if(!down) return;
-  if(e && e.preventDefault) e.preventDefault();
-  var t=now(); if(t-lastT<16) return; lastT=t;
-  var p=pos(e); if(!p) return;
+  if(e.preventDefault) e.preventDefault();
+  if(t-lastT<16) return; lastT=t;
+  var p=p1(e); if(!p) return;
   lx=p[0]; ly=p[1]; sendT(2,lx,ly);
 }
 
 function onUp(e){
-  var id=pid(e);
-  if(pts[id]) delete pts[id];
-  if(pinch){
-    if(twoPts().length<2){ pinch=null; down=false; sentDown=false; }
+  if(!e) return;
+  var two=order.length>=2;
+  var a=two?ptNorm(0):null, b=two?ptNorm(1):null;
+  delPt(e);
+  if(two && a && b){
+    // 抬起的是其中一根：先报 POINTER_UP，剩下那根再按一次单指继续
+    sendT2(262,a,b);
+    if(order.length===1){
+      var p=ptNorm(0);
+      if(p){ lx=p[0]; ly=p[1]; down=true; sendT(0,lx,ly); return; }
+    }
+    down=false;
     return;
   }
   if(!down) return;
   down=false;
-  if(e && e.preventDefault) e.preventDefault();
-  sendT(1,lx,ly); sentDown=false;
+  if(e.preventDefault) e.preventDefault();
+  sendT(1,lx,ly);
+}
+
+// ---------------------------------------------------------------- 鼠标滚轮
+// 手机应用只认触摸，没有"滚轮"这个概念。所以滚轮要**翻译成一次上下滑动**：
+// 按下 → 若干次移动 → 抬起。方向和幅度按 deltaY 走，一格约 12% 画面高度。
+//
+// 为什么不直接发一条大跳变：地图/列表按"手指移动"做惯性滚动，一步跳到终点
+// 只会被当成一次点击拖动，滚不起来。
+var wheelP=null, wheelY=0, wheelTimer=0, lastWheelAt=0;
+
+function onWheel(e){
+  if(!e) return;
+  if(uiTarget(e.target)) return;          // 面板里的滚动交给面板
+  if(e.preventDefault) e.preventDefault();
+  if(down || order.length){                // 正按着手指时忽略滚轮，免得两笔手势打架
+    return;
+  }
+  var p=normXY(e.clientX||0, e.clientY||0);
+  if(!p) return;
+  if(!wheelP){
+    wheelP=p;
+    wheelY=p[1];
+    sendT(0,p[0],wheelY);
+  }
+  // 向下滚（deltaY>0）= 想看后面的内容 = 手指往上移（y 变小）
+  var step=-(e.deltaY||0)*0.0012;
+  wheelY=Math.max(0,Math.min(1,wheelY+step));
+  sendT(2,p[0],wheelY);
+  lastWheelAt=now();
+  if(wheelTimer) clearTimeout(wheelTimer);
+  // 停手 140ms 才算这一笔结束；连续滚动会一直续着同一笔（有惯性）
+  wheelTimer=later(function(){
+    if(wheelP){ sendT(1,p[0],wheelY); wheelP=null; }
+    wheelTimer=0;
+  },140);
 }
 
 function bindTouch(){
@@ -389,6 +416,9 @@ function bindTouch(){
     wrap.addEventListener('mousemove',onMove,false);
     wrap.addEventListener('mouseup',onUp,false);
   }
+  // 滚轮必须显式 passive:false，否则 preventDefault 会被浏览器忽略
+  try{ wrap.addEventListener('wheel',onWheel,{passive:false}); }
+  catch(e){ wrap.addEventListener('wheel',onWheel,false); }
 }
 
 // ---------------------------------------------------------------- 音频
@@ -446,18 +476,30 @@ var PLAYER=[
   "});"
 ].join('\n');
 
+function resumeAudio(){
+  if(!actx) return;
+  try{
+    if(actx.state==='suspended' && actx.resume){
+      var pr=actx.resume();
+      // resume 是异步的，resolve 之后状态才变 running —— 这时才有资格要声音
+      if(pr && pr.then) pr.then(function(){ askSound(); },function(){});
+    }
+  }catch(e){}
+  askSound();
+}
 function unlockAudio(){
   if(actx){
-    try{ if(actx.state==='suspended' && actx.resume) actx.resume(); }catch(e){}
-    // 已经有上下文了：这一次点击可能正是「第一次手势」，补一句「可以发声音了」
-    askSound();
+    resumeAudio();
     return;
   }
   var AC=window.AudioContext||window.webkitAudioContext;
   if(!AC) return;
   try{ actx=new AC(); }catch(e){ return; }
   asr=actx.sampleRate||48000;
-  try{ if(actx.state==='suspended' && actx.resume) actx.resume(); }catch(e){}
+  try{
+    actx.onstatechange=function(){ if(actx.state==='running') askSound(); };
+  }catch(e){}
+  resumeAudio();
   if(!actx.audioWorklet){ legacyStart(); return; }
   var url=null;
   try{
@@ -1172,10 +1214,18 @@ function fsElement(){
   return document.fullscreenElement || document.webkitFullscreenElement
       || document.webkitCurrentFullScreenElement || document.msFullscreenElement;
 }
+var fsUnsupported=0;
 function fsRequest(el){
   var fn=el.requestFullscreen||el.webkitRequestFullscreen
-      || el.webkitRequestFullScreen||el.msRequestFullscreen;
-  if(fn){ try{ fn.call(el); }catch(e){} }
+      ||el.webkitRequestFullScreen||el.msRequestFullscreen;
+  if(fn){ try{ fn.call(el); return; }catch(e){} }
+  // 明确不支持（iOS Safari 只允许 <video> 全屏）：说清楚，别让用户以为点了没反应
+  if(!fsUnsupported){
+    fsUnsupported=1;
+    warn('no-fullscreen-api');
+    tipShow('这个浏览器不支持网页全屏\n请用浏览器菜单里的「全屏」');
+    later(function(){ if(shown) tip.style.display='none'; },3000);
+  }
 }
 function fsExit(){
   var fn=document.exitFullscreen||document.webkitExitFullscreen
@@ -1257,12 +1307,25 @@ function onViewportChanged(){
 function hideTap(){
   if(tapEl && tapEl.style.display!=='none') tapEl.style.display='none';
 }
-function tapStart(e){
-  if(e && e.preventDefault) e.preventDefault();
+
+/**
+ * 第一次用户手势统一走这里。
+ *
+ * 为什么在 pointerdown **和** click 都调一次：部分平板/浏览器只认其中一种手势
+ * （iOS 上 pointerdown 期间不允许 AudioContext.resume，全屏也只有 video 能进）。
+ * 两处都试，成功过的会在内部变成 no-op。
+ */
+function firstGesture(){
   hideTap();
   unlockAudio();
   if(autoFs && !fsElement()) fsRequest(document.documentElement);
 }
+
+// 兜底：如果 pointerdown 那一下没能解锁（平板常见），click 还有一次机会
+document.addEventListener('click',function(e){
+  if(uiTarget(e.target)) return;
+  firstGesture();
+},false);
 
 function cfgPaint(){
   if(cfgCodec){
@@ -1312,7 +1375,7 @@ aspIg.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefa
 aspNo.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspNever(); },false);
 aspEl.addEventListener('click',function(e){ if(e && e.stopPropagation) e.stopPropagation(); },false);
 
-tapEl.addEventListener('click',tapStart,false);
+// 遮罩本身 pointer-events:none，点不到它；第一次手势由 onDown / document.click 接管
 
 document.addEventListener('fullscreenchange',function(){
   fsLabel(); sendViewport(); if(shown) later(checkAspect,300);
@@ -1323,6 +1386,8 @@ document.addEventListener('webkitfullscreenchange',function(){
 window.addEventListener('resize',onViewportChanged,false);
 window.addEventListener('orientationchange',onViewportChanged,false);
 window.addEventListener('pagehide',function(){
+  if(wheelP){ sendT(1,wheelP[0],wheelY); wheelP=null; }
+  if(down){ sendT(1,lx,ly); down=false; }
   stopSink();
   if(anode){ try{ anode.port.postMessage({reset:true}); }catch(e){} }
 },false);

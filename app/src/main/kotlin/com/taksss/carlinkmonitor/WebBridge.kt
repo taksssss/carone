@@ -54,6 +54,18 @@ class WebBridge(
          */
         fun onBrowserTouch(action: Int, x: Float, y: Float)
 
+        /**
+         * 双指（复合动作）。`action` 是 Android 的动作码：第二根按下是
+         * `POINTER_DOWN | 1<<8`（261），抬起是 `POINTER_UP | 1<<8`（262），
+         * 移动是 2。坐标都是 0..1 的归一化值。
+         *
+         * 默认实现只转第一根 —— 这样别的实现不用改也能编译；真正要支持双指的实现
+         * （DbgActivity）会覆盖它。
+         */
+        fun onBrowserTouch2(action: Int, x1: Float, y1: Float, x2: Float, y2: Float) {
+            onBrowserTouch(action, x1, y1)
+        }
+
         /** 给页面的状态串（分辨率、是否在投），浏览器用来判断要不要提示「还没连上」。 */
         fun stateJson(): String
 
@@ -132,13 +144,13 @@ class WebBridge(
     private var server: ServerSocket? = null
 
     /**
-     * 明文 HTTP 监听（端口 +1），只做一件事：把 http 请求 302 到 https。
+     * 明文 HTTP 监听（[PLAIN_PORT]，8088）。
      *
-     * 为什么需要它：8099 上只讲 TLS，浏览器里输 `http://<ip>:8099` 会直接握手失败，
-     * 页面上是一片"无法访问"。旧书签、别人发的地址、手滑打成 http，都落到这里，
-     * 跳一次就能用 —— 比让人自己改成 https 现实得多。
+     * 服务的是**同一个页面、同一套协议**，只是没有 TLS。浏览器在非安全上下文里
+     * 拿不到 `VideoDecoder`，页面会自动退到缓冲播放（MediaSource）—— 这是给
+     * 「不接受自签证书」或者老 WebView 留的入口，画质一样，延迟略高。
      */
-    private var redirectServer: ServerSocket? = null
+    private var plainServer: ServerSocket? = null
 
     /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
     @Volatile
@@ -191,69 +203,11 @@ class WebBridge(
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
-        // 明文入口（端口 +1）：任何请求都 302 到 https，省得有人对着空白页猜。
-        val r = Thread({ acceptRedirects() }, "carlinkmonitor-web-redirect")
+        // 明文入口（8088）：同一个页面、同一套协议，只是没有 TLS。
+        // 非安全上下文里浏览器不给 WebCodecs，页面自己会退到缓冲播放。
+        val r = Thread({ acceptOn(null) }, "carlinkmonitor-web-plain")
         r.isDaemon = true
         r.start()
-    }
-
-    /**
-     * 明文端口上只干一件事：读一行请求头，回一个 302 到 `https://<host>:<port>/`。
-     *
-     * 起不来（端口被占）不影响主链路 —— 控制台会留一行日志。
-     */
-    private fun acceptRedirects() {
-        val p = port + 1
-        var ss: ServerSocket? = null
-        try {
-            ss = ServerSocket()
-            ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", p))
-            redirectServer = ss
-            AppLog.i("WEB", "Plain HTTP on " + p + " redirects to https on " + port)
-        } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot listen on " + p + " for the http->https redirect: "
-                    + t.javaClass.simpleName)
-            closeQuietly(ss)
-            return
-        }
-        while (running.get()) {
-            var sock: Socket? = null
-            try {
-                sock = ss.accept()
-            } catch (t: Throwable) {
-                break
-            }
-            val c = sock ?: continue
-            try {
-                c.soTimeout = 2000
-                val buf = ByteArray(2048)
-                val n = c.getInputStream().read(buf)
-                var host = ""
-                if (n > 0) {
-                    val head = String(buf, 0, n, Charsets.UTF_8)
-                    host = Regex("(?im)^host:\\s*([^\\r\\n]+)").find(head)
-                            ?.groupValues?.get(1)?.trim()
-                            ?.replace(Regex(":\\d+$"), "") ?: ""
-                }
-                if (host.isEmpty()) {
-                    host = c.localAddress?.hostAddress ?: "127.0.0.1"
-                }
-                val body = "Open https://" + host + ":" + port + "/ instead"
-                val bytes = body.toByteArray(Charsets.UTF_8)
-                val resp = "HTTP/1.1 302 Found\r\nLocation: https://" + host + ":" + port + "/\r\n"
-                    .plus("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\n")
-                    .plus("Content-Length: " + bytes.size + "\r\n\r\n")
-                val out = c.getOutputStream()
-                out.write(resp.toByteArray(Charsets.UTF_8))
-                out.write(bytes)
-                out.flush()
-            } catch (t: Throwable) {
-                // 单个客户端出错不影响后面的
-            } finally {
-                closeQuietly(c)
-            }
-        }
     }
 
     /**
@@ -268,8 +222,8 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
-        closeQuietly(redirectServer)
-        redirectServer = null
+        closeQuietly(plainServer)
+        plainServer = null
         secureReady = false
         synchronized(gopLock) {
             // 缓存属于**这一次连接**：留到下次启动再回放，就是拿旧 SPS 的帧
@@ -479,20 +433,35 @@ class WebBridge(
 
     // ------------------------------------------------------------------ accept
 
-    /** 唯一的 TLS 监听，端口就是 [DEFAULT_PORT]。 */
-    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory) {
+    /**
+     * 一条监听。[factory] 为 null 就是明文（8088），否则是 TLS（8099）。
+     *
+     * 两条路服务的是**同一个页面、同一套协议** —— 页面按 `location.protocol` 选
+     * `ws://` / `wss://`，按有没有 `VideoDecoder` 选解码方式。
+     */
+    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory?) {
+        val secure = factory != null
+        val listenPort = if (secure) port else PLAIN_PORT
         var ss: ServerSocket? = null
         try {
-            ss = factory.createServerSocket()
+            ss = if (factory != null) factory.createServerSocket() else ServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", port))
-            server = ss
-            secureReady = true
-            AppLog.i("WEB", "Browser mode listening on " + port + " (HTTPS, WebCodecs)")
+            ss.bind(InetSocketAddress("0.0.0.0", listenPort))
+            if (secure) {
+                server = ss
+                secureReady = true
+                AppLog.i("WEB", "Browser mode listening on " + listenPort + " (HTTPS, WebCodecs)")
+            } else {
+                plainServer = ss
+                AppLog.i("WEB", "Browser mode listening on " + listenPort
+                        + " (HTTP, buffered playback)")
+            }
         } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot listen on " + port + ": " + t.javaClass.simpleName
-                    + " - browser mode stays off")
-            running.set(false)
+            AppLog.w("WEB", "Cannot listen on " + listenPort + ": " + t.javaClass.simpleName
+                    + (if (secure) " - the HTTPS channel stays off" else " - no plain-HTTP fallback"))
+            if (secure) {
+                running.set(false)
+            }
             closeQuietly(ss)
             return
         }
@@ -962,6 +931,25 @@ class WebBridge(
                     }
                     listener.onBrowserTouch(a, x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
                 }
+                // 双指：`T2 <action> <x1> <y1> <x2> <y2>`（坐标都是 0..1）。
+                // 单指仍然走 `T`，两者用同一套复合动作通道，动作码决定状态机。
+                s.startsWith("T2 ") -> {
+                    val p = s.split(' ')
+                    if (p.size < 6) {
+                        return
+                    }
+                    val a = p[1].toIntOrNull() ?: return
+                    val x1 = p[2].toFloatOrNull() ?: return
+                    val y1 = p[3].toFloatOrNull() ?: return
+                    val x2 = p[4].toFloatOrNull() ?: return
+                    val y2 = p[5].toFloatOrNull() ?: return
+                    if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
+                        return
+                    }
+                    listener.onBrowserTouch2(a,
+                            x1.coerceIn(0f, 1f), y1.coerceIn(0f, 1f),
+                            x2.coerceIn(0f, 1f), y2.coerceIn(0f, 1f))
+                }
                 // 页面第一次点画面（AudioContext 只能在用户手势里启动）
                 s == "S" -> {
                     soundOn = true
@@ -1294,8 +1282,17 @@ class WebBridge(
     private var gopOpen = false
 
     companion object {
-        /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。现在它直接是 HTTPS。 */
+        /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。 */
         const val DEFAULT_PORT = 8099
+
+        /**
+         * 8088：明文 HTTP 入口。
+         *
+         * 为什么还要留一条明文：WebCodecs 只在安全上下文里可用，而自签证书那一步
+         * 有人就是不愿意点（或者浏览器是老的 WebView）。同一个页面在明文下会自动
+         * 退到缓冲播放，能看能用；代价是局域网内不加密。
+         */
+        const val PLAIN_PORT = 8088
 
         private const val BOUNDARY = "carlinkmonitor-frame"
 
