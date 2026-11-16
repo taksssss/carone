@@ -6,7 +6,8 @@
 # 不依赖 Gradle：所有输入（kotlinc、media3 的 jar、android.jar）都在固定位置。
 #   · 只带 CarLife 那套逻辑，不带 iAP2 / CarPlay / 蓝牙
 #
-# targetSdk 36（Android 16）/ minSdk 33（Android 13），包名 com.taksss.carlinkmonitor。
+# targetSdk 36（Android 16）/ minSdk 32（Android 12L），包名 com.taksss.carlinkmonitor。
+# 32 没有 OnBackInvokedDispatcher —— 返回走 onBackPressed()（见 DbgActivity 里那条）
 #
 # 构建前先跑一次 fetch-deps.sh（拉 media3 的 jar 与 kotlinc 到 libs/、tools/）。
 set -euo pipefail
@@ -56,8 +57,8 @@ VMINOR=3
 #
 # 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
 # 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
-VBASE=197
-VCODE=197
+VBASE=198
+VCODE=198
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -178,7 +179,7 @@ echo "==> [4/6] dex（R8：压缩 + 混淆 + 优化）"
 # 映射表（混淆前名 → 混淆后名）单独落一份到 build/mapping.txt：
 # 日志里出现 a.b.c 这种名字时靠它还原，别删。
 "$JDK_WIN/bin/java.exe" -cp "$BT_WIN/lib/d8.jar" com.android.tools.r8.R8 \
-  --min-api 33 --release \
+  --min-api 32 --release \
   --lib "$ANDROID_JAR" \
   --pg-conf "$ROOT_WIN/proguard-rules.pro" \
   --pg-map-output "$ROOT_WIN/build/mapping.txt" \
@@ -200,7 +201,7 @@ echo "==> [5/6] 打包"
   --manifest "$ROOT_WIN/app/src/main/AndroidManifest.xml" \
   -R "$ROOT_WIN/build/res.zip" \
   -o "$ROOT_WIN/build/unsigned.apk" \
-  --min-sdk-version 33 --target-sdk-version 36 --auto-add-overlay \
+  --min-sdk-version 32 --target-sdk-version 36 --auto-add-overlay \
   --version-code "$VCODE" --version-name "$VNAME"
 
 "$PY" - "$ROOT" <<'PY'
@@ -246,7 +247,7 @@ fi
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" sign \
   --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --min-sdk-version 33 --out "$OUT" "$ROOT_WIN/build/aligned.apk"
+  --min-sdk-version 32 --out "$OUT" "$ROOT_WIN/build/aligned.apk"
 
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" verify --print-certs "$OUT" | head -3
 "$BT_WIN/aapt2.exe" dump badging "$OUT" 2>/dev/null \

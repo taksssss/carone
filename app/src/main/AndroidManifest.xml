@@ -4,15 +4,17 @@
     package="com.taksss.carlinkmonitor">
 
     <!--
-        targetSdk 36（Android 16）/ minSdk 33（Android 13）。
+        targetSdk 36（Android 16）/ minSdk 32（Android 12L）。
 
         为什么 target 36 而不是「不升」：36 才是 Android 16 的默认行为集 ——
         强制 edge-to-edge（窗口不再自动内缩）、预测式返回不可关闭、16KB 页大小对齐。
         不升到 36 的话这些新特性一律拿不到，系统还会一直按旧兼容模式跑。
-        为什么 min 33：33 起才有 OnBackInvokedDispatcher 这类返回回调接口，
-        再往下的版本要写两套返回逻辑。
+        为什么 min 32：Android 12L 及以上的机器都能装。33 才有
+        `OnBackInvokedDispatcher`，32 上返回走的是 `onBackPressed()` ——
+        两条路都收敛到 `DbgActivity.handleBack()`，行为一致；只是 32 上没有
+        预测式返回的跟手动画。
     -->
-    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+    <uses-sdk android:minSdkVersion="32" android:targetSdkVersion="36" />
 
     <!--
         只需要联网：七条通道全在 127.0.0.1 上，回环 TCP 属于普通 INTERNET 权限。

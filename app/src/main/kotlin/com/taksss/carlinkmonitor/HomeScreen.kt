@@ -37,11 +37,22 @@ import android.widget.TextView
  * 构造函数收下 [Prefs]，**行按真实值构建**（自动连接 / 屏幕方向）。
  * 若先写死默认值再靠 `refresh()` 改，开屏会先闪一帧默认状态。
  */
+/** 主按钮在「已连上」时的那句文案（两个调用点都传这个，见 `DbgActivity.refreshHome`）。 */
+private const val ACTION_ENTER_CAST = "\u8fdb\u5165\u6295\u5c4f"
+
 internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : ScrollView(c) {
 
     interface Actions {
         /** 主按钮：开始连接 / 停止等待 / 进入投屏（由 Activity 按当前状态决定）。 */
         fun onPrimary()
+
+        /**
+         * 主按钮右边那颗「退出」：结束会话并关闭应用。
+         *
+         * 只在连上之后出现（主按钮变成「进入投屏」时）—— 那时候想退出，
+         * 以前得先进投屏页、再按返回、再在三个选项里挑「退出」。
+         */
+        fun onQuit()
 
         /** @param anchor 触发的那一行：下拉框贴着它显示 */
         fun onPickOrientation(anchor: View)
@@ -60,6 +71,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val stateTitle: TextView
     private val stateDetail: TextView
     private val primary: TextView
+
+    /** 主按钮右边那颗「退出」，连上之后才出现。 */
+    private val quit: TextView
     private val orientRow: Ui.Row
     private val outputRow: Ui.Row
     private val castResRow: Ui.Row
@@ -181,9 +195,22 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         primary = Ui.primaryButton(c, "开始连接")
         primary.setOnClickListener { a.onPrimary() }
-        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
-        plp.topMargin = Ui.dp(c, 20f)
-        card.addView(primary, plp)
+        // 主按钮右边那颗「退出」：连上之后主按钮是「进入投屏」，旁边给一个直接出口。
+        // 中性容器色 + 错误色文字：它是「结束会话」，不该和主按钮抢注意力。
+        quit = Ui.pill(c, "退出", false)
+        quit.setTextColor(Ui.ERROR)
+        quit.background = Ui.pillBg(Ui.CONTAINER_HIGH, Ui.dp(c, 54f), Ui.STATE_12, c)
+        quit.visibility = View.GONE
+        quit.setOnClickListener { a.onQuit() }
+        val btnRow = LinearLayout(c)
+        btnRow.orientation = LinearLayout.HORIZONTAL
+        val brlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        brlp.topMargin = Ui.dp(c, 20f)
+        card.addView(btnRow, brlp)
+        btnRow.addView(primary, LinearLayout.LayoutParams(0, Ui.dp(c, 54f), 1f))
+        val qlp = LinearLayout.LayoutParams(Ui.dp(c, 84f), Ui.dp(c, 54f))
+        qlp.leftMargin = Ui.dp(c, 10f)
+        btnRow.addView(quit, qlp)
 
         val clp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         clp.topMargin = Ui.dp(c, 16f)
@@ -303,6 +330,13 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
             lastEnabled = actionEnabled
             primary.alpha = if (actionEnabled) 1f else 0.45f
             primary.isEnabled = actionEnabled
+        }
+        // 「进入投屏」旁边才给「退出」：没连上时主按钮是「开始连接 / 停止等待」，
+        // 那两种状态下退出和「停止等待」是一个意思，多一颗只会让人犹豫按哪个。
+        val wantQuit = action == ACTION_ENTER_CAST
+        val hasQuit = quit.visibility == View.VISIBLE
+        if (wantQuit != hasQuit) {
+            quit.visibility = if (wantQuit) View.VISIBLE else View.GONE
         }
     }
 

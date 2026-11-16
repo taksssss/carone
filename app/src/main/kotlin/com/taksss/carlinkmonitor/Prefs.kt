@@ -286,6 +286,24 @@ internal class Prefs(c: Context) {
         return if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
     }
 
+    /**
+     * 上一次浏览器**全屏**时的物理像素尺寸；`0` = 还没报过。
+     *
+     * 为什么要跨进程记：浏览器页面要连上之后才会 `VW` 上报视口，而握手比它早。
+     * 不记的话，每次重启应用，第一次握手只能拿**手机屏**去谈 —— 现场表现就是
+     * 「每次重启后，浏览器投屏分辨率又变回手机分辨率」。
+     */
+    fun browserW(): Int = sp.getInt("browserW", 0)
+
+    fun browserH(): Int = sp.getInt("browserH", 0)
+
+    fun setBrowserViewport(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) {
+            return
+        }
+        sp.edit().putInt("browserW", w).putInt("browserH", h).commit()
+    }
+
     /** `-1` 写回「没选过」，让默认档重新生效。 */
     fun setSizeMode(v: Int) {
         val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
