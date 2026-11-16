@@ -3264,6 +3264,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 浏览器模式：进来就把服务和帧泵对齐 —— Surface 可能在别处被换过
             // （换分辨率、切后台回来），旧引用抓不到帧，必须按当前这块重挂。
             syncBrowserMode()
+            // 从别的页**进来**时放一遍反向动画：这一页从右侧推进来。
+            // 旋转 / 换主题导致的 showPage 不放 —— 那两种不是"进入"。
+            if (prev != PAGE_CAST && prefs?.browserMode() == true) {
+                enterBrowserPageAnimated()
+            }
         }
         if (p == PAGE_HOME) {
             refreshHome()
@@ -5091,6 +5096,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             layer.addView(ov, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
         }
         ov.visibility = View.VISIBLE
+        // 这块页面是**后来才挂上去**的：窗口的 inset 早在切页时就派发完了，
+        // 新子树不主动要一次的话拿不到（`setOnApplyWindowInsetsListener` 不会自己触发），
+        // 表现就是「浏览器模式那几个字跑到状态栏上面去了」。
+        ov.requestApplyInsets()
+        ov.post {
+            // 兜底：真拿不到回调（个别 ROM 上 addView 之后不重派发），直接问窗口要一次
+            if (ov.paddingTop == 0) {
+                applyBrowserPageInsets(ov)
+            }
+        }
+        // 这块页面是**后来才挂上去**的：窗口的 inset 早在切页时就派发完了，
+        // 新子树不主动要一次的话拿不到（`setOnApplyWindowInsetsListener` 不会自己触发），
+        // 表现就是「浏览器模式那几个字跑到状态栏上面去了」。
+        ov.requestApplyInsets()
+        ov.post {
+            // 兜底：真拿不到回调（个别 ROM 上 addView 之后不重派发），直接问窗口要一次
+            if (ov.paddingTop == 0) {
+                applyBrowserPageInsets(ov)
+            }
+        }
         // 调试栏（HUD + 按钮块）是同一个容器里**先**加进去的，这块状态卡后加，
         // 于是把它盖住了 —— 浏览器模式下就「调试模式点了没反应」。
         // 把顶栏提到最前：参数和按钮永远压在卡片之上。
@@ -5100,6 +5125,44 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         browserUrlText?.text = browserUrls()
         ui.removeCallbacks(browserTick)
         ui.post(browserTick)
+    }
+
+    /**
+     * 把系统栏 / 刘海的高度直接写成这块页面的内边距。
+     *
+     * 只在 [showBrowserOverlay] 里当兜底用：正常路径是 `Ui.padForSystemBars(page)`
+     * 那个监听器在 inset 变化时自己更新；这里只是在"新子树拿不到首次派发"时补一次。
+     */
+    private fun applyBrowserPageInsets(v: View) {
+        val ins = root?.rootWindowInsets ?: return
+        val i = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        if (i.top == 0 && i.bottom == 0 && i.left == 0 && i.right == 0) {
+            return
+        }
+        v.setPadding(i.left, i.top, i.right, i.bottom)
+    }
+
+    /**
+     * 进浏览器页：这一页从屏幕右侧推进来（= 侧滑返回的反向）。
+     *
+     * 只动这一页本身，不动底下的首页：首页在 [showPage] 里已经收起来了，
+     * 反向播放"上一页退出"没有意义，观众要看到的是"新的一页盖上来"。
+     */
+    private fun enterBrowserPageAnimated() {
+        val ov = browserOverlay ?: return
+        val r = root
+        val w = (if (r != null && r.width > 0) r.width
+        else resources.displayMetrics.widthPixels).toFloat()
+        ov.translationX = w
+        ov.alpha = 1f
+        ov.post(
+            Runnable {
+                ov.animate().translationX(0f)
+                    .setDuration(260)
+                    .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+                    .start()
+            }
+        )
     }
 
     private fun hideBrowserOverlay() {
@@ -5132,17 +5195,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             backToHome()
             return
         }
-        val anim = PathInterpolator(0.2f, 0f, 0f, 1f)
-        iv.animate().translationX(iv.width.toFloat()).alpha(0.88f)
-            .setDuration(220).setInterpolator(anim)
-            .withEndAction {
+        // 从 0 补到 1：和侧滑松手走同一套（240ms 走完，曲线一致）
+        val va = android.animation.ValueAnimator.ofFloat(0f, 1f)
+        va.duration = 240L
+        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+        va.addUpdateListener { a -> applyBackFollow((a.animatedValue as Float)) }
+        va.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(a: android.animation.Animator) {
                 dropBackShot()
                 revealHome(1f)
                 backToHome()
             }
-            .start()
-        pager?.animate()?.translationX(0f)?.scaleX(1f)?.scaleY(1f)?.alpha(1f)
-            ?.setDuration(220)?.setInterpolator(anim)?.start()
+        })
+        va.start()
     }
 
     private fun raiseHintForBrowserPage(on: Boolean) {
@@ -6537,26 +6602,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
 
                 override fun onBackProgressed(e: android.window.BackEvent) {
-                    val iv = backShotView ?: return
-                    val p = e.progress
-                    // 标准预测式返回：这一页往右滑（四角收圆、略微缩小），
-                    // 下一层从**左侧**往中间推。
-                    // **不许淡出**：这一页一透明，底下的投屏层（浏览器画面）就透出来了 ——
-                    // 现场看到的就是「最底层又透了浏览器模式的内容」。
-                    iv.translationX = p * iv.width
-                    val shrink = 1f - 0.04f * p
-                    iv.scaleX = shrink
-                    iv.scaleY = shrink
-                    revealHome(p)
+                    if (backShotView == null) {
+                        return
+                    }
+                    // 位移、圆角、压暗全在 applyBackFollow 里 —— 松手补完也用同一套
+                    applyBackFollow(e.progress)
                 }
 
                 override fun onBackCancelled() {
-                    endBackFollow(commit = false)
+                    settleBackFollow(commit = false)
                 }
 
                 override fun onBackInvoked() {
                     if (backShotView != null) {
-                        endBackFollow(commit = true)
+                        settleBackFollow(commit = true)
                         return
                     }
                     handleBack()
@@ -6570,6 +6629,41 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var backShotView: ImageView? = null
 
     private var backShotBmp: Bitmap? = null
+
+    /** 盖在首页上的那层暗色：跟着手指由暗到亮（1-p），这是标准预测式返回的样子。 */
+    private var backScrim: View? = null
+
+    /** 截图当前的圆角半径（px）。**跟着进度长**：起手是 0，滑到底才收圆。 */
+    private var backShotRadius = 0f
+
+    /** 当前进度（0..1）。松手时从这里补完剩下的距离，不会"啪"一下跳过去。 */
+    private var backFollowProgress = 0f
+
+    /**
+     * 把跟手动画摆到第 p 帧。**所有位移都在这里**，手势、松手补完、取消回弹共用一套。
+     *
+     * ```
+     * 这一页(截图)   translationX: 0 → 宽     scale: 1 → 0.96    圆角: 0 → 18dp   alpha 恒 1
+     * 首页           translationX: -22% 宽 → 0  scale: 0.94 → 1
+     * 压暗层         alpha: 0.45 → 0           （首页"由暗到亮"地出现）
+     * ```
+     * **不许淡出这一页**：一透明，底下的投屏层（浏览器画面）就透出来了。
+     */
+    private fun applyBackFollow(p: Float) {
+        backFollowProgress = p
+        val iv = backShotView
+        if (iv != null) {
+            iv.translationX = p * iv.width
+            val shrink = 1f - 0.04f * p
+            iv.scaleX = shrink
+            iv.scaleY = shrink
+            // 起手时不收圆：整屏就是整屏，圆角是"被推走"才长出来的
+            backShotRadius = dp(18).toFloat() * p
+            iv.invalidateOutline()
+        }
+        backScrim?.alpha = 0.45f * (1f - p)
+        revealHome(p)
+    }
 
     /**
      * 首页「露出来」到第 p 帧：0 = 还没进来，1 = 正好落定。
@@ -6606,6 +6700,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (backShotView != null || ov.width <= 0 || ov.height <= 0) {
             return
         }
+        val r = root as? FrameLayout ?: return
         val bmp = try {
             Bitmap.createBitmap(ov.width, ov.height, Bitmap.Config.ARGB_8888)
         } catch (t: Throwable) {
@@ -6628,58 +6723,74 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 留出的空隙只能看到页面底色 —— 不收起的话那里露的是浏览器画面。
         castLayer?.visibility = View.INVISIBLE
 
+        // 压暗层：首页"由暗到亮"地出现（见 applyBackFollow）
+        val scrim = View(this)
+        scrim.setBackgroundColor(Color.BLACK)
+        scrim.alpha = 0f
+        r.addView(
+            scrim, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         val iv = ImageView(this)
         iv.scaleType = ImageView.ScaleType.FIT_XY
         iv.setImageBitmap(bmp)
-        // 截图也带一点圆角：系统预测式返回里，正在退出的那一页四角是收圆的
+        // 圆角**跟着进度长**：起手是整屏、滑走才收圆（标准的预测式返回就是这样）
         iv.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, o: Outline) {
-                o.setRoundRect(0, 0, v.width, v.height, dp(18).toFloat())
+                o.setRoundRect(0, 0, v.width, v.height, backShotRadius)
             }
         }
         iv.clipToOutline = true
-        val r = root as? FrameLayout
-        if (r == null) {
-            bmp.recycle()
-            return
-        }
         r.addView(
             iv, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        backScrim = scrim
         backShotView = iv
         backShotBmp = bmp
-        revealHome(0f)
+        applyBackFollow(0f)
         AppLog.i("WEB", "Back gesture on the browser page: following the finger back to home")
     }
 
     /**
-     * 结束跟手：`commit` = 松手了（回首页），否则手势取消（弹回原位）。
+     * 松手 / 取消：**把剩下的距离补完**（不是直接跳过去）。
+     *
+     * 之前 `onBackInvoked` 直接扔截图 + 切页，从 60% 一把跳到结束，看起来像"闪了一下"。
+     * 现在按剩余距离算时长（220ms 走完全程，最少 90ms），用同一条曲线补完。
      */
-    private fun endBackFollow(commit: Boolean) {
-        val iv = backShotView ?: return
-        if (commit) {
-            dropBackShot()
-            revealHome(1f)
-            backToHome()
+    private fun settleBackFollow(commit: Boolean) {
+        if (backShotView == null) {
+            if (commit) {
+                backToHome()
+            }
             return
         }
-        // 取消：首页缩回去（和滑出去对称），再把「浏览器模式那一页」露回来
-        pager?.animate()?.translationX(0f)?.scaleX(0.94f)?.scaleY(0.94f)
-            ?.setDuration(160)?.setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))?.start()
-        iv.animate().translationX(0f).alpha(1f)
-            .setDuration(160)
-            .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-            .withEndAction {
+        val from = backFollowProgress
+        val to = if (commit) 1f else 0f
+        val span = kotlin.math.abs(to - from)
+        val va = android.animation.ValueAnimator.ofFloat(from, to)
+        va.duration = (span * 220f).toLong().coerceIn(90L, 220L)
+        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+        va.addUpdateListener { a -> applyBackFollow((a.animatedValue as Float)) }
+        va.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(a: android.animation.Animator) {
                 dropBackShot()
                 revealHome(1f)
-                // 取消：回到「浏览器模式那一页」，首页重新收起来、投屏层放回来
-                pager?.visibility = View.GONE
-                navBar?.view?.visibility = View.GONE
-                castLayer?.visibility = View.VISIBLE
+                if (commit) {
+                    backToHome()
+                } else {
+                    // 取消：回到「浏览器模式那一页」，首页重新收起来、投屏层放回来
+                    pager?.visibility = View.GONE
+                    navBar?.view?.visibility = View.GONE
+                    castLayer?.visibility = View.VISIBLE
+                }
             }
-            .start()
+        })
+        va.start()
     }
 
     private fun dropBackShot() {
@@ -6687,11 +6798,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         backShotView = null
         (iv.parent as? ViewGroup)?.removeView(iv)
         iv.setImageDrawable(null)
+        val sc = backScrim
+        backScrim = null
+        (sc?.parent as? ViewGroup)?.removeView(sc)
         val b = backShotBmp
         backShotBmp = null
         if (b != null && !b.isRecycled) {
             b.recycle()
         }
+        backShotRadius = 0f
+        backFollowProgress = 0f
     }
 
     /**
