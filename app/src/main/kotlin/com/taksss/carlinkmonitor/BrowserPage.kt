@@ -204,6 +204,7 @@ function connect(){
     if(ws!==s) return;
     ws=null;
     dropAudio();
+    rtcStop();
     stopSink();
     shown=0;
     var wait=Math.min(500+wsTries*400,3000);
@@ -230,6 +231,23 @@ function onText(s){
   if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
   if(s==='BUSY'){ tipShow('已经有一个页面在放画面了\n请关掉其它标签页再试'); return; }
   if(s==='ARESET'){ dropAudio(); return; }
+  if(has(s,'ANS ')){
+    if(rtc){
+      try{
+        rtc.setRemoteDescription({type:'answer', sdp:s.substring(4)})
+           .catch(function(e){ warn('rtc-answer'); rtcStop(); startMse(); });
+      }catch(e){ warn('rtc-answer'); rtcStop(); startMse(); }
+    }
+    return;
+  }
+  if(has(s,'ERR ')){
+    // 车机那边说 WebRTC 起不来（没有工厂/ICE 不通）：别干等，直接退缓冲播放
+    warn('rtc-err');
+    rtcStop();
+    if(sink && sink.kind==='rtc') sink=null;
+    startMse();
+    return;
+  }
   if(s==='VRESET'){ recover('server-reset'); return; }
   if(has(s,'CFG ')){
     var p=s.split(' ');
@@ -368,12 +386,45 @@ function onUp(e){
 }
 
 // ---------------------------------------------------------------- 鼠标滚轮
-// 手机应用只认触摸，没有"滚轮"这个概念。所以滚轮要**翻译成一次上下滑动**：
-// 按下 → 若干次移动 → 抬起。方向和幅度按 deltaY 走，一格约 12% 画面高度。
+// 手机应用只认触摸，没有"滚轮"这个概念，所以滚轮要**翻译成一次上下滑动**。
 //
-// 为什么不直接发一条大跳变：地图/列表按"手指移动"做惯性滚动，一步跳到终点
-// 只会被当成一次点击拖动，滚不起来。
-var wheelP=null, wheelY=0, wheelTimer=0, lastWheelAt=0;
+// 但一步跳到目标位置会被应用当成"一次很猛的拖动"（地图直接飞出去、列表没有惯性）。
+// 这里做成**平滑滚动**：滚轮只改"目标位置"，每 16ms 用缓动朝目标走一小步，
+// 松手后停住再抬手指。速度比直觉慢一点，屏幕内容才跟得上眼睛。
+var wheelP=null, wheelY=0, wheelTarget=0, wheelStepTimer=0, wheelIdleTimer=0;
+
+function wheelEnd(){
+  if(wheelStepTimer){ clearTimeout(wheelStepTimer); wheelStepTimer=0; }
+  if(wheelIdleTimer){ clearTimeout(wheelIdleTimer); wheelIdleTimer=0; }
+  if(wheelP){ sendT(1,wheelP[0],wheelY); wheelP=null; }
+}
+
+// 收尾必须**自己安排**：以前靠「停手 180ms」那条计时器，如果那一刻还在缓动中，
+// 它直接 return 就再也没人负责抬起手指 —— 对端会一直按着，后续点击全废。
+function wheelScheduleEnd(ms){
+  if(wheelIdleTimer){ clearTimeout(wheelIdleTimer); wheelIdleTimer=0; }
+  wheelIdleTimer=later(function(){
+    wheelIdleTimer=0;
+    if(!wheelP) return;
+    if(Math.abs(wheelTarget-wheelY)>0.002){ wheelScheduleEnd(60); return; }
+    wheelEnd();
+  },ms);
+}
+
+function wheelTick(){
+  wheelStepTimer=0;
+  if(!wheelP) return;
+  var d=wheelTarget-wheelY;
+  if(Math.abs(d)<0.0015){
+    if(wheelY!==wheelTarget){ wheelY=wheelTarget; sendT(2,wheelP[0],wheelY); }
+    wheelScheduleEnd(120);       // 到位了：再等 120ms 收尾
+    return;
+  }
+  // 缓动：每 16ms 走剩余距离的 30% —— 起步快、收尾软，和真实惯性接近
+  wheelY+=d*0.30;
+  sendT(2,wheelP[0],wheelY);
+  wheelStepTimer=later(wheelTick,16);
+}
 
 function onWheel(e){
   if(!e) return;
@@ -387,19 +438,14 @@ function onWheel(e){
   if(!wheelP){
     wheelP=p;
     wheelY=p[1];
+    wheelTarget=p[1];
     sendT(0,p[0],wheelY);
   }
-  // 向下滚（deltaY>0）= 想看后面的内容 = 手指往上移（y 变小）
-  var step=-(e.deltaY||0)*0.0012;
-  wheelY=Math.max(0,Math.min(1,wheelY+step));
-  sendT(2,p[0],wheelY);
-  lastWheelAt=now();
-  if(wheelTimer) clearTimeout(wheelTimer);
-  // 停手 140ms 才算这一笔结束；连续滚动会一直续着同一笔（有惯性）
-  wheelTimer=later(function(){
-    if(wheelP){ sendT(1,p[0],wheelY); wheelP=null; }
-    wheelTimer=0;
-  },140);
+  // 向下滚（deltaY>0）= 想看后面的内容 = 手指往上移（y 变小）。
+  // 0.0006 是"一格 100 单位 ≈ 6% 画面高度"，比上一版慢一半。
+  wheelTarget=Math.max(0,Math.min(1,wheelTarget-(e.deltaY||0)*0.0006));
+  if(!wheelStepTimer) wheelStepTimer=later(wheelTick,16);
+  wheelScheduleEnd(180);
 }
 
 function bindTouch(){
@@ -710,8 +756,79 @@ var cctx=null, cw=0, chh=0, vvKeyOk=0;
 
 function startSink(){
   if(!vcfg || sink) return;
+  // 明文页面（8088）：浏览器不给 WebCodecs，先试 **WebRTC** —— 它的解码与抖动
+  // 缓冲全在浏览器自己的媒体管线里，不经过我们手写的 fMP4，也就不会花屏。
+  if(!window.VideoDecoder && startRtcSink()) return;
   if(window.VideoDecoder && window.EncodedVideoChunk && vcfg.avcc && startWc()) return;
   startMse();
+}
+
+// ---------------------------------------------------------------- WebRTC（明文页面）
+// 为什么明文要它：非安全上下文里没有 VideoDecoder，只剩 MediaSource 那条路 ——
+// 那条要我们自己对 fMP4、时间轴、关键帧负责，任何一个字节不对就是花屏。
+// WebRTC 把「拆包 → 抖动缓冲 → 解码 → 上屏」整段交给浏览器，手机这边负责编码。
+var rtc=null, rtcTries=0;
+
+function rtcStop(){
+  if(!rtc) return;
+  try{ rtc.close(); }catch(e){}
+  rtc=null;
+  try{ vv.srcObject=null; }catch(e){}
+}
+
+function startRtcSink(){
+  if(rtc || rtcTries>=2) return false;
+  if(location.protocol!=='http:') return false;         // https 上走 WebCodecs，比它更好
+  if(!window.RTCPeerConnection || !window.Promise) return false;
+  rtcTries++;
+  var pc=null;
+  try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ return false; }
+  rtc=pc;
+  try{ pc.addTransceiver('video',{direction:'recvonly'}); }catch(e){}
+  pc.ontrack=function(ev){
+    if(rtc!==pc) return;
+    try{
+      var st=(ev.streams && ev.streams[0]);
+      if(st && vv.srcObject!==st) vv.srcObject=st;
+      vv.style.display='block'; cv.style.display='none';
+      vv.play().catch(function(){});
+    }catch(e){}
+    markShown();
+  };
+  pc.oniceconnectionstatechange=function(){
+    if(rtc!==pc) return;
+    var st=pc.iceConnectionState;
+    if(st==='failed'||st==='disconnected'||st==='closed'){
+      warn('rtc-'+st);
+      rtcStop();
+      if(sink && sink.kind==='rtc'){ sink=null; }
+      startMse();               // 退回缓冲播放，至少还有画面
+    }
+  };
+  pc.createOffer().then(function(off){ return pc.setLocalDescription(off); })
+    .then(function(){
+      // 局域网候选几十毫秒就齐；等 800ms 兜底，避免某些实现一直不触发 null 候选
+      return new Promise(function(res){
+        var done=0;
+        function fin(){ if(!done){ done=1; res(); } }
+        pc.onicecandidate=function(e){ if(!e.candidate) fin(); };
+        setTimeout(fin,800);
+      });
+    })
+    .then(function(){
+      var sdp=pc.localDescription && pc.localDescription.sdp;
+      if(sdp) send('RTC '+sdp);
+    })
+    .catch(function(e){
+      warn('rtc-offer');
+      rtcStop();
+      startMse();
+    });
+  sink={kind:'rtc', dec:null, fr:0, fed:0, err:0, needKey:0,
+        push:function(){}, stop:function(){ rtcStop(); }, lastFed:0, lastOut:0};
+  tipShow('等待画面…（WebRTC）');
+  cfgPaint();
+  return true;
 }
 
 function stopSink(){
@@ -1329,8 +1446,10 @@ document.addEventListener('click',function(e){
 
 function cfgPaint(){
   if(cfgCodec){
-    cfgCodec.textContent = sink ? (sink.kind==='wc'?'H.264 · WebCodecs':'H.264 · 缓冲播放')
-                               : '等待参数集';
+    cfgCodec.textContent = sink
+        ? (sink.kind==='wc' ? 'H.264 · WebCodecs'
+           : (sink.kind==='rtc' ? 'H.264 · WebRTC' : 'H.264 · 缓冲播放'))
+        : '等待参数集';
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';
@@ -1386,7 +1505,7 @@ document.addEventListener('webkitfullscreenchange',function(){
 window.addEventListener('resize',onViewportChanged,false);
 window.addEventListener('orientationchange',onViewportChanged,false);
 window.addEventListener('pagehide',function(){
-  if(wheelP){ sendT(1,wheelP[0],wheelY); wheelP=null; }
+  wheelEnd();
   if(down){ sendT(1,lx,ly); down=false; }
   stopSink();
   if(anode){ try{ anode.port.postMessage({reset:true}); }catch(e){} }

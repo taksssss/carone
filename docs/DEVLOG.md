@@ -17353,3 +17353,122 @@ Android 的约定（`POINTER_DOWN|1<<8` = 261、`POINTER_UP|1<<8` = 262）。页
   `Browser two-finger action=261/2/262`。
 - 滚轮上下滚 → 手机上对应内容跟着滚。
 - 8088：`http://<ip>:8088` 能打开，走缓冲播放（`P dec=mse`）。
+
+---
+
+## 第 179 章 明文页面改走 WebRTC；滚轮改平滑
+
+### 179.1 为什么明文要 WebRTC
+
+8088 是明文入口，非安全上下文里浏览器不给 `VideoDecoder`，只剩 MediaSource 那一条
+路 —— 而那条路要我们自己负责 fMP4 封装、时间轴、关键帧，176 章我们已经知道它的
+后果：花屏。WebRTC 把「拆包 → 抖动缓冲 → 解码 → 上屏」整段交给浏览器自己的媒体
+管线，手机这边只负责编码，天然绕开了我们最不可靠的那一段。
+
+于是链路变成：
+
+```
+https://ip:8099   WebCodecs（直传，手机不解码）        ← 首选
+http://ip:8088    WebRTC（手机解码到 OES 纹理 → 编码） ← 明文/老浏览器
+                  失败 → 缓冲播放（MediaSource）
+```
+
+### 179.2 接法
+
+**页面**（`BrowserPage.startRtcSink`）：
+`RTCPeerConnection({iceServers:[]})` → `addTransceiver('video',{recvonly})` →
+`createOffer` → 等候选收齐（800ms 兜底）→ `RTC <sdp>`；收到 `ANS <sdp>` 就
+`setRemoteDescription`，`ontrack` 把 `srcObject` 挂到 `<video>` 上。
+ICE 变 `failed/disconnected/closed` → 自己 `rtcStop()` 并退 `startMse()`
+（有画面比没画面强）。`ERR ...` 同理。
+
+**服务端**：`RTC <offer>` → `Listener.onRtcOffer(offer)` → 回 `ANS <answer>`；
+拿不到就回 `ERR rtc-unavailable`。原来这条分支只会回 `GO`（当成老页面）。
+
+**手机端**：`onRtcOffer` 里先把 `rtcWanted` 置真，**让本机解码跑起来**
+（`startDecoder` 里那句「浏览器模式一律不解码」现在多了 `&& !rtcWanted`），
+解码器输出面用 `rtcVideo.surface()`（OES 纹理），编码器直接吃纹理。
+`onAccessUnit` 在转发之外**再喂一次本机解码器**，只在这时发生。
+`ensureRtcVideo()` 里那条「10 秒连不上就切 MJPEG」改成「告诉页面，让它退缓冲播放」
+—— MJPEG 那条管线 172 章就删了，切过去只会得到黑屏。
+
+### 179.3 「WebRTC 能不能裸传 H.264」
+
+**可以，但要自己写编码器。** `libs/jar/webrtc-150.jar` 里 `org.webrtc.VideoEncoder`
+是公开接口（`initEncode/encode/release/createNativeVideoEncoder`）。做法是：
+
+1. 自定义 `VideoEncoderFactory`，返回一个 Java 编码器；
+2. `createNativeVideoEncoder()` 返回 `0` —— libwebrtc 就会走 Java 实现，不再调 native；
+3. `encode(frame, info)` 里**不看像素**，把手上那份现成的 H.264 AU 塞进
+   `EncodedImage`（Annex-B，带 SPS/PPS 的 IDR 标 `FrameType.KEY`），用
+   `frame.getTimestampNs()` 当时间戳，回调 `onEncodedFrame`。
+
+这样 RTP 包里的就是**对端原来那一路 H.264**，不解码、不重编码，画质和延迟与
+https 那条直传一致。风险在于这套 Java 编码器路径依赖 libwebrtc 的 wrapper 行为
+（丢帧/请求关键帧/码率分配都要自己兜），而且必须真机验证，所以这一版**没有做**。
+先跑通「解码 → 硬件编码 → RTP」，确认局域网稳定，再决定要不要换成裸传。
+
+### 179.4 滚轮改平滑
+
+上一版每个滚轮事件直接跳 12% 画面高度，看起来是一跳一跳的。现在：
+
+- 滚轮只改**目标位置**，每 16ms 用缓动走剩余距离的 30%（起步快、收尾软）；
+- 一格约 **6%** 画面高度（原来的一半，慢一点更好跟）；
+- 停手后等 180ms、且已经走到目标才抬起手指。
+
+顺手修了一个真 bug：原来负责收尾的计时器在「还在缓动」时直接 return，之后**再也
+没人负责抬起手指** —— 对端会一直按着，后续点击全废。现在收尾由
+`wheelScheduleEnd()` 自己重排，走到目标后再等 120ms 结束。
+
+### 179.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **149 classes** |
+| `build-test.sh` | **498 / 0** |
+| `.tmp/mse_test.js` | **26 / 0** |
+| 页面桩九种场景 | **32 / 35 / 35 / 38 / 37 / 35 / 31 / 35 / 35 项，0 失败** |
+| 明文探针（`.tmp/probe_rtc.js`） | 页面在 `http` 下确实发出 `RTC v=0 fake-offer`，无异常 |
+| 新增断言 | 滚轮先按下、平滑推进（多次 MOVE、y 单调）、最后一定抬手 |
+
+出包 195（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变，可覆盖安装。
+
+### 179.6 真机判据
+
+- `http://<ip>:8088`：页面先发 `RTC <offer>`，日志里出现
+  `RTC offer from the page` 与 `Browser video: ...`；`P dec=rtc`、
+  齿轮里显示「H.264 · WebRTC」。
+- 若 ICE 不通：日志 `No ICE connection in 10s, telling the page to fall back`，
+  页面自动转 `dec=mse`（能看，但就是老样子）。
+- `https://ip:8099` 完全不受影响，仍然是 `dec=wc`。
+- 滚轮：屏幕内容平滑滚动，松手后不会「黏住」（日志里每笔最后一条是 `T 1`）。
+
+### 179.7 差点又白做一次：R8 把整条 RTC 路径当死代码删了
+
+第一版接完、编译通过、页面也真的发出了 `RTC <offer>`，但出包后抽查 dex：
+
+```
+Local decoder -> WebRTC texture      MISS
+Cannot start WebRTC                  MISS
+Feeding the local decoder for WebRTC MISS
+```
+
+代码写了、编译过了、**没进包**。原因是可证明的死代码：
+
+1. `Rtc.ensure()` 从 175 章起就没有调用点了 → `Rtc.factory()` 恒为 null；
+2. R8 顺着 `factory == null` 一路推下去，判定 `startRtcForBrowser()` **必然返回 null**；
+3. 于是整段被删，连日志字符串一起没了。
+
+表现会是「http 页面仍旧退到缓冲播放、仍旧花屏」，而日志里看不出任何异常 ——
+这种"改了个寂寞"比改错更难查。
+
+修法：在 `startRtcForBrowser()` 开头补 `Rtc.ensure(this)`（工厂初始化回来了，
+字段不再可证明为常量），并**把 RTC 的启动从 `startDecoder()` 的 else 分支移到
+`onRtcOffer()` 直接调用** —— 那条 else 分支同样挂在 `decodeOnRtc` 上，也一并被裁掉了。
+
+复核方式固定下来：**出包后必须在 dex 里抽查关键字面量**，不能只看编译通过。
+
+```
+$ python -c "b=open('classes.dex','rb').read(); print(b.find(b'Local decoder -> WebRTC texture'))"
+2893499
+```

@@ -177,6 +177,9 @@ class WebBridge(
     /** 曾经有几个页面连上来过（只用于日志）。 */
     private var videoClients = 0
 
+    /** 这一轮会话里收到过几次 RTC offer（只用于日志，前三次打全）。 */
+    private var rtcOffers = 0
+
     /** 当前连着几个浏览器。首页/投屏页可以据此说「已连上 N 个浏览器」。 */
     fun clientCount(): Int = synchronized(clients) { clients.size }
 
@@ -959,17 +962,25 @@ class WebBridge(
                 s == "S0" -> {
                     soundOn = false
                 }
-                // **老页面在用已经删掉的那两条路。**
+                // 明文页面（8088）的 WebRTC 信令：`RTC <offer>` → `ANS <answer>`。
                 //
-                // 改协议之后，浏览器里可能还跑着更新前就打开着的那个页面（页面是内存里
-                // 的脚本，App 更新不会让它重载）。它会先发 `RTC <offer>`，再发 `MJ`，
-                // 而这两条在服务端已经不存在了 —— 表现就是「只有声音、没有画面，
-                // 还弹了一句切兼容模式」。
-                //
-                // 页面认识 `GO`（= 整页重载），发它一条就自愈了。
-                s.startsWith("RTC ") || s == "MJ" -> {
-                    AppLog.w("WEB", "This page is from an older build (it still speaks "
-                            + "RTC/MJPEG); asking it to reload")
+                // 为什么明文走 RTC：非安全上下文没有 WebCodecs，只剩 MediaSource，
+                // 而那条路的花屏我们已经在 176 章见识过。RTC 把拆包/抖动缓冲/解码
+                // 全交给浏览器，手机这边只负责编码。
+                s.startsWith("RTC ") -> {
+                    if (rtcOffers++ < 3) {
+                        AppLog.i("WEB", "RTC offer from the page (" + s.length + "B)")
+                    }
+                    val ans = listener.onRtcOffer(s.substring(4))
+                    if (ans == null) {
+                        sendText("ERR rtc-unavailable")
+                    } else {
+                        sendText("ANS " + ans)
+                    }
+                }
+                // 老页面的 MJPEG 请求：直接让它重载（那条管线早就没有了）
+                s == "MJ" -> {
+                    AppLog.w("WEB", "A page is still asking for MJPEG; asking it to reload")
                     sendText("GO")
                 }
                 // 页面自检：`P ready=1 ap=.. stall=.. seek=.. quota=.. reset=.. q=.. vw=.. t=.. buf=a-b/n`
