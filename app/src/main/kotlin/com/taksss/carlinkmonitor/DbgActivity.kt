@@ -3201,7 +3201,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 根布局的底色：投屏页必须是黑（画面之外那些边就该是黑的），
             // 其余几页跟着主题走。之前一律写死 Color.BLACK —— 浅色主题下任何一次
             // 重排都会先闪一块黑。
-            root?.setBackgroundColor(Color.BLACK)
+            // 浏览器模式没有画面要铺满整屏：底色用页面底色（亮色主题下不该闪一块黑）
+            root?.setBackgroundColor(
+                if (prefs?.browserMode() == true) Ui.SURFACE else Color.BLACK
+            )
         } else {
             // 首页 / 设置 / 关于：放开常亮，让系统照常息屏
             keepScreenOn(false)
@@ -3306,7 +3309,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (inPip) {
             return
         }
-        if (page == PAGE_CAST) {
+        // 浏览器模式那块屏是一个普通页面（地址 + 说明 + 四个按钮），不是画面：
+        // 系统栏照常显示，页头才不会被状态栏压住。
+        if (page == PAGE_CAST && !(prefs?.browserMode() == true)) {
             hideSystemBars()
         } else {
             showSystemBars()
@@ -3787,6 +3792,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun sizeModePref(): Int {
         val p = prefs ?: return Prefs.SIZE_UNSET
         return if (p.browserMode()) p.browserSizeMode() else p.sizeMode()
+    }
+
+    /** 记着的「随车联设置」那一对（内存优先，其次持久化）；没有就是 `{0, 0}`。 */
+    private fun knownPeerProfile(): IntArray {
+        val live = link?.peerProfile() ?: intArrayOf(0, 0)
+        if (live[0] > 0 && live[1] > 0) {
+            return live
+        }
+        val p = prefs ?: return intArrayOf(0, 0)
+        val w = p.peerW()
+        val h = p.peerH()
+        return if (w > 0 && h > 0) intArrayOf(w, h) else intArrayOf(0, 0)
     }
 
     /** 写回**当前模式那一份**尺寸档（见 [sizeModePref]）。 */
@@ -4545,6 +4562,33 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun applyBrowserSizeMode(scaled: Boolean) {
         val lk = link ?: return
+        // **车联里有用户手动设的分辨率时，跟着它走**（= 「随车联设置」）。
+        //
+        // 这时候按我们自己的缩放/屏幕去请求是白费：Car+ 在手动档位下不采纳，还会弹一个
+        // 「需要确认修改分辨率」—— 那个框整块画面都点不动。用户的原话是
+        // 「用户手动设置了分辨率的话，就切到随车联设置，而不是又回到缩放分辨率」。
+        val peer = knownPeerProfile()
+        if (peer[0] > 0 && peer[1] > 0) {
+            prefs?.setPeerProfile(peer[0], peer[1])
+            lk.setPeerProfile(peer[0], peer[1])
+            lk.setSizeMode(Prefs.SIZE_UNSET)
+            prefs?.setBrowserSizeMode(Prefs.SIZE_UNSET)
+            syncEncodeSize()
+            val got = lk.encodeSize()
+            updateHomeRes()
+            AppLog.i("WEB", "Browser asked for the " + (if (scaled) "scaled" else "screen")
+                    + " size mode, but the peer has its own profile "
+                    + peer[0] + "x" + peer[1] + " -> following it; 0x18007 will ask for "
+                    + got[0] + "x" + got[1])
+            val what = "随车联设置（" + got[0] + "×" + got[1] + "）"
+            if (castingLive() || lk.connectedCount() > 0) {
+                hint("车联已设定分辨率，已切到" + what + "，正在重连…")
+                reconnect(false)
+            } else {
+                hint("车联已设定分辨率，已切到" + what + "，下次连接生效")
+            }
+            return
+        }
         val mode = if (scaled) Prefs.SIZE_SCALED else Prefs.SIZE_SCREEN
         prefs?.setPeerProfile(0, 0)
         lk.relearnSize()
@@ -4821,19 +4865,29 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 浏览器模式下本机不显示任何画面（画面和触摸都在车机浏览器里），这块屏只回答
         // 一个问题：去哪儿打开。所以它按首页那套 Coui 版式做 —— 页底色 + 分组卡 +
         // 页头，跟着亮/暗主题走；不再是原来那块黑底、居中白字的投屏浮层。
-        val page = ScrollView(this)
+        // 外面套一层 FrameLayout：滚动内容 + **钉在底部**的那排按钮。
+        // 系统栏照常显示，所以 inset 加在这一层上 —— 内容与按钮一起让开状态栏/导航栏。
+        val page = FrameLayout(this)
         page.background = Ui.pageBg(this)
-        page.isFillViewport = true
-        page.overScrollMode = View.OVER_SCROLL_ALWAYS
-        page.isVerticalScrollBarEnabled = false
-        page.clipToPadding = false
         Ui.padForSystemBars(page)
+
+        val scroll = ScrollView(this)
+        scroll.isFillViewport = true
+        scroll.overScrollMode = View.OVER_SCROLL_ALWAYS
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.clipToPadding = false
+        page.addView(
+            scroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
         val body = LinearLayout(this)
         body.orientation = LinearLayout.VERTICAL
         val padH = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
-        body.setPadding(padH, Ui.dp(this, 8f), padH, Ui.dp(this, 28f))
-        page.addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
+        // 底部留 96dp：那排按钮钉在底部，最后一张卡不能被它压住
+        body.setPadding(padH, Ui.dp(this, 8f), padH, Ui.dp(this, 96f))
+        scroll.addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
         body.addView(Ui.pageHeader(this, "浏览器模式", "在车机的浏览器里打开下面的地址"))
 
         // ------------------------------------------------ 连接状态
@@ -4901,15 +4955,34 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
         // ------------------------------------------------ 四个动作
         //
-        // 与调试栏那几颗**完全一致**：首页 / 断开 / 重连 / 退出。放在页面最下面
-        // 而不是浮在底部：这块屏是页面，浮层会跟滚动内容打架（也挡着说明文字）。
+        // 与调试栏那几颗**完全一致**：首页 / 断开 / 重连 / 退出。
         // 四个都不加强调色 —— 这里没有一个「默认该按」的动作。
+        // **钉在底部**，不跟着内容滚：四个动作是这一页的出口，滚到哪儿都该在；
+        // 底色铺页面色 + 一条极淡的分隔线，内容从下面滚过去时被挡住，不透出半行字。
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
-        val barLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
-        barLp.topMargin = Ui.dp(this, 22f)
-        body.addView(bar, barLp)
+        val barPadH = Ui.dp(this, 14f)
+        bar.setPadding(barPadH, Ui.dp(this, 10f), barPadH, Ui.dp(this, 14f))
+        // 一条 0.7dp 的分隔线把它和滚动内容分开（Coui 的分隔线只负责断行，不参与层级）
+        val dock = LinearLayout(this)
+        dock.orientation = LinearLayout.VERTICAL
+        dock.background = Ui.pageBg(this)
+        val line = View(this)
+        line.setBackgroundColor(Ui.OUTLINE_VARIANT)
+        dock.addView(
+            line, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                max(1, (resources.displayMetrics.density * 0.7f).roundToInt())
+            )
+        )
+        dock.addView(bar, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        page.addView(
+            dock, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+            )
+        )
         addBrowserAction(bar, "首页", false) {
             // 链路不动、浏览器会话也不停：只是回去看首页（地址、状态、改设置）。
             backToHome()
@@ -4965,6 +5038,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 于是把它盖住了 —— 浏览器模式下就「调试模式点了没反应」。
         // 把顶栏提到最前：参数和按钮永远压在卡片之上。
         topArea?.bringToFront()
+        // 提示胶囊也提到页面之上，并抬高底距 —— 底下那排按钮会把它压住、挡住
+        raiseHintForBrowserPage(true)
         browserUrlText?.text = browserUrls()
         ui.removeCallbacks(browserTick)
         ui.post(browserTick)
@@ -4972,7 +5047,27 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun hideBrowserOverlay() {
         browserOverlay?.visibility = View.GONE
+        raiseHintForBrowserPage(false)
         ui.removeCallbacks(browserTick)
+    }
+
+    /**
+     * 浏览器页上，提示胶囊要抬到页面之上并抬高底距。
+     *
+     * 那块页面是不透明的、还盖着底部的四颗按钮：不提到最前就完全看不见，
+     * 不提底距就会压在按钮上。
+     */
+    private fun raiseHintForBrowserPage(on: Boolean) {
+        val h = hint ?: return
+        val lp = h.layoutParams as? FrameLayout.LayoutParams ?: return
+        val want = dp(if (on) 104 else 26)
+        if (lp.bottomMargin != want) {
+            lp.bottomMargin = want
+            h.layoutParams = lp
+        }
+        if (on) {
+            h.bringToFront()
+        }
     }
 
     /**
@@ -6232,7 +6327,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (page == PAGE_CAST) {
             // 浏览器模式这块屏只是一张说明页，四个动作（首页/断开/重连/退出）都在
             // 页面下面 —— 侧边返回直接回首页，不再弹「投屏中」那个三选一。
-            if (browserPass()) {
+            // 判据用设置而不是 [browserPass]：服务万一没起来（web == null），这块屏
+            // 依然是那张说明页，返回照样该回首页。
+            if (prefs?.browserMode() == true) {
                 backToHome()
                 return
             }
@@ -6343,25 +6440,126 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (Build.VERSION.SDK_INT >= 34) {
             return object : android.window.OnBackAnimationCallback {
                 override fun onBackStarted(e: android.window.BackEvent) {
-                    // 什么都不做：跟手动画要么由系统播（系统回调是 dispatch 目标时），
-                    // 要么根本不该有（松手进画中画 / 弹菜单，转场在提交那一刻）。
+                    // **只有浏览器模式那块屏跟手**：它是一张页面，侧滑本来就该是
+                    // 「这一页滑走、首页露出来」。投屏画面/画中画/日志面板没有上一页可露，
+                    // 保持原来的做法（松手才动作）。
+                    if (backFollowable()) {
+                        beginBackFollow()
+                    }
                 }
 
                 override fun onBackProgressed(e: android.window.BackEvent) {
-                    // 同上。把 progress 喂 pager 那套随「子页滑回首页」
-                    // 一起退役了 —— 现在子页返回也是直接回桌面。
+                    val iv = backShotView ?: return
+                    iv.translationX = e.progress * iv.width
                 }
 
                 override fun onBackCancelled() {
-                    // 同上：没有我们自己的位移需要回弹。
+                    endBackFollow(commit = false)
                 }
 
                 override fun onBackInvoked() {
+                    if (backShotView != null) {
+                        endBackFollow(commit = true)
+                        return
+                    }
                     handleBack()
                 }
             }
         }
         return android.window.OnBackInvokedCallback { handleBack() }
+    }
+
+    /** 侧滑跟手时压在最上面的那张页面截图（手势结束就回收）。 */
+    private var backShotView: ImageView? = null
+
+    private var backShotBmp: Bitmap? = null
+
+    /** 这一眼返回是不是「浏览器模式那一页 → 首页」。 */
+    private fun backFollowable(): Boolean =
+        page == PAGE_CAST && prefs?.browserMode() == true && !inPip && !logPanelOpen()
+
+    /**
+     * 开始跟手：把浏览器那一页拍成一张图，压在首页之上跟着手指往右滑。
+     *
+     * **为什么不直接平移页面本身**：页面底下是投屏层，SurfaceView 在自己的合成层上，
+     * 平移一个 View 露出来的是黑色而不是首页。而首页那一摞（`pager` + 底栏）本来就压在
+     * 投屏层**上面** —— 只要把它显示出来、再压一张页面截图在它上面平移，就正好是
+     * 标准的「上一页滑走、下面那页露出来」。
+     */
+    private fun beginBackFollow() {
+        val ov = browserOverlay ?: return
+        if (backShotView != null || ov.width <= 0 || ov.height <= 0) {
+            return
+        }
+        val bmp = try {
+            Bitmap.createBitmap(ov.width, ov.height, Bitmap.Config.ARGB_8888)
+        } catch (t: Throwable) {
+            null
+        } ?: return
+        try {
+            ov.draw(Canvas(bmp))
+        } catch (t: Throwable) {
+            bmp.recycle()
+            return
+        }
+        // 底下那页先摆好：页码回首页、数据刷一遍（地址和状态可能刚变过）
+        pager?.setPage(0, animate = false)
+        navBar?.select(0)
+        refreshHome()
+        pager?.visibility = View.VISIBLE
+        navBar?.view?.visibility = View.VISIBLE
+        root?.setBackgroundColor(Ui.SURFACE)
+
+        val iv = ImageView(this)
+        iv.scaleType = ImageView.ScaleType.FIT_XY
+        iv.setImageBitmap(bmp)
+        val r = root as? FrameLayout
+        if (r == null) {
+            bmp.recycle()
+            return
+        }
+        r.addView(
+            iv, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        backShotView = iv
+        backShotBmp = bmp
+        AppLog.i("WEB", "Back gesture on the browser page: following the finger back to home")
+    }
+
+    /**
+     * 结束跟手：`commit` = 松手了（回首页），否则手势取消（弹回原位）。
+     */
+    private fun endBackFollow(commit: Boolean) {
+        val iv = backShotView ?: return
+        if (commit) {
+            dropBackShot()
+            backToHome()
+            return
+        }
+        iv.animate().translationX(0f)
+            .setDuration(160)
+            .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+            .withEndAction {
+                dropBackShot()
+                // 取消：回到「浏览器模式那一页」，首页重新收起来
+                pager?.visibility = View.GONE
+                navBar?.view?.visibility = View.GONE
+            }
+            .start()
+    }
+
+    private fun dropBackShot() {
+        val iv = backShotView ?: return
+        backShotView = null
+        (iv.parent as? ViewGroup)?.removeView(iv)
+        iv.setImageDrawable(null)
+        val b = backShotBmp
+        backShotBmp = null
+        if (b != null && !b.isRecycled) {
+            b.recycle()
+        }
     }
 
     /**
@@ -6499,8 +6697,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * `prefs` 还没就绪时按「开」算：这是既定行为，不因为一次
      * 时序问题让老用户突然失去浮窗。
+     *
+     * **浏览器模式下一律 false**：那块屏上没有画面（画面在车机浏览器里），
+     * 缩成浮窗只会得到一张写着地址的小卡片，而用户真正要看的是车机那一页。
+     * 所以离开应用就是回桌面 —— 会话、通知、浏览器服务全都照常，只是没有浮窗。
      */
-    private fun pipOn(): Boolean = prefs?.pip() != false
+    private fun pipOn(): Boolean =
+        prefs?.pip() != false && prefs?.browserMode() != true
 
     private fun enterPip(why: String) {
         if (inPip || quitting) {
@@ -6508,7 +6711,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         // 设置里关了「画中画」：不缩窗，直接回桌面。会话不断 —— 只是没有浮窗。
         if (!pipOn()) {
-            AppLog.i(TAG, "PiP disabled in settings: staying out of the floating window ($why)")
+            AppLog.i(TAG, "PiP off ("
+                    + (if (prefs?.browserMode() == true) "browser mode has no picture"
+                       else "disabled in settings")
+                    + "): staying out of the floating window ($why)")
             backToDesktop()
             return
         }
