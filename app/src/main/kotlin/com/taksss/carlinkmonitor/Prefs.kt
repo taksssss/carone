@@ -293,6 +293,26 @@ internal class Prefs(c: Context) {
     }
 
     /**
+     * **浏览器模式那一套**尺寸档：和投屏画面分开存。
+     *
+     * 两件事互不相干：投屏画面要报的是「这台手机的屏多大」，浏览器模式要报的是
+     * 「车机浏览器全屏时多大」（页面用 `VW` 上报物理像素）。共用一个值的话，
+     * 在浏览器里选了一次「屏幕分辨率」，回到投屏画面就跟着变 —— 而那两个尺寸
+     * 往往差一倍（1920×880 vs 1264×2780），谁都不是对方想要的那个。
+     *
+     * 取值语义与 [sizeMode] 完全一致（`-1` = 没选过，走默认的缩放档）。
+     */
+    fun browserSizeMode(): Int {
+        val v = sp.getInt("browserSizeMode", SIZE_UNSET)
+        return if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+    }
+
+    fun setBrowserSizeMode(v: Int) {
+        val nv = if (v == SIZE_SCREEN || v == SIZE_SCALED) v else SIZE_UNSET
+        sp.edit().putInt("browserSizeMode", nv).commit()
+    }
+
+    /**
      * 亮暗主题：**默认跟随系统**。
      *
      * 两套都做了：白天在车上看亮色更清楚，晚上深色更安静 —— 交给系统日夜切换

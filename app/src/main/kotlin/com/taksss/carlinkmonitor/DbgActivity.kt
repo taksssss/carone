@@ -285,6 +285,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var browserUrlExpanded = false
     private var browserStatText: TextView? = null
 
+    /** 「画面通路」那一行的值（压缩帧直传 / 有没有人在放声音）。 */
+    private var browserPathText: TextView? = null
+
     /**
      * 浏览器**全屏时**的尺寸（物理像素），`0,0` = 还没报过。
      *
@@ -771,7 +774,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         // 投屏画面尺寸档：用户选过的装回去；没选过传「未设置」，由链路取默认值
         // （0.2.7 起默认 = 缩放分辨率，不分自动/手动）。也要在 syncEncodeSize 之前。
-        lk.setSizeMode(prefs?.sizeMode() ?: Prefs.SIZE_UNSET)
+        lk.setSizeMode(sizeModePref())
         // 编码分辨率：我们扮的是车机侧，所以「车机屏幕」就是这台手机的屏幕。
         // 0x18007 里声明它 —— 能不能被采纳不取决于宽，而取决于握手时 0x18052 里的
         // DISABLE_RESOLUTION_OPTION（见 Pb.featureConfig）。
@@ -1035,7 +1038,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun showLastCrash() {
         val last = Crash.readLast(this) ?: return
-        crashReport = last               // 「复制」要带上它，见 copyLog()
+        // 「复制」始终带得上它（见 copyLog），**但只在崩溃后的第一次启动里弹一次**。
+        // Activity 会因为旋转、切深浅色、从浏览器模式回首页而反复走 onCreate ——
+        // 早先那版每次都贴一遍，用户看到的是「崩溃提示一直挂着」，像还在崩。
+        crashReport = last
+        if (Crash.alreadySeen(this, last)) {
+            return
+        }
+        Crash.markSeen(this, last)
         AppLog.w(TAG, "Previous run crashed at stage " + Crash.stageOf(this))
         showLog("════ 上次运行时崩溃 ════\n$last\n════ 本次日志 ════\n")
         hint("上次崩过 —— 详情已打开，点「复制」发给开发者")
@@ -2467,6 +2477,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val cast = FrameLayout(this)
         cast.setBackgroundColor(Color.BLACK)
         castLayer = cast
+        // 换主题会整套重建（rebuildUi → buildUi）：旧浮层跟着旧 castLayer 一起被丢掉，
+        // 这几个引用不清空的话 showBrowserOverlay 会把一个不在视图树上的 View 设成可见
+        // —— 屏幕上就是一片黑。
+        browserOverlay = null
+        browserUrlText = null
+        browserStatText = null
+        browserPathText = null
         // 触摸只在这一层响应：首页/设置页上的滑动不该被换算成车联坐标
         cast.setOnTouchListener { v, e -> onRootTouch(v, e) }
         cast.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyLayerSize() }
@@ -3760,6 +3777,28 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 链路还没建起来时（刚启动、还没点过「开始连接」）按设置自己算一遍，算法与
      * [CarlifePlusLink.requestedSize] 保持一字不差。
      */
+    /**
+     * 当前这套界面的尺寸档：**浏览器和投屏各存一份**。
+     *
+     * 投屏画面报的是「这台手机的屏多大」，浏览器模式报的是「车机浏览器全屏时多大」
+     * （页面 `VW` 上报的物理像素）。两个值差得很远，共用一个设置的话，在浏览器里
+     * 选过一次「屏幕分辨率」，回到投屏画面就跟着变 —— 用户报的就是这个。
+     */
+    private fun sizeModePref(): Int {
+        val p = prefs ?: return Prefs.SIZE_UNSET
+        return if (p.browserMode()) p.browserSizeMode() else p.sizeMode()
+    }
+
+    /** 写回**当前模式那一份**尺寸档（见 [sizeModePref]）。 */
+    private fun saveSizeMode(mode: Int) {
+        val p = prefs ?: return
+        if (p.browserMode()) {
+            p.setBrowserSizeMode(mode)
+        } else {
+            p.setSizeMode(mode)
+        }
+    }
+
     private fun plannedCastSize(): IntArray {
         val e = link?.encodeSize()
         if (e != null && e[0] > 0 && e[1] > 0) {
@@ -3770,7 +3809,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return intArrayOf(0, 0)
         }
         // 问链路（它知道浏览器模式下默认是哪一档），链路还没建时才退回设置
-        val mode = link?.sizeMode() ?: prefs?.sizeMode() ?: Prefs.SIZE_UNSET
+        val mode = link?.sizeMode() ?: sizeModePref()
         val cap = if (mode == Prefs.SIZE_SCREEN) 0 else EncodeSize.SCALE_LONG_EDGE
         return if (cap <= 0) {
             EncodeSize.snap(s[0], s[1])
@@ -4186,15 +4225,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             sb.append("https://").append(e.address).append(":").append(browserPort())
                 .append("（").append(e.source).append("）")
         }
-        // 自签证书第一次会被浏览器拦一下。写清楚怎么放行，免得以为地址打错了；
-        // 明文那条地址已经删掉，不会再有人打开不支持 WebCodecs 的旧页面。
-        sb.append("\n首次打开点「高级 → 继续前往」（自签证书）")
-        // 明文入口：同一个页面，没有证书提示，但浏览器不给 WebCodecs，走缓冲播放
-        val first = shown.firstOrNull()?.address
-        if (first != null) {
-            sb.append("\nhttp://").append(first).append(":").append(WebBridge.PLAIN_PORT)
-                .append("（免证书，缓冲播放）")
-        }
+        // 证书提示和「免证书入口」都搬到下面那张说明卡里了：这行只放地址本身，
+        // 否则一段等宽字里混着两种语气，既不像地址也不像说明。
         if (!browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
         } else if (browserUrlExpanded && all.size > 1) {
@@ -4267,6 +4299,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (sv != null && sv.holder.surface.isValid) {
                 startDecoder(sv.holder, false)
             }
+            // 退回投屏画面：尺寸档换回投屏那一套（两套分开存，见 [sizeModePref]）
+            link?.setSizeMode(sizeModePref())
             // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着），
             // 音频也回到「进声卡」那条路
             audio?.tapOnly = false
@@ -4285,6 +4319,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         avc?.sinkWantsParams = true
         // 也不送 B 图：PTS=DTS 时它们会按解码顺序显示（静态没事、一动就花）
         avc?.dropNonRefB = true
+        // 两套尺寸档分开存：切到浏览器就把**浏览器那一套**装回链路（下一次握手生效，
+        // `0x18007` 不补发）。不装的话这里会沿用投屏那份，浏览器报出来的尺寸就是错的。
+        link?.setSizeMode(sizeModePref())
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -4512,7 +4549,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         prefs?.setPeerProfile(0, 0)
         lk.relearnSize()
         lk.setSizeMode(mode)
-        prefs?.setSizeMode(mode)
+        prefs?.setBrowserSizeMode(mode)
         syncEncodeSize()
         val got = lk.encodeSize()
         updateHomeRes()
@@ -4779,73 +4816,102 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun buildBrowserOverlay(): View {
-        val box = FrameLayout(this)
-        box.setBackgroundColor(Color.BLACK)
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        col.gravity = Gravity.CENTER
-        val pad = dp(24)
-        col.setPadding(pad, pad, pad, pad)
+        // **这块屏是一个「页面」，不是投屏画面。**
+        //
+        // 浏览器模式下本机不显示任何画面（画面和触摸都在车机浏览器里），这块屏只回答
+        // 一个问题：去哪儿打开。所以它按首页那套 Coui 版式做 —— 页底色 + 分组卡 +
+        // 页头，跟着亮/暗主题走；不再是原来那块黑底、居中白字的投屏浮层。
+        val page = ScrollView(this)
+        page.background = Ui.pageBg(this)
+        page.isFillViewport = true
+        page.overScrollMode = View.OVER_SCROLL_ALWAYS
+        page.isVerticalScrollBarEnabled = false
+        page.clipToPadding = false
+        Ui.padForSystemBars(page)
 
-        val title = TextView(this)
-        title.text = "浏览器模式"
-        title.setTextColor(Color.WHITE)
-        title.textSize = 22f
-        title.gravity = Gravity.CENTER
-        col.addView(title)
+        val body = LinearLayout(this)
+        body.orientation = LinearLayout.VERTICAL
+        val padH = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
+        body.setPadding(padH, Ui.dp(this, 8f), padH, Ui.dp(this, 28f))
+        page.addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
+        body.addView(Ui.pageHeader(this, "浏览器模式", "在车机的浏览器里打开下面的地址"))
 
+        // ------------------------------------------------ 连接状态
+        val stat = Ui.card(this)
+        val connRow = Ui.row(this, "浏览器连接", null, "0 个", false)
+        browserStatText = connRow.value
+        stat.addView(connRow.view)
+        Ui.divider(stat, this)
+        val pathRow = Ui.row(this, "画面通路", null, "—", false)
+        browserPathText = pathRow.value
+        stat.addView(pathRow.view)
+        val statLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        statLp.topMargin = Ui.dp(this, 2f)
+        body.addView(stat, statLp)
+
+        // ------------------------------------------------ 地址
+        Ui.section(body, this, "地 址")
+        val addr = Ui.card(this)
         val url = TextView(this)
         url.setTextColor(Ui.PRIMARY)
-        url.textSize = 18f
-        url.gravity = Gravity.CENTER
-        col.addView(url)
-        browserUrlText = url
-        // 默认一条，点一下展开其余（再点收起）—— 与 wheelplay 一样的取法
+        // 14sp：等宽字在竖屏（约 272dp 可用宽）里 15sp 会把 `https://192.168.1.23:8099`
+        // 撑到折行，地址断开之后反而不如一行读完
+        url.textSize = 14f
+        url.typeface = Typeface.MONOSPACE
+        url.setLineSpacing(Ui.dp(this, 4f).toFloat(), 1f)
+        url.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
+        url.isClickable = true
+        url.isFocusable = true
+        url.background = Ui.ripple(0, 0f, this)
+        // 默认只给排第一的那条（与 wheelplay 的取法一致），点一下展开其余，再点收起
         url.setOnClickListener {
             browserUrlExpanded = !browserUrlExpanded
             browserUrlText?.text = browserUrls()
         }
+        browserUrlText = url
+        addr.addView(url)
+        Ui.divider(addr, this)
+        val cert = TextView(this)
+        cert.setTextColor(Ui.ON_SURFACE_VARIANT)
+        cert.textSize = 12f
+        cert.setLineSpacing(Ui.dp(this, 3f).toFloat(), 1f)
+        cert.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 14f))
+        cert.text = "首次打开会提示自签证书：点「高级 → 继续前往」即可。"
+        addr.addView(cert)
+        val addrLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        addrLp.topMargin = Ui.dp(this, 2f)
+        body.addView(addr, addrLp)
 
-        val tip = TextView(this)
-        tip.text = "在车机的浏览器里打开上面的地址\n" +
-                "本机不显示画面，触摸在浏览器里点\n" +
-                "声音由浏览器播放（本机不再出声）"
-        tip.setTextColor(Color.GRAY)
-        tip.textSize = 13f
-        tip.gravity = Gravity.CENTER
-        val tipLp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
-        tipLp.topMargin = dp(12)
-        col.addView(tip, tipLp)
+        // ------------------------------------------------ 说明
+        Ui.section(body, this, "说 明")
+        val help = Ui.card(this)
+        val helpText = TextView(this)
+        helpText.setTextColor(Ui.ON_SURFACE_VARIANT)
+        helpText.textSize = 13f
+        helpText.setLineSpacing(Ui.dp(this, 5f).toFloat(), 1f)
+        helpText.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
+        helpText.text = "本机不显示画面：触摸、滚轮、双指都在浏览器里操作。\n"
+            .plus("声音由浏览器播放，本机保持静音。\n")
+            .plus("免证书入口 http://" + browserHost() + ":" + WebBridge.PLAIN_PORT
+                    + "（走 WebRTC，浏览器不支持时退缓冲播放）。")
+        help.addView(helpText)
+        val helpLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        helpLp.topMargin = Ui.dp(this, 2f)
+        body.addView(help, helpLp)
 
-        val stat = TextView(this)
-        stat.setTextColor(Color.GRAY)
-        stat.textSize = 12f
-        stat.gravity = Gravity.CENTER
-        val statLp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
-        statLp.topMargin = dp(18)
-        col.addView(stat, statLp)
-        browserStatText = stat
-
-        box.addView(col, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.CENTER))
-
-        // 底部四个动作：首页 / 断开 / 重连 / 退出。
+        // ------------------------------------------------ 四个动作
         //
-        // **在车机自己这块屏上，不在网页里**：网页上的按钮点下去会先被触摸转发
-        // 吃掉一次（等于点了手机屏幕一下），而且车机浏览器里那些半透明小圆角
-        // 本来就不好点。
-        //
-        // 行为与调试栏里那几颗**完全一致**：首页 = [backToHome]、断开 = [stopConnect]、
-        // 重连 = [reconnect]、退出 = [quit]。区别只是顺带告诉页面一声 ——
-        // 否则浏览器停在最后一帧不动，用户不知道是断了还是卡了。
+        // 与调试栏那几颗**完全一致**：首页 / 断开 / 重连 / 退出。放在页面最下面
+        // 而不是浮在底部：这块屏是页面，浮层会跟滚动内容打架（也挡着说明文字）。
+        // 四个都不加强调色 —— 这里没有一个「默认该按」的动作。
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
-        bar.gravity = Gravity.CENTER
-        val barLp = FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.BOTTOM)
-        barLp.bottomMargin = dp(30)
-        box.addView(bar, barLp)
+        bar.gravity = Gravity.CENTER_VERTICAL
+        val barLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        barLp.topMargin = Ui.dp(this, 22f)
+        body.addView(bar, barLp)
         addBrowserAction(bar, "首页", false) {
             // 链路不动、浏览器会话也不停：只是回去看首页（地址、状态、改设置）。
-            // 这也是调试栏那颗「首页」的语义。
             backToHome()
         }
         addBrowserAction(bar, "断开", false) {
@@ -4866,10 +4932,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             web?.broadcast("QUIT")
             quit()
         }
-        return box
+        return page
     }
 
-    /** 浏览器浮层底部那颗胶囊按钮（三个动作长得一样，只有「重连」是主色）。 */
+    /** 浏览器页底部那颗胶囊按钮（四个动作长得一样，都不加强调色）。 */
     private fun addBrowserAction(
         bar: LinearLayout,
         text: String,
@@ -4877,9 +4943,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         act: () -> Unit
     ) {
         val b = Ui.pill(this, text, primary)
-        val lp = LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP)
-        lp.leftMargin = dp(6)
-        lp.rightMargin = dp(6)
+        // 四颗平分一行：固定边距 + 内容宽在竖屏（约 344dp 可用）上会挤到折行
+        val lp = LinearLayout.LayoutParams(0, Ui.WRAP, 1f)
+        lp.leftMargin = dp(4)
+        lp.rightMargin = dp(4)
         bar.addView(b, lp)
         b.setOnClickListener { act() }
     }
@@ -4908,26 +4975,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ui.removeCallbacks(browserTick)
     }
 
-    /** 一行状态：浏览器连了几个、用什么传画面、帧率多少 —— 用户报「打不开/很卡」时先看它。 */
+    /**
+     * 状态卡那两行：**连了几个、走哪条通路**。
+     *
+     * 早先这里是一整行长文案（「浏览器 1 个连接 · 压缩帧直传（页面解码）· 已送 1896 帧」），
+     * 贴在黑底浮层上勉强能读；换成页面之后右侧的值只有一行的宽度，长文案会被挤爆。
+     * 帧数这类诊断数据本来每 15 秒就有一行 `VIDEO forward` 日志，不必占界面。
+     */
     private fun updateBrowserStat() {
-        val t = browserStatText ?: return
         val w = web ?: return
-        // **文案得说现在这条路是什么。**
-        //
-        // 以前这里只有两档：WebRTC / 「MJPEG（兜底）」。收缩到「压缩帧直传」之后
-        // `rtcVideo` 永远是 null，于是浮层上一直挂着「MJPEG（兜底）」—— 用户看到的
-        // 就是「怎么又兜底了」，而实际上画面走的是页面里的 MediaSource。
-        val v = w.videoStats()
+        val n = w.clientCount()
         val tail = if (w.audioClients() > 0) " · 声音" else ""
-        if (w.clientCount() == 0) {
-            t.text = "还没有浏览器连上来 · 在上面那条地址打开"
-            return
-        }
-        val sb = StringBuilder()
-        sb.append("浏览器 ").append(w.clientCount())
-            .append(" 个连接 · 压缩帧直传（页面解码）· 已送 ")
-            .append(v[1]).append(" 帧（关键帧 ").append(v[4]).append("）").append(tail)
-        t.text = sb
+        browserStatText?.text = if (n <= 0) "还没连上" else n.toString() + " 个"
+        browserPathText?.text = if (n <= 0) "—" else "压缩帧直传" + tail
     }
 
     private var browserTicks = 0
@@ -5027,7 +5087,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 再显式落一次「不跟随」：万一内存里本来就没有档位，relearnSize 的
             // 回调语义在某些时序下不足以覆盖持久化那一份。
             prefs?.setPeerProfile(0, 0)
-            prefs?.setSizeMode(wantMode)
+            saveSizeMode(wantMode)
             lk.setSizeMode(wantMode)
             syncEncodeSize()
             val now = castingLive() || lk.connectedCount() > 0
@@ -5440,16 +5500,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (p.hideResHint()) {
             return
         }
+        // **浏览器模式一个框都不弹**（179 章之后）。
+        //
+        // 这块屏不再显示任何投屏画面，它只是一张「去哪儿打开」的说明页；比例对不对
+        // 是**页面上那条顶端提示**在管（它按浏览器全屏物理尺寸算，还能「不再提醒」）。
+        // 这里再弹一次，是拿手机屏去和画面比，结论和眼前看到的东西无关 —— 用户原话
+        // 「切换到浏览器模式后，手机端不再弹投屏分辨率提示」。
+        if (browserPass()) {
+            AppLog.i(TAG, "Aspect: browser mode, the page shows its own hint")
+            return
+        }
         // 后台不许弹（BadTokenException）；记下来，等回到前台再弹
         if (!resumed || isFinishing) {
             pendingResWarn = !isFinishing
             return
         }
-        // **浏览器模式按浏览器窗口比，不按手机屏**：手机屏根本不参与显示，
-        // 拿它的比例去和投屏画面比，给出的结论和眼前画面无关（用户报过这个）。
-        // 浏览器全屏尺寸还没上报时先不比 —— 宁可不说，也别乱说。
-        val inBrowser = browserPass()
-        val scr = if (inBrowser) browserFull.copyOf() else screenSize()
+        val scr = screenSize()
         if (scr[0] <= 0 || scr[1] <= 0) {
             return
         }
@@ -5472,14 +5538,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         val stretch = fitMode == TouchMap.MODE_STRETCH
         val body = "投屏 " + videoW + "×" + videoH + "（" + ratioText(videoW, videoH) + "）\n"
-            .plus((if (inBrowser) "浏览器 " else "手机 ") + s0 + "×" + s1
-                    + "（" + ratioText(s0, s1) + "）\n\n")
+            .plus("手机 " + s0 + "×" + s1 + "（" + ratioText(s0, s1) + "）\n\n")
             .plus("两者比例不同，画面会" + (if (stretch) "被拉伸变形" else "留下黑边") + "。")
             .plus("可以随时在设置里改「画面适配」。")
         // 「保持当前」是默认动作，按 M3 的规矩用 filled 放在**最右**；
         // 「不再提醒」和「改成另一种」都是 text。这个框只是告知，不该催着用户改设置。
         Ui.alert(
-            this, if (inBrowser) "投屏比例和浏览器窗口不一致" else "投屏比例和手机不一致", body,
+            this, "投屏比例和手机不一致", body,
             arrayOf(
                 "不再提醒",
                 if (stretch) "改成适应" else "改成拉伸",
@@ -6165,6 +6230,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 这条菜单是唯一的出口 —— 所以投屏页的返回永远走菜单，不进画中画
         // （画中画从其他页进，见 [enterPip]）。
         if (page == PAGE_CAST) {
+            // 浏览器模式这块屏只是一张说明页，四个动作（首页/断开/重连/退出）都在
+            // 页面下面 —— 侧边返回直接回首页，不再弹「投屏中」那个三选一。
+            if (browserPass()) {
+                backToHome()
+                return
+            }
             confirmExitCast()
             return
         }

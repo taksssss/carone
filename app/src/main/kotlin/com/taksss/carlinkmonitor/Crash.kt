@@ -36,6 +36,9 @@ object Crash {
     private const val CRASH_FILE = "last-crash.txt"
     private const val STAGE_FILE = "stage.txt"
 
+    /** 已经展示过的那份报告的时间戳（见 [alreadySeen]）。 */
+    private const val SEEN_FILE = "crash-seen.txt"
+
     /** 崩溃文本上限：防止异常在 toString 里再抛、把文件写到几十 MB。 */
     private const val MAX_BYTES = 96 * 1024
 
@@ -142,6 +145,54 @@ object Crash {
         }
         val s = read(File(ctx.filesDir, CRASH_FILE))
         return if (s.isNullOrBlank()) null else s
+    }
+
+    /**
+     * 这份报告是不是**已经给用户看过一次**了。
+     *
+     * 崩溃提示只在「崩过之后的那一次启动」里显示一遍：Activity 会因为旋转、
+     * 切深浅色、从浏览器模式回首页而反复走 onCreate，早先那版每次都贴一遍 ——
+     * 用户看到的是「崩溃提示永远挂在那儿」，还以为一直在崩。
+     *
+     * 判据用报告里的 `time ...` 那行（每次崩溃都不同）。**不删文件**：文件还要
+     * 留给 [media3TookUsDown] 判断上一轮是不是 media3 把进程带走的。
+     */
+    @JvmStatic
+    fun alreadySeen(ctx: Context?, text: String?): Boolean {
+        if (ctx == null || text == null) {
+            return false
+        }
+        val key = stampOf(text)
+        if (key.isEmpty()) {
+            return false
+        }
+        return key == read(File(ctx.filesDir, SEEN_FILE))?.trim()
+    }
+
+    /** 记下「这一份已经展示过了」。 */
+    @JvmStatic
+    fun markSeen(ctx: Context?, text: String?) {
+        if (ctx == null || text == null) {
+            return
+        }
+        val key = stampOf(text)
+        if (key.isEmpty()) {
+            return
+        }
+        try {
+            write(File(ctx.filesDir, SEEN_FILE), key, false)
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    /** 报告的指纹：第一行 `time ...`（同一份报告每次算出来都一样）。 */
+    private fun stampOf(text: String): String {
+        for (line in text.split('\n')) {
+            if (line.startsWith("time ")) {
+                return line.trim()
+            }
+        }
+        return ""
     }
 
     /** 用户点「知道了」之后清掉，别每次启动都弹。 */
