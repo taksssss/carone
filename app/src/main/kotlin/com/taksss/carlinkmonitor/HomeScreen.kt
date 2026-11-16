@@ -47,9 +47,18 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         fun onPrimary()
 
         /**
-         * 主按钮右边那颗「退出」：结束会话并关闭应用。
+         * 次要动作第一颗：断开本轮会话（回首页，不退出应用）。
          *
-         * 只在连上之后出现（主按钮变成「进入投屏」时）—— 那时候想退出，
+         * 只在连上之后出现。以前这件事只在投屏页的调试栏 / 浏览器页底部才有。
+         */
+        fun onDisconnect()
+
+        /** 次要动作第二颗：断开后重新建链。 */
+        fun onReconnect()
+
+        /**
+         * 次要动作第三颗：结束会话并关闭应用。
+         *
          * 以前得先进投屏页、再按返回、再在三个选项里挑「退出」。
          */
         fun onQuit()
@@ -72,7 +81,11 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val stateDetail: TextView
     private val primary: TextView
 
-    /** 主按钮右边那颗「退出」，连上之后才出现。 */
+    /** 连上之后才出现的那一排次要动作（断开 / 重连 / 退出）。 */
+    private val idleRow: LinearLayout
+
+    private val stopBtn: TextView
+    private val reconBtn: TextView
     private val quit: TextView
     private val orientRow: Ui.Row
     private val outputRow: Ui.Row
@@ -195,24 +208,39 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         primary = Ui.primaryButton(c, "开始连接")
         primary.setOnClickListener { a.onPrimary() }
-        // 主按钮右边那颗「退出」：连上之后主按钮是「进入投屏」，旁边给一个直接出口。
-        // 中性容器色 + 错误色文字：它是「结束会话」，不该和主按钮抢注意力。
-        quit = Ui.pill(c, "退出", false)
+        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
+        plp.topMargin = Ui.dp(c, 20f)
+        card.addView(primary, plp)
+
+        // 连上之后主按钮变成「进入投屏」，下面再给一排**一样大**的次要动作：
+        // 断开 / 重连 / 退出。浏览器页上原来那四颗按钮已经去掉了，这三件事统一放这儿；
+        // 退出用错误色字（底仍是中性容器色，不跟主按钮抢注意力）。
+        //
+        // 为什么不做成「主按钮 + 右边一颗」：挤在一行时退出只有 76dp、主按钮被压窄，
+        // 四个动作轻重不分。现在主按钮独占一行，三颗次要动作等宽并列，一眼看得出主次。
+        val row = LinearLayout(c)
+        row.orientation = LinearLayout.HORIZONTAL
+        val secLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        secLp.topMargin = Ui.dp(c, 10f)
+        card.addView(row, secLp)
+        idleRow = row
+        stopBtn = secondaryPill(c, "断开")
+        reconBtn = secondaryPill(c, "重连")
+        quit = secondaryPill(c, "退出")
         quit.setTextColor(Ui.ERROR)
-        // 底比卡片再高一档（CONTAINER_HIGHEST）。原来用 CONTAINER_HIGH ——
-        // 那正是卡片的底色，按钮等于没有底，看着就是"一行红字飘在卡片上"。
-        quit.background = Ui.pillBg(Ui.CONTAINER_HIGHEST, Ui.dp(c, 54f), Ui.STATE_12, c)
-        quit.visibility = View.GONE
+        stopBtn.setOnClickListener { a.onDisconnect() }
+        reconBtn.setOnClickListener { a.onReconnect() }
         quit.setOnClickListener { a.onQuit() }
-        val btnRow = LinearLayout(c)
-        btnRow.orientation = LinearLayout.HORIZONTAL
-        val brlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
-        brlp.topMargin = Ui.dp(c, 20f)
-        card.addView(btnRow, brlp)
-        btnRow.addView(primary, LinearLayout.LayoutParams(0, Ui.dp(c, 54f), 1f))
-        val qlp = LinearLayout.LayoutParams(Ui.dp(c, 76f), Ui.dp(c, 54f))
-        qlp.leftMargin = Ui.dp(c, 10f)
-        btnRow.addView(quit, qlp)
+        val hp = Ui.dp(c, 54f)
+        row.addView(stopBtn, LinearLayout.LayoutParams(0, hp, 1f))
+        val mid = LinearLayout.LayoutParams(0, hp, 1f)
+        mid.leftMargin = Ui.dp(c, 8f)
+        row.addView(reconBtn, mid)
+        val last = LinearLayout.LayoutParams(0, hp, 1f)
+        last.leftMargin = Ui.dp(c, 8f)
+        row.addView(quit, last)
+        // 没连上时整排收起（连上的状态由 [setState] 的 action 决定）
+        row.visibility = View.GONE
 
         val clp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         clp.topMargin = Ui.dp(c, 16f)
@@ -333,12 +361,12 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
             primary.alpha = if (actionEnabled) 1f else 0.45f
             primary.isEnabled = actionEnabled
         }
-        // 「进入投屏」旁边才给「退出」：没连上时主按钮是「开始连接 / 停止等待」，
-        // 那两种状态下退出和「停止等待」是一个意思，多一颗只会让人犹豫按哪个。
-        val wantQuit = action == ACTION_ENTER_CAST
-        val hasQuit = quit.visibility == View.VISIBLE
-        if (wantQuit != hasQuit) {
-            quit.visibility = if (wantQuit) View.VISIBLE else View.GONE
+        // 这一排只在「已连上」时出现：没连上时主按钮是「开始连接 / 停止等待」，
+        // 断开/重连/退出要么和它重复、要么无从谈起，摆出来只会让人犹豫按哪个。
+        val wantRow = action == ACTION_ENTER_CAST
+        val hasRow = idleRow.visibility == View.VISIBLE
+        if (wantRow != hasRow) {
+            idleRow.visibility = if (wantRow) View.VISIBLE else View.GONE
         }
     }
 
@@ -353,6 +381,19 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
             return
         }
         castResRow.title?.text = t
+    }
+
+    /**
+     * 次要动作的胶囊：和主按钮等高（54dp）、中性容器色、正文色文字。
+     *
+     * 底用 `CONTAINER_HIGHEST` —— 卡片本身是 `CONTAINER_HIGH`，同色就等于没有底
+     * （0.3.0 的「退出」就踩过这个坑，看着是一行红字飘在卡片上）。
+     */
+    private fun secondaryPill(c: Context, text: String): TextView {
+        val b = Ui.pill(c, text, false)
+        b.setTextColor(Ui.TEXT)
+        b.background = Ui.pillBg(Ui.CONTAINER_HIGHEST, Ui.dp(c, 54f), Ui.STATE_12, c)
+        return b
     }
 
     /** 通道进度：前 `connected` 段点亮。 */

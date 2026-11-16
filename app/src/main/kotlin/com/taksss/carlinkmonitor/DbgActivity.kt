@@ -2831,6 +2831,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 onPrimaryAction()
             }
 
+            override fun onDisconnect() {
+                // 和投屏页那颗「断开」走同一条路：先让浏览器那几页收掉画面，
+                // 再停链 —— 否则浏览器会停在最后一帧上，用户分不清是断了还是卡了。
+                web?.broadcast("BYE")
+                if (link == null) {
+                    hint("还没连上，没有可断开的会话")
+                    return
+                }
+                stopConnect()
+            }
+
+            override fun onReconnect() {
+                web?.broadcast("GO")
+                reconnect()
+            }
+
             override fun onQuit() {
                 quit()
             }
@@ -4137,22 +4153,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 样式与分辨率提示那个框完全一致 —— 同样是一个 M3 对话框、同样的 28dp 圆角、
      * 同样「默认动作 filled、其余 text」的按钮规则，**没有**每项底下那行解释小字。
      */
-    private fun confirmExitCast() {
-        if (page != PAGE_CAST) {
-            return
-        }
-        Ui.actions(
-            this, "投屏中", null,
-            arrayOf("首页", "重连", "退出"),
-            arrayOf<Runnable?>(
-                Runnable { backToHome() },
-                Runnable { reconnect() },
-                Runnable { quit() }
-            ),
-            2
-        )
-    }
-
     /** 从投屏页回首页（不断链，画面继续走，随时可以再进来）。 */
     private fun backToHome() {
         if (page == PAGE_CAST) {
@@ -4371,6 +4371,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         avc?.sinkWantsParams = true
         // 也不送 B 图：PTS=DTS 时它们会按解码顺序显示（静态没事、一动就花）
         avc?.dropNonRefB = true
+        // 浏览器全屏尺寸在退出浏览器模式时被清掉了（车机那边的窗口可能变过），
+        // 切回来时先从偏好装一份 —— 不然这一瞬间「浏览器画面的分辨率」就丢了，
+        // 只能拿手机屏顶上去。
+        if (browserFull[0] <= 0 || browserFull[1] <= 0) {
+            val bw = prefs?.browserW() ?: 0
+            val bh = prefs?.browserH() ?: 0
+            if (bw > 0 && bh > 0) {
+                browserFull = intArrayOf(bw, bh)
+            }
+        }
         // 两套尺寸档分开存：切到浏览器就把**浏览器那一套**装回链路（下一次握手生效，
         // `0x18007` 不补发）。不装的话这里会沿用投屏那份，浏览器报出来的尺寸就是错的。
         link?.setSizeMode(sizeModePref())
@@ -4925,8 +4935,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val body = LinearLayout(this)
         body.orientation = LinearLayout.VERTICAL
         val padH = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
-        // 底部留 96dp：那排按钮钉在底部，最后一张卡不能被它压住
-        body.setPadding(padH, Ui.dp(this, 8f), padH, Ui.dp(this, 96f))
+        body.setPadding(padH, Ui.dp(this, 8f), padH, Ui.dp(this, 24f))
         scroll.addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
         body.addView(Ui.pageHeader(this, "浏览器模式", "在车机的浏览器里打开下面的地址"))
 
@@ -4993,99 +5002,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         helpLp.topMargin = Ui.dp(this, 2f)
         body.addView(help, helpLp)
 
-        // ------------------------------------------------ 四个动作
-        //
-        // 与调试栏那几颗**完全一致**：首页 / 断开 / 重连 / 退出。
-        // 四个都不加强调色 —— 这里没有一个「默认该按」的动作。
-        // **钉在底部**，不跟着内容滚：四个动作是这一页的出口，滚到哪儿都该在；
-        // 底色铺页面色 + 一条极淡的分隔线，内容从下面滚过去时被挡住，不透出半行字。
-        val bar = LinearLayout(this)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.gravity = Gravity.CENTER_VERTICAL
-        val barPadH = Ui.dp(this, 14f)
-        bar.setPadding(barPadH, Ui.dp(this, 10f), barPadH, Ui.dp(this, 14f))
-        // 一条 0.7dp 的分隔线把它和滚动内容分开（Coui 的分隔线只负责断行，不参与层级）
-        val dock = LinearLayout(this)
-        dock.orientation = LinearLayout.VERTICAL
-        dock.background = Ui.pageBg(this)
-        val line = View(this)
-        line.setBackgroundColor(Ui.OUTLINE_VARIANT)
-        dock.addView(
-            line, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                max(1, (resources.displayMetrics.density * 0.7f).roundToInt())
-            )
-        )
-        dock.addView(bar, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
-        page.addView(
-            dock, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
-            )
-        )
-        addBrowserAction(bar, "首页", STYLE_TONAL) {
-            // 链路不动、浏览器会话也不停：只是回去看首页（地址、状态、改设置）。
-            // 走和侧滑返回同一套转场（截图滑走、首页长出来），不要一下子切过去。
-            leaveBrowserPageAnimated()
-        }
-        addBrowserAction(bar, "断开", STYLE_PLAIN) {
-            if (link == null) {
-                hint("还没连上，没有可断开的会话")
-                backToHome()
-                return@addBrowserAction
-            }
-            web?.broadcast("BYE")
-            stopConnect()
-            hint("已断开，回到首页")
-        }
-        addBrowserAction(bar, "重连", STYLE_PLAIN) {
-            web?.broadcast("GO")
-            reconnect()
-        }
-        addBrowserAction(bar, "退出", STYLE_DANGER) {
-            web?.broadcast("QUIT")
-            quit()
-        }
         return page
     }
-
-    /**
-     * 浏览器页底部那颗胶囊按钮。
-     *
-     * 三个样式：`STYLE_TONAL`（首页 —— 这是「回到上一页」，本页唯一的主动作）、
-     * `STYLE_PLAIN`（断开 / 重连）、`STYLE_DANGER`（退出，字用错误色）。
-     * 不整块铺强调色：四个并排时只要有一个是实心蓝，视线就全被它吸走。
-     */
-    private fun addBrowserAction(
-        bar: LinearLayout,
-        text: String,
-        style: Int,
-        act: () -> Unit
-    ) {
-        val b = Ui.pill(this, text, false)
-        when (style) {
-            STYLE_TONAL -> {
-                b.setTextColor(Ui.ON_PRIMARY_CONTAINER)
-                b.background = Ui.pillBg(Ui.PRIMARY_CONTAINER, dp(48), Ui.STATE_12, this)
-            }
-            STYLE_DANGER -> {
-                // 错误容器：红底浅红字。只给文字上红色在深色页面里几乎看不出来
-                b.setTextColor(Ui.ON_ERROR_CONTAINER)
-                b.background = Ui.pillBg(Ui.ERROR_CONTAINER, dp(48), Ui.STATE_12, this)
-            }
-            else -> {
-                // 普通档：中性容器色，比纯透明更像「能按的东西」
-                b.setTextColor(Ui.TEXT)
-            }
-        }
-        // 四颗平分一行：固定边距 + 内容宽在竖屏（约 344dp 可用）上会挤到折行
-        val lp = LinearLayout.LayoutParams(0, Ui.WRAP, 1f)
-        lp.leftMargin = dp(4)
-        lp.rightMargin = dp(4)
-        bar.addView(b, lp)
-        b.setOnClickListener { act() }
-    }
-
 
     private fun showBrowserOverlay() {
         val layer = castLayer as? ViewGroup ?: return
@@ -5157,8 +5075,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ov.alpha = 1f
         ov.post(
             Runnable {
+                // 380ms：260 太快，一眨眼就没了，看不出是"推进来"
                 ov.animate().translationX(0f)
-                    .setDuration(260)
+                    .setDuration(380)
                     .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
                     .start()
             }
@@ -5177,43 +5096,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 那块页面是不透明的、还盖着底部的四颗按钮：不提到最前就完全看不见，
      * 不提底距就会压在按钮上。
      */
-    /**
-     * 「首页」按钮：和侧滑返回同一套转场。
-     *
-     * 直接 `backToHome()` 是硬切；用户要的是「过渡动画」。这里复用跟手那套 ——
-     * 页面截图 220ms 滑出去、首页同时从 0.92 长回原尺寸，落定后再真正切页。
-     * 拿不到位图（或不是浏览器页）就退回硬切，功能不受影响。
-     */
-    private fun leaveBrowserPageAnimated() {
-        if (!backFollowable()) {
-            backToHome()
-            return
-        }
-        beginBackFollow()
-        val iv = backShotView
-        if (iv == null) {
-            backToHome()
-            return
-        }
-        // 从 0 补到 1：和侧滑松手走同一套（240ms 走完，曲线一致）
-        val va = android.animation.ValueAnimator.ofFloat(0f, 1f)
-        va.duration = 240L
-        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-        va.addUpdateListener { a -> applyBackFollow((a.animatedValue as Float)) }
-        va.addListener(object : android.animation.AnimatorListenerAdapter() {
-            override fun onAnimationEnd(a: android.animation.Animator) {
-                dropBackShot()
-                revealHome(1f)
-                backToHome()
-            }
-        })
-        va.start()
-    }
-
     private fun raiseHintForBrowserPage(on: Boolean) {
         val h = hint ?: return
         val lp = h.layoutParams as? FrameLayout.LayoutParams ?: return
-        val want = dp(if (on) 104 else 26)
+        val want = dp(if (on) 40 else 26)
         if (lp.bottomMargin != want) {
             lp.bottomMargin = want
             h.layoutParams = lp
@@ -6478,15 +6364,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 这条菜单是唯一的出口 —— 所以投屏页的返回永远走菜单，不进画中画
         // （画中画从其他页进，见 [enterPip]）。
         if (page == PAGE_CAST) {
-            // 浏览器模式这块屏只是一张说明页，四个动作（首页/断开/重连/退出）都在
-            // 页面下面 —— 侧边返回直接回首页，不再弹「投屏中」那个三选一。
-            // 判据用设置而不是 [browserPass]：服务万一没起来（web == null），这块屏
-            // 依然是那张说明页，返回照样该回首页。
-            if (prefs?.browserMode() == true) {
-                backToHome()
-                return
-            }
-            confirmExitCast()
+            // 投屏页 / 浏览器页的返回**都直接回首页**：不断链、画面继续走，
+            // 想断开或退出首页上都有按钮。以前这里弹「首页 / 重连 / 退出」三选一，
+            // 而那三件事现在首页都有入口 —— 多弹一次只是多一步。
+            backToHome()
             return
         }
         // 会话活着：返回桌面 = 进画中画，画面在浮窗里接着走
@@ -6657,8 +6538,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val shrink = 1f - 0.04f * p
             iv.scaleX = shrink
             iv.scaleY = shrink
-            // 起手时不收圆：整屏就是整屏，圆角是"被推走"才长出来的
-            backShotRadius = dp(18).toFloat() * p
+            // 起手时不收圆：整屏就是整屏，圆角是"被推走"才长出来的。
+            // 终值取**屏幕自己的圆角**（Display.getRoundedCorner），这样滑到底
+            // 和手机屏幕的四角是同一条弧。
+            backShotRadius = screenCornerRadius() * p
             iv.invalidateOutline()
         }
         backScrim?.alpha = 0.45f * (1f - p)
@@ -6681,6 +6564,34 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.scaleX = s
         v.scaleY = s
         v.alpha = 1f
+    }
+
+    /** 屏幕四角的圆角半径（px），取不到就按卡片圆角 28dp 兜底。缓存一次。 */
+    private var screenCornerPx = -1
+
+    private fun screenCornerRadius(): Float {
+        val cached = screenCornerPx
+        if (cached >= 0) {
+            return cached.toFloat()
+        }
+        var r = 0
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val d = display
+                    ?: getSystemService(WindowManager::class.java)?.defaultDisplay
+                val rc = d?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                if (rc != null) {
+                    r = rc.radius
+                }
+            }
+        } catch (t: Throwable) {
+            // 个别 ROM 不支持 / 抛异常：走下面的兜底
+        }
+        if (r <= 0) {
+            r = dp(28)
+        }
+        screenCornerPx = r
+        return r.toFloat()
     }
 
     /** 这一眼返回是不是「浏览器模式那一页 → 首页」。 */
@@ -8345,17 +8256,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
          * 它的编号只在这几个 `page ==` 比较里用得到。
          */
         private const val PAGE_ABOUT = 3
-
-        /**
-         * 浏览器页底部四颗按钮的三种样式（见 [addBrowserAction]）。
-         *
-         * - `STYLE_TONAL`：首页 —— 本页唯一的主动作（回到上一页）
-         * - `STYLE_PLAIN`：断开 / 重连
-         * - `STYLE_DANGER`：退出（字用错误色）
-         */
-        private const val STYLE_PLAIN = 0
-        private const val STYLE_TONAL = 1
-        private const val STYLE_DANGER = 2
 
         /**
          * 换主题时旧界面淡出的时长。
