@@ -3341,7 +3341,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         h.refresh(p)
-        h.setResolutions(castResText())
+        // 标题与数值一起刷（内部按当前模式选「浏览器画面 / 投屏画面」那一套）
+        updateHomeRes()
         val listen = p.connMode() == Prefs.MODE_PEER
         val hasCar = CarPlusLauncher.hasCarPlus(this)
         h.setNotice(if (listen || hasCar) null
@@ -3759,10 +3760,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 两段，而比例是个心算得出来的派生值；要看比例，点开那一行，三个候选里都写着完整尺寸。
      */
     private fun castResText(): String {
-        if (videoKnown && videoW > 0 && videoH > 0) {
+        // 浏览器模式下这一行讲的是「浏览器那一套」：投屏的实测尺寸（videoW/H）
+        // 是上一轮投屏画面的，拿它填这一行等于告诉用户一个已经作废的数字。
+        if (prefs?.browserMode() != true && videoKnown && videoW > 0 && videoH > 0) {
             return videoW.toString() + "×" + videoH
         }
-        val fmt = link?.videoFormat()
+        // 协商值同理：浏览器模式下这一行要走下面的 [plannedCastSize]（浏览器基准）
+        val fmt = if (prefs?.browserMode() == true) null else link?.videoFormat()
         if (fmt != null && fmt[0] > 0 && fmt[1] > 0) {
             return "约 " + fmt[0] + "×" + fmt[1]
         }
@@ -3850,9 +3854,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
-    /** 画面尺寸变了就把首页那一行刷一下（首页没显示时 setText 也是对 GONE 的 View 操作，很便宜）。 */
+    /**
+     * 画面尺寸变了（或换了输出方式）就把首页那一行刷一下。
+     *
+     * 标题也在这里换：两套尺寸分开存，浏览器模式下这一行改的是「浏览器画面」那一档，
+     * 标题不跟着换的话，用户会以为改的还是投屏画面那一套。
+     * 首页没显示时 setText 也是对 GONE 的 View 操作，很便宜。
+     */
     private fun updateHomeRes() {
-        home?.setResolutions(castResText())
+        val h = home ?: return
+        h.setResTitle(if (prefs?.browserMode() == true) "浏览器画面" else "投屏画面")
+        h.setResolutions(castResText())
     }
 
     /** 建链线程报状态时同步首页（标题按通道数推，细节用对端原话）。 */
@@ -4331,8 +4343,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (sv != null && sv.holder.surface.isValid) {
                 startDecoder(sv.holder, false)
             }
-            // 退回投屏画面：尺寸档换回投屏那一套（两套分开存，见 [sizeModePref]）
+            // 退回投屏画面：尺寸档换回投屏那一套（两套分开存，见 [sizeModePref]），
+            // 首页那一行也跟着换回投屏的标题与数值
             link?.setSizeMode(sizeModePref())
+            syncEncodeSize()
+            updateHomeRes()
             // 退出浏览器模式：车机这一路必须恢复出声（它正为浏览器静音着），
             // 音频也回到「进声卡」那条路
             audio?.tapOnly = false
@@ -4354,6 +4369,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 两套尺寸档分开存：切到浏览器就把**浏览器那一套**装回链路（下一次握手生效，
         // `0x18007` 不补发）。不装的话这里会沿用投屏那份，浏览器报出来的尺寸就是错的。
         link?.setSizeMode(sizeModePref())
+        syncEncodeSize()
+        // 首页那一行（标题 + 数值）也要跟着换：它显示的就是"当前这套会报多大"
+        updateHomeRes()
         startBrowser()
         showBrowserOverlay()
         syncLocalAudioMute()
@@ -5045,7 +5063,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 b.setTextColor(Ui.ON_PRIMARY_CONTAINER)
                 b.background = Ui.pillBg(Ui.PRIMARY_CONTAINER, dp(48), Ui.STATE_12, this)
             }
-            STYLE_DANGER -> b.setTextColor(Ui.ERROR)
+            STYLE_DANGER -> {
+                // 错误容器：红底浅红字。只给文字上红色在深色页面里几乎看不出来
+                b.setTextColor(Ui.ON_ERROR_CONTAINER)
+                b.background = Ui.pillBg(Ui.ERROR_CONTAINER, dp(48), Ui.STATE_12, this)
+            }
             else -> {
                 // 普通档：中性容器色，比纯透明更像「能按的东西」
                 b.setTextColor(Ui.TEXT)
@@ -5119,7 +5141,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 backToHome()
             }
             .start()
-        pager?.animate()?.scaleX(1f)?.scaleY(1f)?.alpha(1f)
+        pager?.animate()?.translationX(0f)?.scaleX(1f)?.scaleY(1f)?.alpha(1f)
             ?.setDuration(220)?.setInterpolator(anim)?.start()
     }
 
@@ -6517,10 +6539,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun onBackProgressed(e: android.window.BackEvent) {
                     val iv = backShotView ?: return
                     val p = e.progress
-                    // 跟系统那套预测式返回一个样子：这一页往右滑、边角收圆、稍微淡一点，
-                    // 底下的首页从小（0.92）长到原尺寸、同时由半透明变实。
+                    // 标准预测式返回：这一页往右滑（四角收圆、略微缩小），
+                    // 下一层从**左侧**往中间推。
+                    // **不许淡出**：这一页一透明，底下的投屏层（浏览器画面）就透出来了 ——
+                    // 现场看到的就是「最底层又透了浏览器模式的内容」。
                     iv.translationX = p * iv.width
-                    iv.alpha = 1f - 0.12f * p
+                    val shrink = 1f - 0.04f * p
+                    iv.scaleX = shrink
+                    iv.scaleY = shrink
                     revealHome(p)
                 }
 
@@ -6546,15 +6572,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var backShotBmp: Bitmap? = null
 
     /**
-     * 首页「露出来」到第 p 帧：0 = 完全被盖住，1 = 完全露出。
+     * 首页「露出来」到第 p 帧：0 = 还没进来，1 = 正好落定。
      *
-     * 数值照系统预测式返回的观感取：上一页从 0.92 长到 1、同时由半透明转实。
+     * 走**标准预测式返回**的位移：上一页从左侧偏移 22% 屏宽的位置往中间推，
+     * 同时从 0.94 长到 1。**不淡化**（alpha 恒为 1）—— 半透明的首页会把底下的
+     * 投屏层透出来，看起来像"最底层还压着浏览器内容"。
      */
     private fun revealHome(p: Float) {
-        val s = 0.92f + 0.08f * p
-        pager?.scaleX = s
-        pager?.scaleY = s
-        pager?.alpha = 0.55f + 0.45f * p
+        val v = pager ?: return
+        val r = root
+        val w = if (r != null && r.width > 0) r.width else resources.displayMetrics.widthPixels
+        v.translationX = -0.22f * w * (1f - p)
+        val s = 0.94f + 0.06f * p
+        v.scaleX = s
+        v.scaleY = s
+        v.alpha = 1f
     }
 
     /** 这一眼返回是不是「浏览器模式那一页 → 首页」。 */
@@ -6592,6 +6624,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         pager?.visibility = View.VISIBLE
         navBar?.view?.visibility = View.VISIBLE
         root?.setBackgroundColor(Ui.SURFACE)
+        // 投屏层整块收起来：首页在跟手过程中会缩到 0.94、还会从左侧推入，
+        // 留出的空隙只能看到页面底色 —— 不收起的话那里露的是浏览器画面。
+        castLayer?.visibility = View.INVISIBLE
 
         val iv = ImageView(this)
         iv.scaleType = ImageView.ScaleType.FIT_XY
@@ -6631,8 +6666,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         // 取消：首页缩回去（和滑出去对称），再把「浏览器模式那一页」露回来
-        revealHome(1f)
-        pager?.animate()?.scaleX(0.92f)?.scaleY(0.92f)?.alpha(0.55f)
+        pager?.animate()?.translationX(0f)?.scaleX(0.94f)?.scaleY(0.94f)
             ?.setDuration(160)?.setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))?.start()
         iv.animate().translationX(0f).alpha(1f)
             .setDuration(160)
@@ -6640,9 +6674,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             .withEndAction {
                 dropBackShot()
                 revealHome(1f)
-                // 取消：回到「浏览器模式那一页」，首页重新收起来
+                // 取消：回到「浏览器模式那一页」，首页重新收起来、投屏层放回来
                 pager?.visibility = View.GONE
                 navBar?.view?.visibility = View.GONE
+                castLayer?.visibility = View.VISIBLE
             }
             .start()
     }

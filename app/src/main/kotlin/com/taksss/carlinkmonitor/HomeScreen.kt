@@ -199,7 +199,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         // 中性容器色 + 错误色文字：它是「结束会话」，不该和主按钮抢注意力。
         quit = Ui.pill(c, "退出", false)
         quit.setTextColor(Ui.ERROR)
-        quit.background = Ui.pillBg(Ui.CONTAINER_HIGH, Ui.dp(c, 54f), Ui.STATE_12, c)
+        // 底比卡片再高一档（CONTAINER_HIGHEST）。原来用 CONTAINER_HIGH ——
+        // 那正是卡片的底色，按钮等于没有底，看着就是"一行红字飘在卡片上"。
+        quit.background = Ui.pillBg(Ui.CONTAINER_HIGHEST, Ui.dp(c, 54f), Ui.STATE_12, c)
         quit.visibility = View.GONE
         quit.setOnClickListener { a.onQuit() }
         val btnRow = LinearLayout(c)
@@ -208,7 +210,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         brlp.topMargin = Ui.dp(c, 20f)
         card.addView(btnRow, brlp)
         btnRow.addView(primary, LinearLayout.LayoutParams(0, Ui.dp(c, 54f), 1f))
-        val qlp = LinearLayout.LayoutParams(Ui.dp(c, 84f), Ui.dp(c, 54f))
+        val qlp = LinearLayout.LayoutParams(Ui.dp(c, 76f), Ui.dp(c, 54f))
         qlp.leftMargin = Ui.dp(c, 10f)
         btnRow.addView(quit, qlp)
 
@@ -338,6 +340,19 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         if (wantQuit != hasQuit) {
             quit.visibility = if (wantQuit) View.VISIBLE else View.GONE
         }
+    }
+
+    /**
+     * 「投屏画面」那一行的标题。
+     *
+     * 浏览器模式下改的是**另一套**尺寸（`Prefs.browserSizeMode`），标题跟着换成
+     * 「浏览器画面」，否则用户会以为改的还是投屏画面那一套。
+     */
+    fun setResTitle(t: String) {
+        if (castResRow.title?.text?.toString() == t) {
+            return
+        }
+        castResRow.title?.text = t
     }
 
     /** 通道进度：前 `connected` 段点亮。 */
