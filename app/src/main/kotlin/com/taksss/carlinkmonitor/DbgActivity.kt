@@ -5325,7 +5325,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             pendingResWarn = !isFinishing
             return
         }
-        val scr = screenSize()
+        // **浏览器模式按浏览器窗口比，不按手机屏**：手机屏根本不参与显示，
+        // 拿它的比例去和投屏画面比，给出的结论和眼前画面无关（用户报过这个）。
+        // 浏览器全屏尺寸还没上报时先不比 —— 宁可不说，也别乱说。
+        val inBrowser = browserPass()
+        val scr = if (inBrowser) browserFull.copyOf() else screenSize()
         if (scr[0] <= 0 || scr[1] <= 0) {
             return
         }
@@ -5348,13 +5352,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         val stretch = fitMode == TouchMap.MODE_STRETCH
         val body = "投屏 " + videoW + "×" + videoH + "（" + ratioText(videoW, videoH) + "）\n"
-            .plus("手机 " + s0 + "×" + s1 + "（" + ratioText(s0, s1) + "）\n\n")
+            .plus((if (inBrowser) "浏览器 " else "手机 ") + s0 + "×" + s1
+                    + "（" + ratioText(s0, s1) + "）\n\n")
             .plus("两者比例不同，画面会" + (if (stretch) "被拉伸变形" else "留下黑边") + "。")
             .plus("可以随时在设置里改「画面适配」。")
         // 「保持当前」是默认动作，按 M3 的规矩用 filled 放在**最右**；
         // 「不再提醒」和「改成另一种」都是 text。这个框只是告知，不该催着用户改设置。
         Ui.alert(
-            this, "投屏比例和手机不一致", body,
+            this, if (inBrowser) "投屏比例和浏览器窗口不一致" else "投屏比例和手机不一致", body,
             arrayOf(
                 "不再提醒",
                 if (stretch) "改成适应" else "改成拉伸",

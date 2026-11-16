@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   视频  压缩帧直传（Annex-B），页面自己解
  *   音频  PCM S16LE
  *   触摸  T <action> <x> <y>，归一化坐标
- *   遥控  CFG / VRESET / ARESET / BYE / GO / BUSY
+ *   遥控  CFG / VRESET / ARESET / BYE / GO
  * ```
  *
  * **为什么触摸走 WebSocket 而不是一个个 GET**：以前每条触摸是 `new Image().src`，
@@ -131,6 +131,15 @@ class WebBridge(
 
     private var server: ServerSocket? = null
 
+    /**
+     * 明文 HTTP 监听（端口 +1），只做一件事：把 http 请求 302 到 https。
+     *
+     * 为什么需要它：8099 上只讲 TLS，浏览器里输 `http://<ip>:8099` 会直接握手失败，
+     * 页面上是一片"无法访问"。旧书签、别人发的地址、手滑打成 http，都落到这里，
+     * 跳一次就能用 —— 比让人自己改成 https 现实得多。
+     */
+    private var redirectServer: ServerSocket? = null
+
     /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
     @Volatile
     private var secureReady = false
@@ -152,6 +161,9 @@ class WebBridge(
      * 告诉后来者「已经有一个在用了」。
      */
     private var videoClient: Ws? = null
+
+    /** 曾经有几个页面连上来过（只用于日志）。 */
+    private var videoClients = 0
 
     /** 当前连着几个浏览器。首页/投屏页可以据此说「已连上 N 个浏览器」。 */
     fun clientCount(): Int = synchronized(clients) { clients.size }
@@ -179,6 +191,69 @@ class WebBridge(
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
+        // 明文入口（端口 +1）：任何请求都 302 到 https，省得有人对着空白页猜。
+        val r = Thread({ acceptRedirects() }, "carlinkmonitor-web-redirect")
+        r.isDaemon = true
+        r.start()
+    }
+
+    /**
+     * 明文端口上只干一件事：读一行请求头，回一个 302 到 `https://<host>:<port>/`。
+     *
+     * 起不来（端口被占）不影响主链路 —— 控制台会留一行日志。
+     */
+    private fun acceptRedirects() {
+        val p = port + 1
+        var ss: ServerSocket? = null
+        try {
+            ss = ServerSocket()
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress("0.0.0.0", p))
+            redirectServer = ss
+            AppLog.i("WEB", "Plain HTTP on " + p + " redirects to https on " + port)
+        } catch (t: Throwable) {
+            AppLog.w("WEB", "Cannot listen on " + p + " for the http->https redirect: "
+                    + t.javaClass.simpleName)
+            closeQuietly(ss)
+            return
+        }
+        while (running.get()) {
+            var sock: Socket? = null
+            try {
+                sock = ss.accept()
+            } catch (t: Throwable) {
+                break
+            }
+            val c = sock ?: continue
+            try {
+                c.soTimeout = 2000
+                val buf = ByteArray(2048)
+                val n = c.getInputStream().read(buf)
+                var host = ""
+                if (n > 0) {
+                    val head = String(buf, 0, n, Charsets.UTF_8)
+                    host = Regex("(?im)^host:\\s*([^\\r\\n]+)").find(head)
+                            ?.groupValues?.get(1)?.trim()
+                            ?.replace(Regex(":\\d+$"), "") ?: ""
+                }
+                if (host.isEmpty()) {
+                    host = c.localAddress?.hostAddress ?: "127.0.0.1"
+                }
+                val body = "Open https://" + host + ":" + port + "/ instead"
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                val resp = "HTTP/1.1 302 Found\r\nLocation: https://" + host + ":" + port + "/\r\n"
+                    .plus("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\n")
+                    .plus("Content-Length: " + bytes.size + "\r\n\r\n")
+                val out = c.getOutputStream()
+                out.write(resp.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
+                out.flush()
+            } catch (t: Throwable) {
+                // 单个客户端出错不影响后面的
+            } finally {
+                closeQuietly(c)
+            }
+        }
     }
 
     /**
@@ -193,6 +268,8 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
+        closeQuietly(redirectServer)
+        redirectServer = null
         secureReady = false
         synchronized(gopLock) {
             // 缓存属于**这一次连接**：留到下次启动再回放，就是拿旧 SPS 的帧
@@ -246,18 +323,14 @@ class WebBridge(
         // **补成 2 字节**是为了对齐：页面拿 `Int16Array(buf, 2)` 直接套在 PCM 上，
         // 省一次 3KB 的拷贝（Int16Array 的字节偏移必须是偶数）。
         val head = ByteArray(2)
-        // **只有「正在看画面」的那一路拿音频。**
+        // **多浏览器同时看**：所有要声音的页面都发，各自缓冲各自播放。
         //
-        // 以前凡是 `soundOn` 的都发：本地浏览器多开一个标签页时，第二页虽然被 BUSY
-        // 挡住不放画面，却照样在放声音 —— 两路同一份 PCM 差几十毫秒，听起来就是
-        // 「声音在反复重放」（用户报的「本地浏览器打开音频无限重复」）。
-        val owner = videoClient
+        // 以前只发给「占位」的那一路，是为了避免两个标签页放同一份 PCM
+        // （差几十毫秒听起来像重放）。现在多窗口是明确需求 —— 谁开着声音谁就收，
+        // 由用户自己决定开几个。
         val snapshot = synchronized(wsClients) { wsClients.toList() }
         for (w in snapshot) {
             if (!w.soundOn || w.blocked) {
-                continue
-            }
-            if (owner != null && w !== owner) {
                 continue
             }
             w.sendTyped(TYPE_AUDIO, head, pcm, off, len)
@@ -303,14 +376,23 @@ class WebBridge(
                     gopOpen = false
                 }
             }
-            val w = videoClient
-            if (w == null || w.blocked) {
+            // **同一个 AU 发给所有页面**：每个 Ws 有自己的队列、自己的字节预算、
+            // 自己的「只等关键帧」闸门，互不影响。慢的那个只会丢自己的帧。
+            val snapshot = synchronized(wsClients) { wsClients.toList() }
+            var sent = 0
+            for (w in snapshot) {
+                if (w.blocked) {
+                    continue
+                }
+                w.sendVideoFrame(f, key)
+                sent++
+            }
+            if (sent == 0) {
                 // 没有页面在占位：帧到了也没人收。这个数一直涨就说明「画面没人要」，
                 // 而不是「送出去了但页面解不开」—— 两者排查方向完全不同。
                 videoNoClient++
                 return
             }
-            w.sendVideoFrame(f, key)
             videoSent++
             if (key) {
                 videoKey++
@@ -370,8 +452,14 @@ class WebBridge(
         }
         videoConfig = b
         videoCfgSent++
-        val cur = videoClient ?: return
-        cur.sendBinary(b, 0, b.size)
+        // 参数集变了每个页面都得知道（各自重建解码器）；页面侧对相同字节是幂等的
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        for (w in snapshot) {
+            if (w.blocked) {
+                continue
+            }
+            w.sendBinary(b, 0, b.size)
+        }
     }
 
     /**
@@ -662,7 +750,7 @@ class WebBridge(
         @Volatile
         var soundOn = false
 
-        /** 被 BUSY 挡下的那一路：既不推画面也不推音频。 */
+        /** 保留字段：多浏览器之后不再用它挡人，任何一路都照常推流。 */
         @Volatile
         var blocked = false
 
@@ -920,7 +1008,7 @@ class WebBridge(
                 s == "RQ" -> {
                     var n = 0
                     synchronized(gopLock) {
-                        if (videoClient === this && gopOpen) {
+                        if (gopOpen) {
                             val cached = gopFrames.toList()
                             if (cached.isNotEmpty()) {
                                 enqueueReplay(cached)
@@ -949,14 +1037,13 @@ class WebBridge(
                     val scaled = s.substring(3).trim() == "0"
                     listener.onSizeMode(scaled)
                 }
-                // 页面自己停下了画面（车机那边按了「断开」）：把「当前在放画面的那一路」
-                // 让出来，不然下一个页面连上来会被 BUSY 挡住 —— 而用户看到的是
-                // 「明明断开了，新的却连不上」
+                // 页面自己停下了画面（车机那边按了「断开」）：只影响它自己，
+                // 别的窗口该怎么放还怎么放。
                 s == "IDLE" -> {
                     if (videoClient === this) {
                         videoClient = null
-                        AppLog.i("WEB", "Browser stopped playing on request, the slot is free")
                     }
+                    AppLog.i("WEB", "One browser stopped playing on request (others keep going)")
                 }
                 // 旧页面的握手（改协议之前只发 `H`）。它跑的是更新前那份脚本，
                 // 这里直接让它整页重载 —— 不重载的话它会一路走 RTC/MJPEG，
@@ -992,40 +1079,30 @@ class WebBridge(
                     val pic = listener.pictureSize()
                     val cfg = videoConfig
                     var replayed = 0
-                    var rejected = false
                     synchronized(gopLock) {
-                        val other = videoClient
-                        // **旧的一路已经断了就直接接管**：刷新页面时旧 Ws 常常还挂在
-                        // videoClient 上，readLoop 的清理晚半拍。那时把新页面判成 BUSY，
-                        // 它会发 `H` → 我们回 GO → 它整页重载 → 再来一次，永远连不上。
-                        if (other != null && other !== this && other.isAlive()) {
-                            rejected = true
-                            // 挡住之后连音频也不能给：否则第二个页面对着提示文案在放同一份声音
-                            blocked = true
-                            soundOn = false
-                            sendText("BUSY")
-                        } else {
-                            videoClient = this
-                            // 参数集可能早就算出来了（SPS 在页面连上之前就解析过），补发一份；
-                            // 页面靠它建解码器 / fMP4 的 init segment，没有它就解不出一帧。
-                            sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
-                                    + " " + fmt.getOrElse(1) { 2 } + " 1")
-                            if (cfg != null) {
-                                sendBinaryFirst(cfg, 0, cfg.size)
-                            }
-                            // **首帧不用等 IDR**：把最近一段完整 GOP 紧接着参数集补发出去。
-                            // 接管 + 取样 + 入队必须在 gopLock 内一次做完，pushVideo 也是
-                            // 在同一把锁里「缓存 + 入队」，否则实时帧会插到回放前面。
-                            val cached = if (gopOpen) gopFrames.toList() else emptyList()
-                            if (cached.isNotEmpty()) {
-                                enqueueReplay(cached)
-                                replayed = cached.size
-                            }
+                        // **多浏览器：不再挡第二路**。每个页面各有一份队列和一份
+                        // 「最近 GOP」回放，谁连上都立刻能出画；老的 BUSY 逻辑连同
+                        // 「挡住之后连音频也不给」一起删掉了。
+                        videoClient = this
+                        videoClients++
+                        // 参数集可能早就算出来了（SPS 在页面连上之前就解析过），补发一份；
+                        // 页面靠它建解码器 / fMP4 的 init segment，没有它就解不出一帧。
+                        sendText("CFG " + pic[0] + " " + pic[1] + " " + fmt.getOrElse(0) { 0 }
+                                + " " + fmt.getOrElse(1) { 2 } + " 1")
+                        if (cfg != null) {
+                            sendBinaryFirst(cfg, 0, cfg.size)
+                        }
+                        // **首帧不用等 IDR**：把最近一段完整 GOP 紧接着参数集补发出去。
+                        // 取样 + 入队必须在 gopLock 内一次做完，pushVideo 也是
+                        // 在同一把锁里「缓存 + 入队」，否则实时帧会插到回放前面。
+                        val cached = if (gopOpen) gopFrames.toList() else emptyList()
+                        if (cached.isNotEmpty()) {
+                            enqueueReplay(cached)
+                            replayed = cached.size
                         }
                     }
-                    if (rejected) {
-                        AppLog.w("WEB", "Rejecting a second browser: one is already playing")
-                    } else if (replayed > 0) {
+                    AppLog.i("WEB", "Page joined (now " + clientCount() + " browser(s) connected)")
+                    if (replayed > 0) {
                         AppLog.i("WEB", "Replayed " + replayed
                                 + " cached frames (a full GOP from the last IDR) so the page starts at once")
                     } else {
