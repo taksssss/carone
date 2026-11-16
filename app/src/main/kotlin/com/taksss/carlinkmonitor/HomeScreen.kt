@@ -224,20 +224,16 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         secLp.topMargin = Ui.dp(c, 10f)
         card.addView(row, secLp)
         idleRow = row
-        stopBtn = secondaryPill(c, "断开")
-        reconBtn = secondaryPill(c, "重连")
-        quit = secondaryPill(c, "退出")
-        quit.setTextColor(Ui.ERROR)
-        stopBtn.setOnClickListener { a.onDisconnect() }
-        reconBtn.setOnClickListener { a.onReconnect() }
-        quit.setOnClickListener { a.onQuit() }
-        val hp = Ui.dp(c, 54f)
+        stopBtn = secondaryAction(c, "断开", false) { a.onDisconnect() }
+        reconBtn = secondaryAction(c, "重连", false) { a.onReconnect() }
+        quit = secondaryAction(c, "退出", true) { a.onQuit() }
+        val hp = Ui.dp(c, 48f)
         row.addView(stopBtn, LinearLayout.LayoutParams(0, hp, 1f))
         val mid = LinearLayout.LayoutParams(0, hp, 1f)
-        mid.leftMargin = Ui.dp(c, 8f)
+        mid.leftMargin = Ui.dp(c, 4f)
         row.addView(reconBtn, mid)
         val last = LinearLayout.LayoutParams(0, hp, 1f)
-        last.leftMargin = Ui.dp(c, 8f)
+        last.leftMargin = Ui.dp(c, 4f)
         row.addView(quit, last)
         // 没连上时整排收起（连上的状态由 [setState] 的 action 决定）
         row.visibility = View.GONE
@@ -384,15 +380,20 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     }
 
     /**
-     * 次要动作的胶囊：和主按钮等高（54dp）、中性容器色、正文色文字。
+     * 次要动作：**文字按钮**，不铺底色。
      *
-     * 底用 `CONTAINER_HIGHEST` —— 卡片本身是 `CONTAINER_HIGH`，同色就等于没有底
-     * （0.3.0 的「退出」就踩过这个坑，看着是一行红字飘在卡片上）。
+     * 一开始做成了等高三颗胶囊（`CONTAINER_HIGHEST` 底），放在卡片里像是三块砖压在
+     * 状态卡上 —— 卡片本身已经是 `CONTAINER_HIGH`，再叠一层明度差很大的块，视觉重量
+     * 直接盖过主按钮。文字按钮只有一个按压涟漪，分量刚好在「主按钮」和「正文」之间。
+     *
+     * @param danger 「退出」用错误色：它是唯一会结束会话的动作
      */
-    private fun secondaryPill(c: Context, text: String): TextView {
-        val b = Ui.pill(c, text, false)
-        b.setTextColor(Ui.TEXT)
-        b.background = Ui.pillBg(Ui.CONTAINER_HIGHEST, Ui.dp(c, 54f), Ui.STATE_12, c)
+    private fun secondaryAction(
+        c: Context, text: String, danger: Boolean, act: () -> Unit
+    ): TextView {
+        val b = Ui.textButton(c, text, if (danger) Ui.ERROR else Ui.PRIMARY, null)
+        b.typeface = android.graphics.Typeface.DEFAULT_BOLD
+        b.setOnClickListener { act() }
         return b
     }
 

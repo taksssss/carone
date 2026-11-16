@@ -3221,6 +3221,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun showPage(p: Int) {
         val prev = page
+        // 进浏览器页要放"逆过程"动画：首页这一帧之后就 GONE 了，先拍下来
+        if (p == PAGE_CAST && prev != PAGE_CAST && prefs?.browserMode() == true) {
+            enterHomeBmp?.recycle()
+            enterHomeBmp = snapshotOf(pager)
+        }
         page = p
         if (p == PAGE_CAST) {
             // 投屏页：这块屏不能黑 —— 它现在就是车机的中控屏
@@ -5060,28 +5065,122 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.setPadding(i.left, i.top, i.right, i.bottom)
     }
 
+    /** 进浏览器页之前拍下的首页（切页之后它就 GONE 了，拍不到）。 */
+    private var enterHomeBmp: Bitmap? = null
+
+    /** 进入动画等布局的那一帧（只等一次，避免自己咬自己）。 */
+    private var enterAnimWaiting = false
+
+    /** 把一块 View 画成位图；拿不到（没量过 / 抛异常）就 null。 */
+    private fun snapshotOf(v: View?): Bitmap? {
+        if (v == null || v.width <= 0 || v.height <= 0) {
+            return null
+        }
+        return try {
+            val b = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888)
+            v.draw(Canvas(b))
+            b
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     /**
-     * 进浏览器页：这一页从屏幕右侧推进来（= 侧滑返回的反向）。
+     * 进浏览器页：**侧滑返回的逆过程** —— 这一页从右侧推进来，首页往左退并逐渐变暗。
      *
-     * 只动这一页本身，不动底下的首页：首页在 [showPage] 里已经收起来了，
-     * 反向播放"上一页退出"没有意义，观众要看到的是"新的一页盖上来"。
+     * 为什么用两张截图演：首页那一摞（pager）压在投屏层**上面**，而这一页在投屏层里，
+     * 想让它"盖住首页"就得改层级；改层级又会连累底栏和日志面板。两张截图都挂在 root
+     * 最上层，先后关系全由添加顺序决定，谁也不用动。
      */
     private fun enterBrowserPageAnimated() {
         val ov = browserOverlay ?: return
-        val r = root
-        val w = (if (r != null && r.width > 0) r.width
-        else resources.displayMetrics.widthPixels).toFloat()
-        ov.translationX = w
-        ov.alpha = 1f
-        ov.post(
-            Runnable {
-                // 380ms：260 太快，一眨眼就没了，看不出是"推进来"
-                ov.animate().translationX(0f)
-                    .setDuration(380)
-                    .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-                    .start()
+        if (ov.width <= 0) {
+            // 刚 addView 上去、还没量过（第一次进浏览器模式就是这样）：
+            // 等一帧再来。只等一次，避免一直重排时死循环。
+            if (!enterAnimWaiting) {
+                enterAnimWaiting = true
+                ui.postDelayed({
+                    enterAnimWaiting = false
+                    enterBrowserPageAnimated()
+                }, 32)
             }
+            return
+        }
+        val r = root as? FrameLayout ?: return
+        val w = (if (r.width > 0) r.width else resources.displayMetrics.widthPixels).toFloat()
+        val home = enterHomeBmp
+        enterHomeBmp = null
+        val page = snapshotOf(ov)
+        if (page == null) {
+            // 拿不到位图（极少见）：只让这一页推进来，功能不受影响
+            if (home != null) {
+                home.recycle()
+            }
+            ov.translationX = w
+            ov.post { ov.animate().translationX(0f).setDuration(380)
+                .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f)).start() }
+            return
+        }
+        // 真页面先藏起来，屏幕上只留两张截图在演
+        ov.visibility = View.INVISIBLE
+
+        val homeShot = ImageView(this)
+        homeShot.scaleType = ImageView.ScaleType.FIT_XY
+        if (home != null) {
+            homeShot.setImageBitmap(home)
+            r.addView(
+                homeShot, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        // 压暗层：跟着首页一起"由亮到暗"（返回时是反过来）
+        val dim = View(this)
+        dim.setBackgroundColor(Color.BLACK)
+        dim.alpha = 0f
+        r.addView(
+            dim, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
+        val pageShot = ImageView(this)
+        pageShot.scaleType = ImageView.ScaleType.FIT_XY
+        pageShot.setImageBitmap(page)
+        r.addView(
+            pageShot, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val va = android.animation.ValueAnimator.ofFloat(0f, 1f)
+        va.duration = 380L
+        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+        va.addUpdateListener { a ->
+            val p = a.animatedValue as Float
+            // 这一页从右侧滑到位
+            pageShot.translationX = w * (1f - p)
+            // 首页往左退、同时暗下去 —— 和侧滑返回的 revealHome 完全对称
+            homeShot.translationX = -0.22f * w * p
+            val sc = 1f - 0.06f * p
+            homeShot.scaleX = sc
+            homeShot.scaleY = sc
+            dim.alpha = 0.45f * p
+        }
+        va.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(a: android.animation.Animator) {
+                r.removeView(pageShot)
+                r.removeView(dim)
+                r.removeView(homeShot)
+                page.recycle()
+                if (home != null && !home.isRecycled) {
+                    home.recycle()
+                }
+                ov.translationX = 0f
+                ov.visibility = View.VISIBLE
+            }
+        })
+        va.start()
     }
 
     private fun hideBrowserOverlay() {
@@ -6575,13 +6674,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return cached.toFloat()
         }
         var r = 0
+        var from = "none"
         try {
             if (Build.VERSION.SDK_INT >= 31) {
-                val d = display
-                    ?: getSystemService(WindowManager::class.java)?.defaultDisplay
-                val rc = d?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
-                if (rc != null) {
-                    r = rc.radius
+                // **优先问窗口**：系统播"窗口收缩"动画时用的就是 `WindowInsets` 这一份，
+                // 它按窗口坐标系算（屏幕圆角 + 刘海），和眼前这块内容严丝合缝。
+                // `Display.getRoundedCorner` 是整块屏幕的圆角，个别 ROM 上两者会差一截。
+                val wc = root?.rootWindowInsets
+                    ?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                if (wc != null && wc.radius > 0) {
+                    r = wc.radius
+                    from = "window"
+                }
+                if (r <= 0) {
+                    val d = display
+                        ?: getSystemService(WindowManager::class.java)?.defaultDisplay
+                    val dc = d?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                    if (dc != null && dc.radius > 0) {
+                        r = dc.radius
+                        from = "display"
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -6589,8 +6701,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         if (r <= 0) {
             r = dp(28)
+            from = "fallback-28dp"
         }
         screenCornerPx = r
+        // 留一行日志：圆角"还是不对"时，先看这个数对不对（作者只有一台机器，猜不出来）
+        AppLog.i("WEB", "Back corner radius = " + r + "px (" + from + ")")
         return r.toFloat()
     }
 
