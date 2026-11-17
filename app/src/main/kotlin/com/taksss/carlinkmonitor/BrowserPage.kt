@@ -171,9 +171,9 @@ function tipShow(t){
 var ws=null, wsTries=0;
 
 function wsUrl(){
-  // 跟着页面自己的协议走：https → wss；Tesla 兼容那条是明文 http → ws。
-  // 车机浏览器进不了 https（不认自签证书），所以明文那条必须能连。
-  return (location.protocol === 'http:' ? 'ws://' : 'wss://') + location.host + '/ws';
+  // 服务端只有一条 TLS 监听（默认 5678）。地址栏里存着 http:// 也没关系：
+  // 服务端会给一条 307 跳过来，页面本身永远是 https。
+  return 'wss://' + location.host + '/ws';
 }
 
 function send(t){
@@ -234,7 +234,6 @@ function onMessage(d){
   if(b[0]===0){ onPcm(d,b); return; }
   if(b[0]===1){ onConfig(b); return; }
   if(b[0]===2){ onFrame(b); return; }
-  if(b[0]===3){ onJpegFrame(b); return; }
 }
 
 function onText(s){
@@ -263,8 +262,7 @@ function onText(s){
 
 // ---------------------------------------------------------------- 触摸
 function frameSize(){
-  // 两种画面（WebCodecs / JPEG）都画在同一块 canvas 上，直接用它自己的像素尺寸
-  if(sink && cv.width>0 && cv.height>0) return [cv.width, cv.height];
+  if(sink && sink.kind==='wc' && cv.width) return [cv.width, cv.height];
   return [picW, picH];
 }
 // ---------------------------------------------------------------- 触摸
@@ -687,77 +685,30 @@ var cctx=null, cw=0, chh=0;
 
 function startSink(){
   if(!vcfg || sink || sinkDead) return;
-  // 首选 WebCodecs（https）。Tesla 兼容那条链路是明文 http，浏览器在非安全上下文里
-  // **不给** `VideoDecoder` —— 那就退到 JPEG：服务端本机解码后用 PixelCopy 抓帧，
-  // 一帧一张 JPEG 推过来。帧率低，但那条链路上这是唯一能出画的方式。
+  // **只有 WebCodecs**。Chromium 只在安全上下文里给 `VideoDecoder`，所以入口必须是
+  // https（http 会被服务端 307 过来）。MSE 那条 V216 删了、JPEG 那条 V222 也删了 ——
+  // 都是同一条理由：留着只会让人以为「还有一条能用的退路」，实际上都不可用。
   if(!window.VideoDecoder || !window.EncodedVideoChunk){
-    startJpeg();
+    noCodec('no-webcodecs');
     return;
   }
   if(startWc()) return;
-  startJpeg();
-}
-
-// ---- JPEG（Tesla 兼容：明文 http，没有 WebCodecs）----
-function startJpeg(){
-  if(sink) return;
-  var my={kind:'jpg', fr:0, err:0, fed:0, lastOut:0, lastFed:0,
-          dead:0, firstAt:0, push:function(){}, stop:function(){}};
-  sink=my;
-  sinkDead=0;
-  my.firstAt=now();
-  cv.style.display='block';
-  tipShow('等待画面…');
-  cfgPaint();
-  // 告诉服务端：这个浏览器要 JPEG，别再往这条连接上推 H.264
-  send('JPG');
+  noCodec('configure-failed');
 }
 
 /**
- * 一帧 JPEG：`[3][jpeg bytes]`。
+ * 这个浏览器放不了：日志留原因，画面上说清楚怎么办。
  *
- * 用 `createImageBitmap` 解（Chromium 支持），老浏览器退到 `<img>`。**不走 `<video>`**：
- * 那样画质细节全交给浏览器的缩放，而这里要的是「点哪准哪」的坐标映射。
+ * `sinkDead` 是必需的 —— `onFrame` 每来一帧都会调一次 `startSink()`，
+ * 不挡住就是每秒几十次 `new VideoDecoder` 全部失败，把主线程拖住。
+ * 参数集变化时 [stopSink] 会把它清掉再试一次。
  */
-function onJpegFrame(b){
-  var my=sink;
-  if(!my || my.kind!=='jpg') return;
-  var blob=null;
-  try{ blob=new Blob([b.subarray(1)],{type:'image/jpeg'}); }catch(e){ return; }
-  if(window.createImageBitmap){
-    createImageBitmap(blob).then(function(img){
-      if(sink!==my){ try{ img.close(); }catch(e){} return; }
-      paintJpeg(img);
-      try{ img.close(); }catch(e){}
-    }).catch(function(){ if(sink===my) my.err++; });
-    return;
-  }
-  var url=null;
-  try{ url=URL.createObjectURL(blob); }catch(e){ return; }
-  var im=new Image();
-  im.onload=function(){
-    if(sink===my) paintJpeg(im);
-    try{ if(url) URL.revokeObjectURL(url); }catch(e){}
-  };
-  im.onerror=function(){
-    if(sink===my) my.err++;
-    try{ if(url) URL.revokeObjectURL(url); }catch(e){}
-  };
-  im.src=url;
-}
-
-function paintJpeg(img){
-  var w=img.width||img.naturalWidth||0, h=img.height||img.naturalHeight||0;
-  if(w>0 && h>0 && (cw!==w || chh!==h)){
-    cv.width=w; cv.height=h; cw=w; chh=h; cctx=null;
-  }
-  if(!cctx){
-    try{ cctx=cv.getContext('2d',{alpha:false}); }catch(e){ cctx=null; }
-  }
-  if(!cctx) return;
-  try{ cctx.drawImage(img,0,0); }catch(e){ return; }
-  if(sink){ sink.fr++; sink.lastOut=now(); }
-  markShown();
+function noCodec(why){
+  sinkDead=1;
+  warn(why);
+  tipShow('这个浏览器放不了画面（缺少 WebCodecs 视频解码）。\n'
+      + '请用较新的 Chrome / Edge / 车机自带浏览器打开本页。');
+  cfgPaint();
 }
 
 function stopSink(){
@@ -1058,18 +1009,7 @@ function tick(){
     }
   }else{ lastFpsFr=-1; }
 
-  if(sink && sink.kind==='jpg'){
-    var j=sink;
-    if(j.fr===0 && j.firstAt && t-j.firstAt>8000 && !j.dead){
-      // 一直没收到帧：多半是服务端没开 Tesla 兼容（明文链路才推 JPEG）
-      j.dead=1;
-      tipShow('这个浏览器拿不到画面。\n请在手机上打开「Tesla 兼容」，再用它提示的地址打开本页。');
-    }else if(j.lastOut && t-j.lastOut>4000){
-      // 超过 4 秒没新帧：再要一次，别让画面停在旧的那张上
-      j.lastOut=t;
-      send('JPG');
-    }
-  }else if(sink){
+  if(sink){
     var d=sink;
     if(d.dec){
       if(d.fed>10 && d.fr===0 && d.firstFed && t-d.firstFed>2500){
@@ -1300,9 +1240,8 @@ document.addEventListener('click',function(e){
 
 function cfgPaint(){
   if(cfgCodec){
-    // 三态：在解（WebCodecs / JPEG）/ 还没收到参数集
-    cfgCodec.textContent = !sink ? '等待参数集'
-        : (sink.kind === 'jpg' ? 'JPEG · 兼容模式' : 'H.264 · WebCodecs');
+    cfgCodec.textContent = sink ? 'H.264 · WebCodecs'
+        : (sinkDead ? '这个浏览器不支持' : '等待参数集');
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';

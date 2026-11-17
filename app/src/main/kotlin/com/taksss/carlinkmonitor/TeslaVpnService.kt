@@ -29,6 +29,12 @@ import java.net.NetworkInterface
  * 只允许一个「活动 VPN」，后建立的会把前一个挤成非活动接口，但**地址仍然留在接口上**。
  * 这样我们的第一个 tun 不会被别的 VPN 接管，也不会去抢系统的 VPN 槽位语义。
  *
+ * ## 和 http 无关
+ *
+ * 车机那边照样用 **https**（自签证书点一次「继续前往」）。实测 Tesla 车机浏览器
+ * 接受这一步，所以这里不需要明文通道，也就没有「非安全上下文拿不到 WebCodecs」
+ * 那类问题 —— 页面走的还是同一条 WebCodecs 链路。
+ *
  * ## 已知边界
  *
  * - 占了本用户的 VPN 槽位，不能和真正的 VPN 同时用（系统限制）。
@@ -70,7 +76,7 @@ class TeslaVpnService : VpnService() {
             running = present
             if (present) {
                 AppLog.i("WEB", "Tesla compat: " + addr + " is a local address now"
-                        + " (browser page: http://" + addr + ":" + WebBridge.DEFAULT_PORT + ")")
+                        + " (browser page: https://" + addr + ":" + WebBridge.DEFAULT_PORT + ")")
             } else {
                 AppLog.w("WEB", "Tesla compat: the system did not keep " + addr
                         + " as a local address")

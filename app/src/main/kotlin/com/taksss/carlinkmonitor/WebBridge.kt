@@ -99,45 +99,6 @@ class WebBridge(
 
     private var server: ServerSocket? = null
 
-    /**
-     * 明文请求**直接以明文服务**，而不是回 307 跳到 https。
-     *
-     * 只有 Tesla 兼容模式会打开它：那类车机浏览器不认自签证书，进不了 https。
-     * 普通模式下保持 false（回 307），让浏览器用上 WebCodecs。
-     */
-    @Volatile
-    var plainServing = false
-
-    /**
-     * 投一帧 JPEG 给所有要 JPEG 的页面（Tesla 兼容模式专用）。
-     *
-     * 每帧只拼一次 WebSocket 帧，多个页面共用同一份字节；每个页面只保留**最新一帧**
-     * （见 [Ws.offerJpegFrame]）—— 车机网速跟不上时宁可跳帧，也不能让队列涨起来。
-     */
-    fun publish(jpeg: ByteArray) {
-        if (!running.get() || jpeg.isEmpty()) {
-            return
-        }
-        val snapshot = synchronized(wsClients) { wsClients.toList() }
-        var any = false
-        for (w in snapshot) {
-            if (w.wantJpeg) {
-                any = true
-                break
-            }
-        }
-        if (!any) {
-            return
-        }
-        val payload = ByteArray(1 + jpeg.size)
-        payload[0] = 3
-        System.arraycopy(jpeg, 0, payload, 1, jpeg.size)
-        val f = frameOf(OP_BIN, payload, 0, payload.size)
-        for (w in snapshot) {
-            w.offerJpegFrame(f)
-        }
-    }
-
     /** 内部那个只绑回环的 TLS 监听。 */
     private var innerServer: ServerSocket? = null
 
@@ -532,13 +493,7 @@ class WebBridge(
             }
             if (b0 != 0x16) {
                 pin.unread(b0)
-                if (plainServing) {
-                    // Tesla 兼容：这条就是明文 HTTP/WS，直接服务，不跳转
-                    raw.soTimeout = 0
-                    serve(raw, pin, BufferedOutputStream(raw.getOutputStream(), 16 * 1024))
-                } else {
-                    redirectToHttps(raw, pin)
-                }
+                redirectToHttps(raw, pin)
                 return
             }
             raw.soTimeout = 0
@@ -843,27 +798,6 @@ class WebBridge(
         @Volatile
         var soundOn = false
 
-        /** 这个页面要的是 JPEG 帧（Tesla 兼容模式下的车机浏览器）。 */
-        @Volatile
-        var wantJpeg = false
-
-        /** 只留最新一帧 JPEG：车机跟不上时宁可跳帧，也不能让队列涨起来。 */
-        private var jpegLatest: ByteArray? = null
-
-        fun offerJpegFrame(f: ByteArray) {
-            if (!wantJpeg) {
-                return
-            }
-            synchronized(qLock) {
-                if (!alive) {
-                    return
-                }
-                jpegLatest = f
-                qLock.notifyAll()
-            }
-        }
-
-        /** 保留字段：多浏览器之后不再用它挡人，任何一路都照常推流。 */
         @Volatile
         var blocked = false
 
@@ -888,7 +822,6 @@ class WebBridge(
                 replay.clear()
                 video.clear()
                 videoBytes = 0
-                jpegLatest = null
                 qLock.notifyAll()
             }
             closeQuietly(sock)
@@ -1010,18 +943,13 @@ class WebBridge(
                     val f: ByteArray?
                     synchronized(qLock) {
                         if (ctrl.isEmpty() && audio.isEmpty() && replay.isEmpty()
-                                && video.isEmpty() && jpegLatest == null) {
+                                && video.isEmpty()) {
                             qLock.wait(500)
                         }
                         f = when {
                             ctrl.isNotEmpty() -> ctrl.removeFirst()
                             // JPEG 排在音频之后、视频之前：它是低帧率的兼容画面，
                             // 但一旦有新的就该顶掉旧的那张
-                            jpegLatest != null -> {
-                                val j = jpegLatest
-                                jpegLatest = null
-                                j
-                            }
                             // 参数集（config）走 audio 队列，必须比回放的 GOP 先到；
                             // 音频排在视频前面：一帧音频只有 3KB，让它插在 30KB 的
                             // 视频帧后面等，声音就会一顿一顿
@@ -1117,12 +1045,6 @@ class WebBridge(
                 s.startsWith("RTC ") -> {
                     AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
                     sendText("GO")
-                }
-                // 这个浏览器没有 WebCodecs（Tesla 兼容的明文页面就是如此）：
-                // 页面要 JPEG 帧，我们按需推
-                s == "JPG" -> {
-                    wantJpeg = true
-                    AppLog.i("WEB", "Page asked for JPEG frames (no WebCodecs on this browser)")
                 }
                 // 老页面的 MJPEG 请求：直接让它重载（那条管线早就没有了）
                 s == "MJ" -> {

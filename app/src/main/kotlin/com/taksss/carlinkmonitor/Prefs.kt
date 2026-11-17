@@ -128,25 +128,6 @@ internal class Prefs(c: Context) {
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
 
     /**
-     * JPEG 通道的画面上限宽度。
-     *
-     * 只有 Tesla 兼容模式会用到它（那条链路没有 WebCodecs，画面只能是 JPEG）。
-     * 1920 是能对上编码分辨率的值；跑不动时 [FramePump] 自己会丢帧，不会积压。
-     */
-    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1920)
-
-    /**
-     * JPEG 帧率，默认 15。
-     *
-     * 采集端是「上一帧没编完就丢」，所以调高不会把机器拖垮；文字、列表这类简单
-     * 画面能真的跑到 15，而那正是看导航、点按钮时手感最需要的那几帧。
-     */
-    fun browserFps(): Int = sp.getInt("browserFps", 15)
-
-    /** JPEG 质量。 */
-    fun browserQuality(): Int = sp.getInt("browserQuality", 70)
-
-    /**
      * Tesla 兼容（免 Root）：把 6.6.6.6 变成本机地址，车机用 http 打开。
      *
      * 为什么是「本机地址」而不是转发：车机浏览器只认这个固定地址，而手机的
