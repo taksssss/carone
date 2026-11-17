@@ -291,6 +291,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private var sizeApplyGen = 0
 
+    /**
+     * 「刚改过尺寸档、新尺寸还没到位」的截止时刻。
+     *
+     * 这段时间里首页那一行显示**按新档位会报多大**（不是上一轮的实测值）。
+     * 以前这里先取实测/协商值，用户改完档往下看，那一行还是旧数字，得等重连完成才变，
+     * 看着像没生效 —— 用户的原话是「选项框显示的值没变，很不直观」。
+     * 10 秒足够覆盖「补发 → 对端换尺寸 → 新 SPS」这一轮；到期没生效会走兜底重连，
+     * 那时真实值本来就会变。
+     */
+    private var sizePendingUntil = 0L
+
     /** 地址列表是否展开（默认只显示第一个，点一下看全部）。 */
     private var browserUrlExpanded = false
     private var browserStatText: TextView? = null
@@ -3823,6 +3834,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 两段，而比例是个心算得出来的派生值；要看比例，点开那一行，三个候选里都写着完整尺寸。
      */
     private fun castResText(): String {
+        // **刚改过档、还没到位**：先显示「按新档位会报多大」。
+        //
+        // 这一行和「投屏画面」那个选择项就在同一页上：用户改完选项往下看，
+        // 这一行还是上一轮的数字（要等重连/等对端换完才变），看着就像没生效。
+        if (System.currentTimeMillis() < sizePendingUntil) {
+            val pl = plannedCastSize()
+            if (pl[0] > 0 && pl[1] > 0) {
+                return "约 " + pl[0] + "×" + pl[1]
+            }
+        }
         // 浏览器模式下这一行讲的是「浏览器那一套」：投屏的实测尺寸（videoW/H）
         // 是上一轮投屏画面的，拿它填这一行等于告诉用户一个已经作废的数字。
         if (prefs?.browserMode() != true && videoKnown && videoW > 0 && videoH > 0) {
@@ -5392,6 +5413,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun applyNewEncodeSize(note: String) {
         val lk = link ?: return
+        // **标记要在 updateHomeRes 之前打上**：那一行正是靠它决定「显示目标值还是实测值」。
+        // 顺序反了的话第一次刷新还是旧数字，改档看起来又像没生效。
+        sizePendingUntil = System.currentTimeMillis() + 10000
         syncEncodeSize()
         updateHomeRes()
         val target = lk.encodeSize()
@@ -5401,11 +5425,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 不用惊动对端，一次补发都省了。
             AppLog.i(TAG, "Size switch: the stream is already " + target[0] + "x" + target[1]
                     + ", nothing to resend")
+            sizePendingUntil = 0
+            updateHomeRes()
             hint(note)
             return
         }
         val gen = ++sizeApplyGen
         if (!lk.resendEncoderSize()) {
+            // 发不出去（会话已经断了）：这一行退回真实情况，别挂着目标值
+            sizePendingUntil = 0
+            updateHomeRes()
             hint(note + "，下一次连接生效")
             return
         }
@@ -5421,10 +5450,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (changed) {
                 AppLog.i(TAG, "Encoder size switch took: " + now[0] + "x" + now[1]
                         + " (asked " + target[0] + "x" + target[1] + ")")
+                // 到位了：这一行改回显示**真实**尺寸（对端可能夹过，不一定是我们要的）
+                sizePendingUntil = 0
+                updateHomeRes()
                 return@postDelayed
             }
             AppLog.w(TAG, "The peer ignored the new size " + target[0] + "x" + target[1]
                     + " (stream still " + now[0] + "x" + now[1] + "), falling back to a reconnect")
+            sizePendingUntil = 0
             reconnect()
         }, 5000)
     }
