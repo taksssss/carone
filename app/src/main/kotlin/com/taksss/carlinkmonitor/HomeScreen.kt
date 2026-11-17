@@ -209,34 +209,51 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         primary = Ui.primaryButton(c, "开始连接")
         primary.setOnClickListener { a.onPrimary() }
 
-        // 连上之后主按钮变成「进入投屏」，它**上面**再给一排等宽的次要动作：
-        // 断开 / 重连 / 退出（浏览器页原来那四颗按钮已经去掉，这三件事统一放这儿）。
+        // 四个动作**两行摆**（连上之后才出现）：
         //
-        // 顺序按拇指位置排：主按钮是这一页的目标（进入投屏 / 开始连接），放在最下面
-        // 最好按；三颗次要动作降一档放在它上面，误触也不会把会话断掉。
-        val row = LinearLayout(c)
-        row.orientation = LinearLayout.HORIZONTAL
-        val secLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
-        secLp.topMargin = Ui.dp(c, 18f)
-        card.addView(row, secLp)
-        idleRow = row
-        stopBtn = secondaryAction(c, "断开", false) { a.onDisconnect() }
-        reconBtn = secondaryAction(c, "重连", false) { a.onReconnect() }
-        quit = secondaryAction(c, "退出", true) { a.onQuit() }
-        val hp = Ui.dp(c, 48f)
-        row.addView(stopBtn, LinearLayout.LayoutParams(0, hp, 1f))
-        val mid = LinearLayout.LayoutParams(0, hp, 1f)
-        mid.leftMargin = Ui.dp(c, 4f)
-        row.addView(reconBtn, mid)
-        val last = LinearLayout.LayoutParams(0, hp, 1f)
-        last.leftMargin = Ui.dp(c, 4f)
-        row.addView(quit, last)
-        // 没连上时整排收起（连上的状态由 [setState] 的 action 决定）
-        row.visibility = View.GONE
+        //   [ 进入投屏 ][ 重连 ]      ← 一实心 + 一描边，两个"继续/换一条路"
+        //   [ 断开 ][ 退出 ]          ← 两个文字按钮，"结束这件事"
+        //
+        // 为什么不排成一行四颗：一行里四个等宽按钮，每个只剩 80dp 左右，
+        // 「进入投屏」四个字会被挤到折行；而且四个动作轻重不分，
+        // 拇指也容易按错隔壁那颗（按错「退出」= 会话没了）。
+        // 折成两行之后，第一行是主路径、第二行是收尾，误触面也分开了。
+        val acts = LinearLayout(c)
+        acts.orientation = LinearLayout.VERTICAL
+        val actsLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        actsLp.topMargin = Ui.dp(c, 18f)
+        card.addView(acts, actsLp)
+        idleRow = acts
 
-        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
-        plp.topMargin = Ui.dp(c, 10f)
-        card.addView(primary, plp)
+        // 第一行：主按钮 + 「重连」（描边，和主按钮等高，看得出是同一档）
+        val rowMain = LinearLayout(c)
+        rowMain.orientation = LinearLayout.HORIZONTAL
+        acts.addView(rowMain, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        reconBtn = Ui.outlinedButton(c, "重连")
+        reconBtn.setOnClickListener { a.onReconnect() }
+        val hp = Ui.dp(c, 54f)
+        rowMain.addView(primary, LinearLayout.LayoutParams(0, hp, 1f))
+        val mid = LinearLayout.LayoutParams(0, hp, 1f)
+        mid.leftMargin = Ui.dp(c, 8f)
+        rowMain.addView(reconBtn, mid)
+
+        // 第二行：断开 / 退出（两个文字按钮，轻一档）
+        val rowEnd = LinearLayout(c)
+        rowEnd.orientation = LinearLayout.HORIZONTAL
+        val endLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        endLp.topMargin = Ui.dp(c, 6f)
+        acts.addView(rowEnd, endLp)
+        stopBtn = secondaryAction(c, "断开", false) { a.onDisconnect() }
+        quit = secondaryAction(c, "退出", true) { a.onQuit() }
+        val eh = Ui.dp(c, 48f)
+        rowEnd.addView(stopBtn, LinearLayout.LayoutParams(0, eh, 1f))
+        val lq = LinearLayout.LayoutParams(0, eh, 1f)
+        lq.leftMargin = Ui.dp(c, 4f)
+        rowEnd.addView(quit, lq)
+
+        // 没连上时整个动作区收起（连上的状态由 [setState] 的 action 决定）：
+        // 那时主按钮是「开始连接 / 停止等待」，其余三个要么重复、要么无从谈起。
+        acts.visibility = View.GONE
 
         val clp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         clp.topMargin = Ui.dp(c, 16f)
@@ -357,8 +374,8 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
             primary.alpha = if (actionEnabled) 1f else 0.45f
             primary.isEnabled = actionEnabled
         }
-        // 这一排只在「已连上」时出现：没连上时主按钮是「开始连接 / 停止等待」，
-        // 断开/重连/退出要么和它重复、要么无从谈起，摆出来只会让人犹豫按哪个。
+        // 这一整块（两行四个动作）只在「已连上」时出现：没连上时主按钮是
+        // 「开始连接 / 停止等待」，其余三个要么和它重复、要么无从谈起。
         val wantRow = action == ACTION_ENTER_CAST
         val hasRow = idleRow.visibility == View.VISIBLE
         if (wantRow != hasRow) {

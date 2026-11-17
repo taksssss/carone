@@ -62,11 +62,18 @@ object BrowserPage {
       opacity:.25;-webkit-transition:opacity .3s;transition:opacity .3s;
       -webkit-user-select:none;user-select:none;cursor:pointer}
   #fs.on{opacity:.9}
-  /* 顶端而不是底端：车机/PC 的全屏提示、系统手势条都在底部，压上去就看不全了。
+  /* 位置**不能写死在顶上或底下**：各家浏览器的全屏提示一会在顶部（Chrome 的
+     「按 Esc 退出全屏」）、一会在底部（部分车机 WebView 和 Windows 版），而且它
+     画在页面之外 —— z-index 再高也压不过它。所以：
+       ① 默认放在 20%（顶部提示占 0~10%、底部提示占 86~100%，这一带是空的）；
+       ② 出现时间往后推，等浏览器自己那条提示先消失（见 ASP_DELAY）；
+       ③ 整条可以**上下拖动**，位置记在 localStorage —— 换一台浏览器、换一种提示
+          位置，用户自己拖开就行。
      右侧留 96px 给「全屏」按钮和齿轮。 */
-  #asp{position:absolute;left:8px;right:96px;top:8px;z-index:12;display:none;
+  #asp{position:absolute;left:8px;right:96px;top:20%;z-index:12;display:none;
        padding:9px 10px;border-radius:14px;background:rgba(0,0,0,.74);
        color:#eee;font:12px/1.6 sans-serif;text-align:center;
+       cursor:-webkit-grab;cursor:grab;touch-action:none;
        -webkit-user-select:none;user-select:none}
   #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
           background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
@@ -1377,12 +1384,89 @@ function fsStop(e){ if(e && e.stopPropagation) e.stopPropagation(); fsWake(); }
 var noAspectTip=0, aspViewKey='';
 try{ if(localStorage.getItem('cmNoAspectTip')==='1') noAspectTip=1; }catch(e){}
 
+// 全屏刚切换的那几秒，浏览器会自己顶一条提示（顶部或底部、画在页面之外）。
+// 我们晚一步再显示，就自然错开了 —— 否则提示条要么被压住看不见，要么看着像重叠。
+var ASP_DELAY=2600;
+var aspTimer=0, aspTopPct=0, aspDrag=null;
+try{
+  var aspSaved=parseFloat(localStorage.getItem('cmAspTop'));
+  if(aspSaved>2 && aspSaved<80) aspTopPct=aspSaved;
+}catch(e){}
+
+function aspPlace(){
+  if(aspTopPct>0){
+    aspEl.style.top=aspTopPct+'%';
+    aspEl.style.bottom='auto';
+  }
+}
+
+/**
+ * 延后显示比例提醒。
+ *
+ * **为什么不是立刻弹**：全屏刚切换时，浏览器自己会在顶部（Chrome：「按 Esc 退出全屏」）
+ * 或底部（部分车机 WebView、Windows 版）显示一条提示。那条提示在页面之外，z-index
+ * 再高也盖不过它 —— 只能等它先消失。2.6 秒是实测各家提示的停留时长上限。
+ *
+ * 每次判定都重排计时器：切分辨率、转屏会连续触发，只留最后一次。
+ */
+function aspShowLater(){
+  if(aspTimer){ clearTimeout(aspTimer); aspTimer=0; }
+  aspTimer=later(function(){
+    aspTimer=0;
+    if(!shown || !fsElement()) return;
+    aspPlace();
+    aspEl.style.display='block';
+  },ASP_DELAY);
+}
+
+// 拖动：整条都能拖，但按在按钮（.b）上不拖 —— 那几下是「缩放/屏幕/忽略/不再提醒」。
+// 位置按**百分比**存，换窗口大小、换浏览器都还落在同一个相对位置。
+function aspDown(e){
+  if(!e || (e.button!==undefined && e.button!==0)) return;
+  var t=e.target;
+  if(t && t.className==='b') return;
+  if(e.stopPropagation) e.stopPropagation();
+  var r=aspEl.getBoundingClientRect();
+  aspDrag={y:(e.clientY||0), top:r.top, h:r.height};
+  if(e.pointerId!==undefined && aspEl.setPointerCapture){
+    try{ aspEl.setPointerCapture(e.pointerId); }catch(err){}
+  }
+  aspEl.style.cursor='-webkit-grabbing';
+  aspEl.style.cursor='grabbing';
+}
+function aspMove(e){
+  if(!aspDrag) return;
+  if(e.preventDefault) e.preventDefault();
+  var H=window.innerHeight||1;
+  var top=aspDrag.top+((e.clientY||0)-aspDrag.y);
+  top=Math.max(2, Math.min(top, H-aspDrag.h-4));
+  aspEl.style.top=top+'px';
+  aspEl.style.bottom='auto';
+}
+function aspUp(){
+  if(!aspDrag) return;
+  aspDrag=null;
+  aspEl.style.cursor='-webkit-grab';
+  aspEl.style.cursor='grab';
+  var H=window.innerHeight||1;
+  aspTopPct=Math.round(aspEl.getBoundingClientRect().top*1000/H)/10;
+  try{ localStorage.setItem('cmAspTop',String(aspTopPct)); }catch(e){}
+  aspViewKey='';     // 位置变了，下一次判定要允许重新排（但不会重复弹，见 aspShowLater）
+}
+aspEl.addEventListener('pointerdown',aspDown,false);
+aspEl.addEventListener('pointermove',aspMove,false);
+aspEl.addEventListener('pointerup',aspUp,false);
+aspEl.addEventListener('pointercancel',aspUp,false);
+
 function sendViewport(){
   var dpr=window.devicePixelRatio||1;
   var w=Math.round((window.innerWidth||0)*dpr), h=Math.round((window.innerHeight||0)*dpr);
   if(w>0 && h>0) send('VW '+w+' '+h+' '+(fsElement()?1:0));
 }
-function hideAspect(){ if(aspEl) aspEl.style.display='none'; }
+function hideAspect(){
+  if(aspTimer){ clearTimeout(aspTimer); aspTimer=0; }
+  if(aspEl) aspEl.style.display='none';
+}
 function checkAspect(){
   if(noAspectTip || !shown || !fsElement()){ hideAspect(); return; }
   var f=frameSize(), pw=f[0], ph=f[1];
@@ -1395,11 +1479,11 @@ function checkAspect(){
   var key=Math.round(bw)+'x'+Math.round(bh)+'/'+pw+'x'+ph;
   if(key===aspViewKey){ return; }
   aspViewKey=key;
-  aspText.innerHTML='画面 '+pw+'×'+ph+'（'+pr.toFixed(2)+':1）与浏览器 '
+  aspText.innerHTML='<span style="opacity:.55">⋮⋮</span> 画面 '+pw+'×'+ph+'（'+pr.toFixed(2)+':1）与浏览器 '
       +Math.round(bw)+'×'+Math.round(bh)+'（'+br.toFixed(2)+':1）比例不同'
       +((pr>1)!==(br>1) ? '，方向也相反 —— 可以在车机「屏幕方向」里改' : '')
       +'。改分辨率要和车机重新握手，下一次连接生效。';
-  aspEl.style.display='block';
+  aspShowLater();
 }
 function sendSizeMode(scaled){ send('SZ '+(scaled?'0':'1')); }
 function aspPick(scaled){

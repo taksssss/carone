@@ -4344,15 +4344,31 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 return@dropdown
             }
             prefs?.setBrowserMode(browser)
-            AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (MJPEG over HTTP)"
+            AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (compressed frames over WSS)"
                                                else "cast screen"))
             home?.setOutput(if (browser) "浏览器" else "投屏画面")
             syncBrowserMode()
+            // **换了输出方式就重连一次。**
+            //
+            // 两件事都只有「新握一次手」才会生效：
+            //   ① 尺寸档是**两套分开存的**（`sizeMode` / `browserSizeMode`），这里刚
+            //      把该模式那一套装回链路，但 `0x18007` 不补发；
+            //   ② 通路本身也换了（投屏画面 = 本机解码上屏，浏览器 = 压缩帧直传）。
+            // 不重连的话车机那边还是上一套尺寸/上一套通路，现场表现就是
+            // 「切了没反应，得自己再按一次重连」。
+            val reconnectNow = castingLive()
+            if (reconnectNow) {
+                AppLog.i(TAG, "Output mode changed: reconnecting so the new size/channel takes effect")
+                reconnect()
+            }
             if (browser) {
-                alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrl()
+                alert("浏览器模式已开启"
+                        + (if (reconnectNow) "\n\n正在用新的分辨率重新连接…" else "")
+                        + "\n\n在车机的浏览器里打开：\n" + browserUrl()
                         + "\n\n本机不再显示投屏画面；触摸在浏览器里点，会回传到手机上。")
             } else {
-                hint("已改回投屏画面")
+                hint(if (reconnectNow) "已改回投屏画面，正在用新的分辨率重新连接…"
+                     else "已改回投屏画面")
             }
         }
     }
