@@ -18312,3 +18312,75 @@ IP，放一起才能一眼看出「原来还有一条不用点证书的」。点
 - 点「输出方式」：下拉里只有 `投屏画面` / `浏览器`，切换后**不弹框**。
 - 浏览器页地址下面多一行「同一 Wi-Fi 下通常可用（wlan0）」这类说明；
   换成热点时它变成「车机连本机热点时可用」。
+
+---
+
+## 第 191 章 改完分辨率立刻上屏：补发 0x18007，不等重连
+
+### 191.1 以前为什么要等
+
+`0x18007` 只在握手时发一次，代码里一直写着「已发出去的不补发」—— 理由是早期教训：
+重发会让对端重建编码器（`VIDEO_ENCODER_INIT` 重建 GL / 渲染源），当年在 hypercar 上
+表现为「帧刚来就断」。所以改尺寸档只能写成「下一次握手生效」，用户要么手动重连，
+要么等自动重连那 5~10 秒（断开 → 等对端收尾 → 重新授权 → 等新 IDR）。
+
+### 191.2 改成会话中途补发
+
+用户的要求是「改完立刻上屏，不要等重连」。能做到这一点的机制其实一直都在：
+**补发一次 `0x18007`，对端就会按新尺寸重建编码器**，随后发新 SPS + IDR，
+本机 `onVideoSize` 跟着 `applyLayerSize / applyOrientation` —— 几秒内画面就是新的，
+链路不断、不用重新授权。
+
+```kotlin
+// CarlifePlusLink
+fun resendEncoderSize(): Boolean {
+    if (sockets.isEmpty()) return false
+    val size = encodeSize
+    val fmt = Pb.videoEncoderInit(size[0], size[1], VIDEO_FPS, needAdapterScreen)
+    reply(MSG_ENCRYPT_READY, fmt, "resend video format …")
+    return true
+}
+```
+
+四处入口全部改成 `applyNewEncodeSize(note)`：首页的缩放 / 屏幕 / 随车联三档，
+以及浏览器页面的缩放 / 屏幕 / 随车联三档。它做的事固定：
+
+```
+syncEncodeSize() → updateHomeRes() → 目标尺寸 == 当前流尺寸？是就不发
+                                    → 否则补发 0x18007 → 5 秒后看实际尺寸变没变
+```
+
+### 191.3 两个兜底
+
+- **对端不理我们**（Car+ 手动档位下不采纳请求）：5 秒后 `actualStreamSize()`
+  还是老值，就退回 `reconnect()` —— 那条路至少会把「需要确认修改分辨率」走完。
+- **连续改档**：`sizeApplyGen` 每次 +1，旧的那次检查看到代号变了就直接退出，
+  不会把刚发出去的新请求误判成「没生效」。
+
+另外「目标尺寸 == 当前流尺寸」时**一次都不发**：切回「随车联设置」正是这种情况
+（对端一直在按它编），没必要惊动它。
+
+### 191.4 页面文案
+
+`aspPick()` 从「已选择缩放分辨率，重连后生效」改成「正在切到缩放分辨率…」——
+现在确实不用重连，那句旧文案会让人以为还得自己断一次。
+
+### 191.5 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **154 classes** |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 默认 33 / SECURE 36 / RECONNECT 36 / BARE_IDR 36，全 0 失败 |
+
+出包 208（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变。
+
+### 191.6 真机判据
+
+- 首页改分辨率：**不断流**，1~3 秒内画面变成新尺寸；日志出现
+  `Size switch: asked for WxH (stream was …), no reconnect needed`，
+  随后 `Encoder size switch took: WxH`。没有 `Reconnect` 那一串。
+- 若对端不吃这一套：日志 `The peer ignored the new size …, falling back to a reconnect`，
+  然后自动重连（和以前一样，只是多等了 5 秒）。
+- 浏览器页面点缩放 / 屏幕分辨率：提示变成「正在切到…」，页面自己重建解码器并继续出画，
+  不再需要手动断开。
