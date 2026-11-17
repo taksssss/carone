@@ -323,8 +323,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         outputRow.value?.setTextColor(Ui.PRIMARY)
         res.addView(outputRow.view)
         Ui.divider(res, c)
-        // 标题跟着「输出方式」走：本地投屏 / 投屏画面（见 updateHomeRes）
-        castResRow = Ui.row(c, "本地投屏", null, "—", true, picker = true) { v -> a.onPickResolution(v) }
+        // 标题恒定「投屏画面」：两种输出方式（本地投屏 / 浏览器）共用这一行，
+        // 它说的是「投出去的画面多大」，不随输出方式变名。
+        castResRow = Ui.row(c, "投屏画面", null, "—", true, picker = true) { v -> a.onPickResolution(v) }
         // 这一行是「可点进去改」的，值用强调色（参考应用里那种蓝色取值）
         castResRow.value?.setTextColor(Ui.PRIMARY)
         res.addView(castResRow.view)

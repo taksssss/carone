@@ -87,6 +87,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     @Volatile
     private var reconnecting = false
 
+    /**
+     * 重连期间又有人要求重连（切输出方式、改分辨率都可能连着触发）。
+     *
+     * 以前 [reconnect] 看到 `reconnecting` 直接 return —— 那一次请求就白点了，
+     * 现场表现是「从浏览器切回本地投屏，偶尔没断开重连，画面还是浏览器的」。
+     */
+    private var reconnectQueued = false
+
+    /** 排队那一次要不要连「对端档位记忆」一起清（长按重连 / 换方向才会）。 */
+    private var reconnectQueuedRelearn = false
+
     @Volatile
     private var quitting = false
 
@@ -282,7 +293,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var rtcFailCount = 0
     private var pump: FramePump? = null
     private var browserOverlay: View? = null
-    private var browserUrlText: TextView? = null
+
+    /** 地址区（每条地址 + 一句「怎么连得上」，条目之间是灰线）。 */
+    private var browserAddrList: LinearLayout? = null
+
+    /** 「查看全部 N 个地址 / 收起」那一行（只有一条地址时不显示）。 */
+    private var browserAddrToggle: TextView? = null
+
+    /** 上一次刷进列表的地址串，只用来判断要不要重建 / 打日志。 */
+    private var browserAddrKey = ""
 
     /**
      * 「改完分辨率立刻生效」的代号。
@@ -2556,7 +2575,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 这几个引用不清空的话 showBrowserOverlay 会把一个不在视图树上的 View 设成可见
         // —— 屏幕上就是一片黑。
         browserOverlay = null
-        browserUrlText = null
+        browserAddrList = null
+        browserAddrToggle = null
+        browserAddrKey = ""
         browserStatText = null
         browserPathText = null
         browserPlainText = null
@@ -3973,7 +3994,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun updateHomeRes() {
         val h = home ?: return
-        h.setResTitle(if (prefs?.browserMode() == true) "投屏画面" else "本地投屏")
+        // 标题恒定：这一行说的是「投出去的画面多大」，两种输出方式都成立。
+        // 名字随模式变的只有「输出方式」那一行（本地投屏 / 浏览器）。
+        h.setResTitle("投屏画面")
         h.setResolutions(castResText())
     }
 
@@ -4339,37 +4362,40 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun browserHost(): String = browserEntries().firstOrNull()?.address ?: "127.0.0.1"
 
+    /** 地址区：展开 / 收起（点地址块或下面那行按钮都走这里）。 */
+    private fun toggleAddrExpand() {
+        browserUrlExpanded = !browserUrlExpanded
+        refreshBrowserAddresses()
+    }
+
+    /** 一条地址：等宽、主色。 */
+    private fun addrUrlView(e: LanAddresses.Entry): TextView {
+        val pad = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
+        val v = TextView(this)
+        v.setTextColor(Ui.PRIMARY)
+        // 14sp：等宽字在竖屏（约 272dp 可用宽）里 15sp 会把 `https://192.168.1.23:8099`
+        // 撑到折行，断开之后反而不如一行读完
+        v.textSize = 14f
+        v.typeface = Typeface.MONOSPACE
+        v.setPadding(pad, Ui.dp(this, 12f), pad, Ui.dp(this, 2f))
+        v.text = "https://" + e.address + ":" + browserPort()
+        return v
+    }
+
     /**
-     * 浮层上显示的地址：**全部列出**，一行一个，后面标来源。
+     * 一条地址下面的说明：**顶格**。
      *
-     * 试过一版「只显示排第一那条、点击看全部」：用户反馈还是只看到一条 ——
-     * 那条不通（换了网 / 热点刚开）时他连第二条都不知道存在。地址本来就不多
-     * （通常 1~3 条），全列出来最省事，代价只是状态卡高两行。
+     * 以前它拼在同一段文本里、前面塞了两个空格当缩进 —— 换到独立一行之后前缀一个
+     * 字符都不要，否则左边会多出一块说不清的空白。
      */
-    private fun browserUrls(all: List<LanAddresses.Entry>): String {
-        // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
-        // 点一下才列出其余候选 —— 多行会把状态卡撑得很高，而多数时候第一条就通
-        val shown = if (browserUrlExpanded) all else all.take(1)
-        val sb = StringBuilder()
-        for (e in shown) {
-            if (sb.isNotEmpty()) {
-                sb.append("\n")
-            }
-            // 每条地址下面跟一句**「这个地址什么时候连得上」**（wheelplay 也是这么提示的）。
-            // 光给 IP 没用：用户看到 192.168.43.1 不知道是"车机连我热点"才能用，
-            // 看到 10.8.x.x（VPN）更不知道它根本不通。
-            sb.append("https://").append(e.address).append(":").append(browserPort())
-                .append("\n  ").append(browserReach(e.kind))
-                .append("（").append(e.iface).append("）")
-        }
-        // 这一行只放地址本身 + 一句「怎么连得上」：证书怎么放行、免证书入口
-        // 都在这一张卡下面，混在这段等宽字里既不像地址也不像说明。
-        if (!browserUrlExpanded && all.size > 1) {
-            sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
-        } else if (browserUrlExpanded && all.size > 1) {
-            sb.append("\n").append("收起")
-        }
-        return sb.toString()
+    private fun addrHintView(e: LanAddresses.Entry): TextView {
+        val pad = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
+        val v = TextView(this)
+        v.setTextColor(Ui.ON_SURFACE_VARIANT)
+        v.textSize = 12f
+        v.setPadding(pad, 0, pad, Ui.dp(this, 12f))
+        v.text = browserReach(e.kind) + "（" + e.iface + "）"
+        return v
     }
 
     /** 现在能当浏览器入口的地址（一块网卡都没有时退回回环）。 */
@@ -4383,10 +4409,36 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun refreshBrowserAddresses() {
         val all = browserEntriesNow()
-        val t = browserUrls(all)
-        val u = browserUrlText
-        if (u != null && u.text.toString() != t) {
-            u.text = t
+        // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
+        // 点一下才展开其余 —— 多行会把卡片撑得很高，而多数时候第一条就通
+        val shown = if (browserUrlExpanded) all else all.take(1)
+        val list = browserAddrList
+        if (list != null) {
+            val key = shown.joinToString(" ") { it.address } + "#" + all.size +
+                    (if (browserUrlExpanded) "+" else "")
+            if (key != browserAddrKey) {
+                browserAddrKey = key
+                list.removeAllViews()
+                for ((i, e) in shown.withIndex()) {
+                    if (i > 0) {
+                        // 条目之间一条灰线：两三条地址挨在一起时，光换行分不清
+                        // 哪句说明属于哪个 IP
+                        Ui.divider(list, this)
+                    }
+                    list.addView(addrUrlView(e))
+                    list.addView(addrHintView(e))
+                }
+            }
+        }
+        val more = browserAddrToggle
+        if (more != null) {
+            if (all.size > 1) {
+                more.visibility = View.VISIBLE
+                more.text = if (browserUrlExpanded) "收起"
+                else "查看全部 " + all.size + " 个地址"
+            } else {
+                more.visibility = View.GONE
+            }
         }
         val host = all.firstOrNull()?.address ?: "127.0.0.1"
         // 免证书入口跟第一行**同一个 IP**，只换协议和端口
@@ -4413,7 +4465,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         LanAddresses.Kind.P2P -> "Wi-Fi 直连时可用"
         LanAddresses.Kind.OTHER -> "不一定能连上"
         LanAddresses.Kind.VPN -> "多半连不上（VPN 地址）"
-        LanAddresses.Kind.CELLULAR -> "连不上（移动网络）"
+        LanAddresses.Kind.CELLULAR -> "通常连不上（移动网络）"
     }
 
     /**
@@ -4438,9 +4490,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
     private fun pickOutputMode(anchor: View) {
         // 选项只留名字：括号里那两句解释在正常态根本用不上，反而把下拉框撑得很宽。
-        // 「投屏画面」现在指的是**在车机浏览器里看的那个**（用户定的叫法），
-        // 本机显示的那个叫「本地投屏」。
-        val items = arrayOf("本地投屏", "投屏画面")
+        // 本机显示的那个叫「本地投屏」，另一个就叫「浏览器」——
+        // 而首页那一行的标题**两种模式都叫「投屏画面」**（它说的是"投出去多大的画面"，
+        // 跟走哪条路无关）。这两处名字故意不一样，别再统一成一套。
+        val items = arrayOf("本地投屏", "浏览器")
         val cur = if (prefs?.browserMode() == true) 1 else 0
         Ui.dropdown(this, anchor, items, cur) { idx ->
             val browser = idx == 1
@@ -4453,7 +4506,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             prefs?.setBrowserMode(browser)
             AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (compressed frames over WSS)"
                                                else "cast screen"))
-            home?.setOutput(if (browser) "投屏画面" else "本地投屏")
+            home?.setOutput(if (browser) "浏览器" else "本地投屏")
             syncBrowserMode()
             // **换了输出方式就重连一次。**
             //
@@ -5110,24 +5163,29 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // ------------------------------------------------ 地址
         Ui.section(body, this, "地 址")
         val addr = Ui.card(this)
-        val url = TextView(this)
-        url.setTextColor(Ui.PRIMARY)
-        // 14sp：等宽字在竖屏（约 272dp 可用宽）里 15sp 会把 `https://192.168.1.23:8099`
-        // 撑到折行，地址断开之后反而不如一行读完
-        url.textSize = 14f
-        url.typeface = Typeface.MONOSPACE
-        url.setLineSpacing(Ui.dp(this, 4f).toFloat(), 1f)
-        url.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
-        url.isClickable = true
-        url.isFocusable = true
-        url.background = Ui.ripple(0, 0f, this)
-        // 默认只给排第一的那条（与 wheelplay 的取法一致），点一下展开其余，再点收起
-        url.setOnClickListener {
-            browserUrlExpanded = !browserUrlExpanded
-            refreshBrowserAddresses()
-        }
-        browserUrlText = url
-        addr.addView(url)
+        // 地址区是一个**竖排列表**：每条 = 地址（等宽、主色）+ 一句「怎么连得上」（灰字），
+        // 条目之间一条灰线。
+        //
+        // 以前是一个多行 TextView —— 两三条挤在一起时分不清哪句说明属于哪个 IP，
+        // 而且「查看全部」和地址是同一串等宽字，看着就像地址的一部分。
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        // 点地址块就展开 / 收起（子项都不 clickable，事件会冒到这一层）
+        list.setOnClickListener { toggleAddrExpand() }
+        browserAddrList = list
+        addr.addView(list, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        // 「查看全部 N 个地址 / 收起」：比地址弱一档的颜色，别抢地址本身
+        val more = TextView(this)
+        more.setTextColor(Ui.ON_SURFACE_VARIANT)
+        more.textSize = 13f
+        more.setPadding(padH, Ui.dp(this, 10f), padH, Ui.dp(this, 12f))
+        more.isClickable = true
+        more.isFocusable = true
+        more.background = Ui.ripple(0, 0f, this)
+        more.setOnClickListener { toggleAddrExpand() }
+        more.visibility = View.GONE
+        browserAddrToggle = more
+        addr.addView(more)
         Ui.divider(addr, this)
         val cert = TextView(this)
         cert.setTextColor(Ui.ON_SURFACE_VARIANT)
@@ -5405,11 +5463,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
             // 否则用户照着旧地址打不开，还以为是服务挂了。
             // 免证书入口和它同源，一起刷（见 [refreshBrowserAddresses]）。
-            val before = browserUrlText?.text?.toString()
+            val before = browserAddrKey
             refreshBrowserAddresses()
-            val after = browserUrlText?.text?.toString()
-            if (before != null && before != after) {
-                AppLog.i("WEB", "Browser address -> " + (after ?: "").replace("\n", " / ")
+            if (browserAddrKey != before) {
+                AppLog.i("WEB", "Browser address -> " + browserAddrKey
                         + " | plain port " + WebBridge.PLAIN_PORT)
             }
             ui.postDelayed(this, 1000)
@@ -6423,6 +6480,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 「重连」：那是刻意动作，不会误触。换屏幕方向也走同一条路（[pickOrientation]）。
      */
     private fun reconnect(relearn: Boolean = false) {
+        if (reconnecting) {
+            // 别丢：记下来等这一轮收尾再补一次（见 [runQueuedReconnect]）
+            reconnectQueued = true
+            reconnectQueuedRelearn = reconnectQueuedRelearn || relearn
+            AppLog.i(TAG, "Reconnect is already running: queued another one after it")
+            return
+        }
         reconnectImpl(relearn)
     }
 
@@ -6515,12 +6579,35 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val lk = link
         if (lk == null || quitting) {
             reconnecting = false
+            runQueuedReconnect()
             return
         }
         resetStream()
         lk.setHoldVideoAck(!surfaceReady)
         reconnecting = false
         startSession()
+        runQueuedReconnect()
+    }
+
+    /**
+     * 把排队的那次重连补上。
+     *
+     * 推迟 600ms 再动：刚 `startSession()` 就断开，对端还没开始发字节，
+     * 容易被判成重复建链（现象是新一轮连上了却一个字节都不来）。
+     */
+    private fun runQueuedReconnect() {
+        if (!reconnectQueued || quitting) {
+            return
+        }
+        reconnectQueued = false
+        val relearn = reconnectQueuedRelearn
+        reconnectQueuedRelearn = false
+        AppLog.i(TAG, "Running the queued reconnect")
+        ui.postDelayed({
+            if (!quitting) {
+                reconnect(relearn)
+            }
+        }, 600)
     }
 
     /**

@@ -155,6 +155,10 @@ var restarts=0;               // 重建次数（自检用）
 var shown=0;                  // 画面出过没有（比例提示、遮罩都看它）
 var lastKeyAsk=0;             // RQ 节流
 var autoFs=1, fsIdle=0;
+// **自动全屏是用户的选择，存在浏览器本地**：以前它只活在内存里，刷新一次就回到「开」——
+// 用户明明关掉了，下次打开页面又被全屏，看着像个不生效的开关。
+// （比例提醒那两处早就存了：cmNoAspectTip / cmAspTop。）
+try{ if(localStorage.getItem('cmAutoFs')==='0') autoFs=0; }catch(e){}
 
 function tipShow(t){
   if(!t){ tip.style.display='none'; return; }
@@ -1557,6 +1561,7 @@ cfgBox.addEventListener('click',function(e){ if(e && e.stopPropagation) e.stopPr
 cfgFs.addEventListener('click',function(e){
   if(e && e.preventDefault) e.preventDefault();
   autoFs = autoFs?0:1;
+  try{ localStorage.setItem('cmAutoFs', autoFs?'1':'0'); }catch(ig){}
   cfgPaint();
 },false);
 // 「不再提醒」是一次性的决定，但用户可能反悔：齿轮里可以随时再打开
