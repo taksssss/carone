@@ -19085,3 +19085,38 @@ FramePump + WS [3][jpeg]       删（FramePump.kt 再次删除，Prefs 三项一
 另一个要 Root 的。代码注释里那句「不需要 root」留着，因为它是解释而不是名字。
 
 出包 223。
+
+### 196.9 三个「改了不生效」的现场问题
+
+**① 改端口之后那一行不动，要退出再进来才变。**
+
+根因不在刷新逻辑，在 **tick 没了**：
+
+```
+stopBrowser()  →  ui.removeCallbacks(browserTick)
+startBrowser() →  （之前什么都不做）
+```
+
+换端口走的是「stopBrowser + startBrowser」重建监听，于是每秒 tick 就此停摆 ——
+端口值、Tesla 状态、地址列表**全都不再刷新**。`startBrowser()` 末尾补上
+`removeCallbacks + post`，tick 跟着服务一起回来。
+
+**② 改 Tesla 访问地址，VPN 没重启，一直显示「正在配置」。**
+
+原来是 `TeslaVpnService.stop(this)` 紧跟 `start(this, ip)`：两条 `startService` 会被
+系统合并，`stopSelf()` 还没落地新 intent 就到了，`apply()` 里看到 `anchor != null`
+就直接跳过建立 —— 新地址自然不生效，`hasAddress()` 一直 false。
+
+现在**只发一次 start**，由 `apply(addr)` 自己判断「地址变了就拆了重建」：
+
+```kotlin
+if (anchor == null || address != addr) closeAll()
+```
+
+tun 上的地址是一次性建立的，就地改只会保留旧值。
+
+**③ 输入框是系统样式，和这个应用里所有 28dp 圆角卡片不搭。**
+
+`AlertDialog` 换成自己画的弹层：遮罩 + `Ui.card()`（同款圆角/底色）+ 标题 + 透明
+背景的 `EditText` + 分割线 + `Ui.textButton` 的「取消/确定」。键盘在视图挂上之后
+再弹，点空白关闭。只有这一处输入，值得多这 40 行。

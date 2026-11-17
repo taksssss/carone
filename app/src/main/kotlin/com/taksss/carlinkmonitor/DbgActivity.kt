@@ -320,6 +320,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 地址卡里的「端口」那一行。 */
     private var browserPortRow: Ui.Row? = null
 
+    /** 正在显示的输入弹层（同一时间只允许一个）。 */
+    private var askScrim: View? = null
+
     /** 上一轮 tick 时 6.6.6.6 在不在。变一次就重启一次解码（解不解码取决于它）。 */
     private var teslaWasRunning = false
 
@@ -1494,12 +1497,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             } else {
                 prefs?.setTeslaAddress(ip)
                 if (prefs?.teslaCompat() == true) {
-                    // 先关再开：tun 上的地址是一次性建立的
-                    TeslaVpnService.stop(this)
+                    // **只发一次 start**：stop 之后紧跟 start，两条命令会被系统合并，
+                    // 新地址那次常常落空（现场：一直提示正在配置）。
+                    // 换地址由 [TeslaVpnService.apply] 自己「先拆再建」。
                     TeslaVpnService.start(this, ip)
                 }
                 teslaWasRunning = false
+                teslaAddrRow?.value?.text = ip
                 refreshTeslaRow()
+                browserAddrKey = ""
+                refreshBrowserAddresses()
                 true
             }
         }
@@ -1544,6 +1551,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 false
             } else {
                 prefs?.setBrowserPort(n)
+                browserPortRow?.value?.text = "" + n
                 restartBrowserServer()
                 true
             }
@@ -1564,28 +1572,97 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /**
-     * 一个最小的文本输入框。
+     * 文本输入弹层：**自己画**，跟首页/设置页同一套（28dp 圆角卡片、Coui 配色）。
      *
-     * 系统的 `AlertDialog` + `EditText`：这两项一年改不了几次，自己画一套输入法弹层
-     * 不划算。回调返回 false 表示校验没过（对话框已经关了，提示由调用方给）。
+     * 以前用系统的 `AlertDialog`：M2 的直角白卡、蓝色按钮，和这个应用里所有的
+     * 28dp 圆角卡片摆在一起像两个应用。代价是自己处理遮罩、键盘和关闭时机，
+     * 但只有这一处输入，值得。
      */
     private fun askText(title: String, value: String, hint: String, onOk: (String) -> Unit) {
-        val pad = Ui.dp(this, 20f)
+        val layer = castLayer as? ViewGroup ?: return
+        if (askScrim != null) {
+            return
+        }
+        val margin = Ui.dp(this, 32f)
+        val pad = Ui.dp(this, 22f)
+
+        // 遮罩：点空白处关闭（和系统对话框一致）
+        val scrim = FrameLayout(this)
+        scrim.setBackgroundColor(0x99000000.toInt())
+        scrim.isClickable = true
+        scrim.setOnClickListener { dismissAsk() }
+
+        val card = Ui.card(this)
+        // 卡片自己吃掉点击，否则点到卡片空白处会被遮罩当成「点在外面」
+        card.isClickable = true
+
+        val tv = TextView(this)
+        tv.setTextColor(Ui.TEXT)
+        tv.textSize = 17f
+        tv.setTypeface(tv.typeface, android.graphics.Typeface.BOLD)
+        tv.text = title
+        tv.setPadding(pad, Ui.dp(this, 20f), pad, Ui.dp(this, 4f))
+        card.addView(tv)
+
         val input = android.widget.EditText(this)
         input.setText(value)
         input.hint = hint
         input.setSingleLine(true)
-        input.setTextSize(16f)
+        input.setTextColor(Ui.TEXT)
+        input.setHintTextColor(Ui.DIM)
+        input.textSize = 16f
+        input.background = null
+        input.setPadding(pad, Ui.dp(this, 10f), pad, Ui.dp(this, 10f))
         input.setSelection(input.text.length)
-        val box = android.widget.FrameLayout(this)
-        box.setPadding(pad, Ui.dp(this, 8f), pad, 0)
-        box.addView(input, android.widget.FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
-        android.app.AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(box)
-            .setPositiveButton("确定") { _, _ -> onOk(input.text.toString().trim()) }
-            .setNegativeButton("取消", null)
-            .show()
+        card.addView(input)
+
+        Ui.divider(card, this)
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = android.view.Gravity.END
+        bar.setPadding(Ui.dp(this, 8f), Ui.dp(this, 6f), Ui.dp(this, 8f), Ui.dp(this, 6f))
+        bar.addView(Ui.textButton(this, "取消", Ui.DIM) { dismissAsk() })
+        bar.addView(Ui.textButton(this, "确定", Ui.PRIMARY) {
+            val v = input.text.toString().trim()
+            dismissAsk()
+            onOk(v)
+        })
+        card.addView(bar)
+
+        val lp = FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        lp.leftMargin = margin
+        lp.rightMargin = margin
+        lp.gravity = android.view.Gravity.CENTER
+        scrim.addView(card, lp)
+        layer.addView(scrim, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+        // 调试栏、提示胶囊都可能后加进来，弹层要压在最上面
+        scrim.bringToFront()
+        askScrim = scrim
+
+        // 弹键盘：必须等输入框真的挂上去之后
+        input.requestFocus()
+        input.post {
+            try {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            } catch (t: Throwable) {
+                // 没有输入法（车机/电视盒子）时不该让这一次点击失败
+                val ignored = t
+            }
+        }
+    }
+
+    private fun dismissAsk() {
+        val scrim = askScrim ?: return
+        askScrim = null
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(scrim.windowToken, 0)
+        } catch (t: Throwable) {
+            val ignored = t
+        }
+        (scrim.parent as? ViewGroup)?.removeView(scrim)
     }
 
     /**
@@ -1624,12 +1701,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             browserAddrKey = ""
             refreshBrowserAddresses()
         }
-        val t = teslaSubText ?: return
         val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
         val addr = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS
-        val url = "https://" + addr + ":" + port
+        // **先把两行的值刷掉**，再取说明控件：说明控件可能已经随着页面重建没了，
+        // 放在前面会让「改了端口但那一行不动」变成必然。
         teslaAddrRow?.value?.text = addr
         browserPortRow?.value?.text = "" + port
+        val t = teslaSubText ?: return
+        val url = "https://" + addr + ":" + port
         val text = when {
             !on -> "只认固定地址的车机浏览器（Tesla）用它。打开后 " + addr +
                 " 就是这台手机，上面的地址照旧可用。"
@@ -4851,6 +4930,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             w.start()
             web = w
         }
+        // **tick 必须跟着服务一起回来**：`stopBrowser()` 会 removeCallbacks，
+        // 而换端口这条路是 stopBrowser + startBrowser —— 不在这里重新挂上，
+        // 之后端口值、Tesla 状态、地址全都不会再刷新（现场：改了端口那一行不动，
+        // 改了 Tesla 地址一直显示「正在配置」）。
+        ui.removeCallbacks(browserTick)
+        ui.post(browserTick)
         AppLog.i("WEB", "Browser video path: compressed frames forwarded to the page (WebCodecs)")
     }
 

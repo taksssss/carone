@@ -62,6 +62,13 @@ class TeslaVpnService : VpnService() {
 
     private fun apply(addr: String) {
         try {
+            // **换地址必须先拆再建**：tun 上的地址是一次性建立的，就地改只会
+            // 保留旧的那一个 —— 现场表现就是「改了地址、一直提示正在配置」。
+            // 服务还没停干净时也会走到这里（连续两次 startService），所以判据用
+            // 「当前地址 / 有没有 anchor」，而不是「服务是不是刚起来」。
+            if (anchor == null || address != addr) {
+                closeAll()
+            }
             if (anchor == null) {
                 val a = establish(addr) ?: throw IllegalStateException("establish() returned null")
                 anchor = a
