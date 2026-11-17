@@ -11,7 +11,7 @@ package com.taksss.carlinkmonitor
  *
  * ## 一条链路，两条解码路径
  *
- * WebSocket（TLS 8099）同时承载四样东西：视频、音频、触摸、遥控指令。
+ * WebSocket（TLS，默认 5678）同时承载四样东西：视频、音频、触摸、遥控指令。
  *
  * ```
  *   视频  压缩帧直传（Annex-B），页面自己解
@@ -20,11 +20,13 @@ package com.taksss.carlinkmonitor
  *   遥控  CFG / VRESET / ARESET / BYE / GO / BUSY
  * ```
  *
- * 视频解码有两条路，**由浏览器能力决定，而不是由地址决定**：
+ * 视频**只有一条解码路**：WebCodecs（`VideoDecoder`）。
  *
- * - 有 `VideoDecoder` → WebCodecs。低延迟，坏数据会明确报错（见下）。
- * - 没有 → 缓冲播放（MediaSource + 自封装的 fMP4）。延迟略高，但没有 WebCodecs
- *   的浏览器也得能看。
+ * 曾经还有第二条「缓冲播放」（MediaSource + 自己封 fMP4）给明文 http 入口用，
+ * 现场表现只有两样：花屏、以及永远比实时慢一两秒。那条路连同明文端口一起删掉了
+ * （196 章）—— 留着它只会让「没有 WebCodecs」的浏览器看起来能用，实际不能用。
+ *
+ * 没有 `VideoDecoder` 就**说明白**（提示文案在 [startSink]），不再假装有退路。
  *
  * ## 唯一的恢复路径
  *
@@ -52,8 +54,8 @@ object BrowserPage {
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
   #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
         touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
-  #vv,#cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
-          background:#000;display:none;-webkit-user-drag:none}
+  #cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+      background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
   #fs{position:absolute;right:10px;top:10px;z-index:9;
@@ -103,7 +105,6 @@ object BrowserPage {
 </style></head>
 <body>
 <div id="wrap">
-  <video id="vv" playsinline webkit-playsinline muted autoplay></video>
   <canvas id="cv"></canvas>
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
@@ -124,7 +125,6 @@ object BrowserPage {
 'use strict';
 
 var wrap=document.getElementById('wrap'),
-    vv=document.getElementById('vv'),
     cv=document.getElementById('cv'),
     tip=document.getElementById('tip'),
     fsBtn=document.getElementById('fs'),
@@ -150,7 +150,8 @@ function has(s,p){ return s.lastIndexOf(p,0)===0; }
 var picW=1920, picH=880;      // 对端编了多大（CFG / 参数集里来）
 var rate=44100, ch=2;         // 音频格式（CFG 里来）
 var vcfg=null;                // {w,h,codec,avcc,sps,pps}：视频参数集
-var sink=null;                // 当前解码器（kind = 'wc' | 'mse'）
+var sink=null;                // 当前解码器（kind = 'wc'）
+var sinkDead=0;               // WebCodecs 建不起来：别再每帧试一次
 var restarts=0;               // 重建次数（自检用）
 var shown=0;                  // 画面出过没有（比例提示、遮罩都看它）
 var lastKeyAsk=0;             // RQ 节流
@@ -170,9 +171,9 @@ function tipShow(t){
 var ws=null, wsTries=0;
 
 function wsUrl(){
-  // 现在是单一 TLS 监听（8099），所以正常情况下是 wss。
-  // 留 http 分支只是为了让「以后想开一条明文兼容通道」不用改页面。
-  return (location.protocol==='http:' ? 'ws://' : 'wss://') + location.host + '/ws';
+  // 只有一个 TLS 监听（默认 5678），所以永远是 wss。明文那条 V216 删了；
+  // 用 http:// 打开时服务端会给一条 307 跳过来，页面本身不用管。
+  return 'wss://' + location.host + '/ws';
 }
 
 function send(t){
@@ -262,7 +263,6 @@ function onText(s){
 // ---------------------------------------------------------------- 触摸
 function frameSize(){
   if(sink && sink.kind==='wc' && cv.width) return [cv.width, cv.height];
-  if(vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
   return [picW, picH];
 }
 // ---------------------------------------------------------------- 触摸
@@ -628,11 +628,11 @@ function onPcm(buf,b){
 
 // ---------------------------------------------------------------- 视频
 // 服务端把 H.264 **原样**转发，页面只做两件事：把 Annex-B 转 AVCC（长度前缀），
-// 交给解码器；把解出来的帧画到 canvas（或交给 <video> 缓冲播放）。
+// 交给解码器；把解出来的帧用 WebGL 画到 canvas。
 var hex2=function(n){ n=n&255; return (n<16?'0':'')+n.toString(16); };
 
 // Annex-B → AVCC（4 字节长度前缀）。混进一个没改写长度的 NAL，整个样本就废了，
-// 解码器不报错、只是不出画 —— 所以这函数有独立的字节测试（.tmp/mse_test.js）。
+// 解码器不报错、只是不出画 —— 所以这函数有独立的字节测试（.tmp/avcc_test.js）。
 function toAvcc(b){
   var at=[], p=0, n=b.length;
   while(p+3<n){
@@ -678,97 +678,45 @@ function avcC(sps,pps){
   return out;
 }
 
-var ascii=function(t){ var o=new Uint8Array(t.length); for(var i=0;i<t.length;i++)o[i]=t.charCodeAt(i); return o; };
-function concat(parts){
-  var n=0,i,o,at=0;
-  for(i=0;i<parts.length;i++)n+=parts[i].length;
-  o=new Uint8Array(n);
-  for(i=0;i<parts.length;i++){ o.set(parts[i],at); at+=parts[i].length; }
-  return o;
-}
-function uint(bytes,value){
-  var o=new Uint8Array(bytes);
-  for(var i=bytes-1;i>=0;i--){ o[i]=value%256; value=Math.floor(value/256); }
-  return o;
-}
-var u8=function(v){return uint(1,v);}, u16=function(v){return uint(2,v);},
-    u24=function(v){return uint(3,v);}, u32=function(v){return uint(4,v);},
-    u64=function(v){return uint(8,v);}, zero=function(n){return new Uint8Array(n);};
-function box(type){
-  var parts=[],i;
-  for(i=1;i<arguments.length;i++)parts.push(arguments[i]);
-  var body=concat(parts);
-  return concat([u32(body.length+8),ascii(type),body]);
-}
-function fullBox(type,version,flags){
-  var parts=[u8(version),u24(flags)],i;
-  for(i=3;i<arguments.length;i++)parts.push(arguments[i]);
-  return box.apply(null,[type].concat(parts));
-}
-function initSegment(cfg){
-  var matrix=[0x10000,0,0,0,0x10000,0,0,0,0x40000000], m=[],i;
-  for(i=0;i<matrix.length;i++)m.push(u32(matrix[i]));
-  var entry=box('avc1',zero(6),u16(1),zero(16),u16(cfg.w),u16(cfg.h),
-    u32(0x480000),u32(0x480000),u32(0),u16(1),zero(32),u16(0x18),u16(0xffff),
-    box('avcC',cfg.avcc));
-  var stbl=box('stbl',fullBox('stsd',0,0,u32(1),entry),
-    fullBox('stts',0,0,u32(0)),fullBox('stsc',0,0,u32(0)),
-    fullBox('stsz',0,0,u32(0),u32(0)),fullBox('stco',0,0,u32(0)));
-  var minf=box('minf',fullBox('vmhd',0,1,zero(8)),
-    box('dinf',fullBox('dref',0,0,u32(1),fullBox('url ',0,1))),stbl);
-  var mdia=box('mdia',
-    fullBox('mdhd',0,0,u32(0),u32(0),u32(90000),u32(0),u16(0x55c4),u16(0)),
-    fullBox('hdlr',0,0,u32(0),ascii('vide'),zero(12),ascii('VideoHandler'),u8(0)),minf);
-  var trak=box('trak',
-    fullBox('tkhd',0,3,u32(0),u32(0),u32(1),u32(0),u32(0),zero(8),
-      u16(0),u16(0),u16(0),u16(0),m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],
-      u32(cfg.w*65536),u32(cfg.h*65536)),mdia);
-  var moov=box('moov',
-    fullBox('mvhd',0,0,u32(0),u32(0),u32(1000),u32(0),u32(0x10000),u16(0x100),zero(10),
-      m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],zero(24),u32(2)),
-    trak,box('mvex',fullBox('trex',0,0,u32(1),u32(1),u32(0),u32(0),u32(0))));
-  return concat([box('ftyp',ascii('isom'),u32(0x200),ascii('isom'),ascii('iso6'),ascii('mp41')),moov]);
-}
-function mediaSegment(seq,data,key,dts,dur){
-  function moof(off){
-    return box('moof',fullBox('mfhd',0,0,u32(seq)),
-      box('traf',fullBox('tfhd',0,0x020000,u32(1)),
-        fullBox('tfdt',1,0,u64(dts)),
-        fullBox('trun',0,0x000701,u32(1),u32(off),u32(dur),u32(data.length),
-          u32(key?0x02000000:0x01010000))));
-  }
-  return concat([moof(moof(0).length+8),box('mdat',data)]);
-}
-function frameDurationMs(t,last){
-  if(!last) return 33;
-  var d=t-last;
-  if(!(d>0)) return 5;
-  if(d<5) return 5;
-  if(d>100) return 100;
-  return d;
-}
-
 // ---------------------------------------------------------------- 解码器
-// 两条路共用同一套接口：push(key, au) / stop()。
+// 只有一条路：WebCodecs。接口 push(key, au) / stop()。
 // **所有异常都走 recover()**：关掉 → 重建 → 要一段缓存好的 GOP。
-var cctx=null, cw=0, chh=0, vvKeyOk=0;
+var cctx=null, cw=0, chh=0;
 
 function startSink(){
-  if(!vcfg || sink) return;
-  // 有 WebCodecs 就走它（https）；没有就走 MediaSource 缓冲播放（http 8088）。
-  // V215 起没有 WebRTC 那条路了 —— 它要本机解码 + 重编码，而那 12MB 的原生库
-  // 换来的实际效果是「一直退到缓冲播放」，不如把它整条去掉。
-  if(window.VideoDecoder && window.EncodedVideoChunk && vcfg.avcc && startWc()) return;
-  startMse();
+  if(!vcfg || sink || sinkDead) return;
+  // **只有 WebCodecs**。http 明文那条（MediaSource 缓冲播放）V216 连同端口一起删了：
+  // 它在现场就是花屏 + 秒级延迟，留着只会让人以为「还有个能用的退路」。
+  if(!window.VideoDecoder || !window.EncodedVideoChunk){
+    noCodec('no-webcodecs');
+    return;
+  }
+  if(startWc()) return;
+  noCodec('configure-failed');
+}
+
+/**
+ * 这个浏览器放不了：日志留原因，画面上说清楚怎么换。
+ *
+ * `sinkDead` 是必需的 —— `onFrame` 每来一帧都会调一次 `startSink()`，
+ * 不挡住就是每秒几十次 `new VideoDecoder` 全部失败，把主线程拖住。
+ * 参数集变化时 [stopSink] 会把它清掉再试一次。
+ */
+function noCodec(why){
+  sinkDead=1;
+  warn(why);
+  tipShow('这个浏览器放不了画面（缺少 WebCodecs 视频解码）。\n'
+      + '请用较新的 Chrome / Edge / 车机自带浏览器打开本页。');
+  cfgPaint();
 }
 
 function stopSink(){
   var s=sink;
   sink=null;
+  // 参数集变了 / 换连接时会重来一次：上一轮「建不起来」的结论不再算数
+  sinkDead=0;
   if(s){ try{ s.stop(); }catch(e){} }
   if(cv) cv.style.display='none';
-  if(vv) vv.style.display='none';
-  vvKeyOk=0;
   cfgPaint();
 }
 
@@ -835,7 +783,6 @@ function startWc(){
       sink=my;
       dec.configure(st);
       cv.style.display='block';
-      vv.style.display='none';
       tipShow('等待画面…');
       cfgPaint();
       return true;
@@ -856,7 +803,6 @@ function startWc(){
 // 播放器实际在用的路径，拷贝时机由 GL 队列管，不会出现「画到一半被回收」。
 // 2D canvas 只作为拿不到 WebGL 时的兜底。
 var gl=null, glProg=null, glTex=null, glQuad=null, glMode='';
-var cctx=null, cw=0, chh=0;
 
 function glInit(){
   if(glMode==='gl') return true;
@@ -1005,153 +951,6 @@ function wcPush(my,key,au){
   }
 }
 
-// ---- 缓冲播放（没有 WebCodecs 时的退路）----
-function startMse(){
-  var MS=window.ManagedMediaSource||window.MediaSource;
-  if(!MS){
-    tipShow('这个浏览器放不了画面（没有 Media Source）。\n请用 Chromium 内核的浏览器。');
-    return;
-  }
-  var mime='video/mp4; codecs="'+vcfg.codec+'"', ok=false;
-  try{ ok=MS.isTypeSupported(mime); }catch(e){ ok=false; }
-  if(!ok){
-    tipShow('这个浏览器解不了 '+vcfg.codec+'（'+vcfg.w+'×'+vcfg.h+'）。\n请换 Chromium 内核的浏览器。');
-    return;
-  }
-  var src;
-  try{ src=new MS(); }catch(e){ return; }
-  var my={kind:'mse', src:src, buffer:null, blob:null, ready:false, initing:false,
-          busy:false, seq:0, dts:0, fdur:0, t0:0, lastAt:0, queue:[],
-          fed:0, fr:0, err:0, lastOut:0, lastFed:0, ct:0, dead:0, push:null, stop:null};
-  my.push=function(key,au){ msePush(my,key,au); };
-  my.stop=function(){
-    try{ if(src.readyState==='open') src.endOfStream(); }catch(e){}
-    try{ vv.pause(); }catch(e){}
-    try{ vv.removeAttribute('src'); vv.load(); }catch(e){}
-    if(my.blob){ try{ URL.revokeObjectURL(my.blob); }catch(e){} my.blob=null; }
-    my.buffer=null;
-    my.ready=false;
-    my.queue=[]; 
-  };
-  src.addEventListener('sourceopen',function(){
-    if(sink!==my) return;
-    var buf=null;
-    try{ buf=src.addSourceBuffer(mime); }catch(e){}
-    if(!buf){ recover('mse:buffers'); return; }
-    my.buffer=buf;
-    buf.mode='segments';
-    try{ src.duration=Infinity; }catch(e){}
-    buf.addEventListener('updateend',function(){ onAppend(my); },false);
-    buf.addEventListener('error',function(){
-      if(sink===my){ my.err++; recover('mse:buffer'); }
-    },false);
-    try{ buf.appendBuffer(initSegment(vcfg)); }
-    catch(e){ recover('mse:init'); return; }
-    // **init 的 updateend 之后才算 ready**：appendBuffer 在 updating 期间再调会抛
-    // InvalidStateError，而这里接不住就变成 recover 死循环。
-    my.initing=true;
-    vvKeyOk=0;
-  },false);
-  src.addEventListener('error',function(){
-    if(sink===my){ my.err++; recover('mse:source'); }
-  },false);
-  try{
-    my.blob=URL.createObjectURL(src);
-    vv.src=my.blob;
-    vv.style.display='block';
-    cv.style.display='none';
-    try{ vv.play(); }catch(e){}
-    sink=my;
-    tipShow('等待画面…');
-    cfgPaint();
-  }catch(e){ recover('mse:start'); }
-}
-
-function msePush(my,key,au){
-  if(!my.ready){ return; }
-  if(!vvKeyOk && !key) return;
-  if(key) vvKeyOk=1;
-  var avcc=toAvcc(au);
-  if(!avcc) return;
-  var dur=mseDuration(my);
-  var frag=mediaSegment(++my.seq,avcc,key,my.dts,dur*90);
-  my.dts+=dur*90;
-  // 落后实时太多就对齐过去（只往前，保证单调递增）
-  var abs=(now()-my.t0)*90;
-  if(abs-my.dts>450000) my.dts=abs;
-  my.queue.push(frag);
-  my.fed++;
-  my.lastFed=now();
-  if(my.queue.length>90){
-    // 攒太多（三秒以上）说明送进来远快于播出去：整段丢掉，从下一个关键帧重来
-    my.queue=[];
-    vvKeyOk=0;
-    recover('mse:backlog');
-    return;
-  }
-  drainMse(my);
-}
-
-function mseDuration(my){
-  if(!my.t0) my.t0=now();
-  var raw=frameDurationMs(now(),my.lastAt);
-  my.fdur=my.fdur ? (my.fdur*0.9+raw*0.1) : raw;
-  my.lastAt=now();
-  var d=Math.round(my.fdur);
-  if(d<10) d=10;
-  if(d>100) d=100;
-  return d;
-}
-
-function drainMse(my){
-  if(!my.ready || my.busy || !my.buffer) return;
-  if(!my.queue.length) return;
-  // **一次合并多帧再 append**。直播流里一帧一个 appendBuffer 会被每次
-  // updateend 的回调开销拖死（桩里 4 帧/500ms 就能把队列顶到 40 帧），
-  // 合并成一段既省调用也省容器头。
-  var parts=[], bytes=0, f;
-  while(my.queue.length && parts.length<32 && bytes<512*1024){
-    f=my.queue.shift();
-    parts.push(f);
-    bytes+=f.length;
-  }
-  var buf=(parts.length===1)?parts[0]:concat(parts);
-  try{
-    my.buffer.appendBuffer(buf);
-    my.busy=true;
-  }catch(e){
-    my.err++;
-    recover('mse:append');
-  }
-}
-
-function onAppend(my){
-  my.busy=false;
-  if(sink!==my) return;
-  if(my.initing){
-    my.initing=false;
-    my.ready=true;
-    // init 刚落地：这时候要一段新鲜 GOP 最划算（缓存里那段可能是上一轮的）
-    askKey(true);
-  }
-  drainMse(my);
-}
-
-function updateLiveEdge(my){
-  if(!vv.buffered || !vv.buffered.length) return;
-  var end=vv.buffered.end(vv.buffered.length-1);
-  var behind=end-vv.currentTime;
-  if(behind>1.5){
-    try{ vv.currentTime=Math.max(0,end-0.35); }catch(e){}
-  }
-  if(vv.currentTime!==my.ct){
-    my.ct=vv.currentTime;
-    my.fr++;
-    my.lastOut=now();
-    markShown();
-  }
-}
-
 // ---------------------------------------------------------------- 参数集 / 帧
 function sameBytes(a,b){
   if(!a || !b || a.length!==b.length) return false;
@@ -1209,7 +1008,7 @@ function tick(){
     }
   }else{ lastFpsFr=-1; }
 
-  if(sink && sink.kind==='wc'){
+  if(sink){
     var d=sink;
     if(d.dec){
       if(d.fed>10 && d.fr===0 && d.firstFed && t-d.firstFed>2500){
@@ -1223,17 +1022,6 @@ function tick(){
         askKey(true);
       }
     }
-  }else if(sink && sink.kind==='mse'){
-    var m=sink;
-    // **播放进度必须在这里采**：`drainMse` 只在队列排空时才会更新它，
-    // 而真实流里帧一直进来、队列几乎不空 —— 那样 fr/lastOut 永远不动，
-    // 一次误判就会把正常的缓冲播放反复重启（桩里已经复现过）。
-    updateLiveEdge(m);
-    // 只有「还在收帧、却一直不出新画面」才算卡死；上游本来没帧不算
-    if(m.buffer && m.fr>0 && m.lastOut && m.lastFed
-       && t-m.lastOut>3000 && t-m.lastFed<1500){
-      if(!m.dead){ m.dead=1; recover('mse:stalled'); }
-    }
   }
 
   if(t-lastStat>2000){ lastStat=t; statLine(); }
@@ -1244,17 +1032,12 @@ function statLine(){
   var dec=s?s.kind:'none';
   var fr=s&&s.fr?s.fr:0, fed=s&&s.fed?s.fed:0, err=s&&s.err?s.err:0;
   var q=0;
-  if(s && s.kind==='wc' && s.dec && s.dec.decodeQueueSize!=null) q=s.dec.decodeQueueSize;
+  if(s && s.dec && s.dec.decodeQueueSize!=null) q=s.dec.decodeQueueSize;
   var dlast=(s && s.lastOut) ? ((now()-s.lastOut)/1000).toFixed(1) : '-';
   var kf=(s && s.needKey) ? 1 : 0;
   var fmt=(s && s.fmt) ? s.fmt : '-';
-  var buf='none';
-  if(s && s.kind==='mse' && vv.buffered && vv.buffered.length){
-    buf=vv.buffered.start(0).toFixed(2)+'-'+vv.buffered.end(vv.buffered.length-1).toFixed(2);
-  }
   send('P dec='+dec+' fr='+fr+' fed='+fed+' err='+err+' rst='+restarts
-      +' q='+q+' kf='+kf+' fmt='+fmt+' dlast='+dlast+' shown='+shown
-      +' buf='+buf+' fps='+fpsVal);
+      +' q='+q+' kf='+kf+' fmt='+fmt+' dlast='+dlast+' shown='+shown+' fps='+fpsVal);
 }
 
 // ---------------------------------------------------------------- 全屏
@@ -1456,10 +1239,9 @@ document.addEventListener('click',function(e){
 
 function cfgPaint(){
   if(cfgCodec){
-    cfgCodec.textContent = sink
-        ? (sink.kind==='wc' ? 'H.264 · WebCodecs'
-           : 'H.264 · 缓冲播放')
-        : '等待参数集';
+    // 三态：在解 / 这个浏览器放不了 / 还没收到参数集
+    cfgCodec.textContent = sink ? 'H.264 · WebCodecs'
+        : (sinkDead ? '这个浏览器不支持' : '等待参数集');
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';

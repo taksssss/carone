@@ -262,7 +262,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     // ---------------------------------------------------------- 浏览器模式
     private var web: WebBridge? = null
 
-    private var pump: FramePump? = null
     private var browserOverlay: View? = null
 
     /** 地址区（每条地址 + 一句「怎么连得上」，条目之间是灰线）。 */
@@ -308,15 +307,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 「画面通路」那一行的值（压缩帧直传 / 有没有人在放声音）。 */
     private var browserPathText: TextView? = null
-
-    /**
-     * 「免证书入口」那一行。
-     *
-     * 它和第一条地址**必须同源**：两处各调一次地址发现，热点刚开关的那一秒可能
-     * 拿到两张不同的表 —— 上面写 192.168.1.23、下面写 192.168.43.1，一个通一个不通。
-     * 所以两条文本都由 [refreshBrowserAddresses] 用同一次结果一起刷。
-     */
-    private var browserPlainText: TextView? = null
 
 
     /**
@@ -1569,9 +1559,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (browserPass()) {
             // **浏览器模式本机不解码。**
             //
-            // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面自己解
-            // （https 用 WebCodecs，http 8088 用 MediaSource）—— 延迟最低、CPU 最省。
-            // V215 起没有 WebRTC 那条「解到 OES 纹理再编」的路了。
+            // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面用
+            // WebCodecs 解 —— 延迟最低、CPU 最省。V215 删了 WebRTC、V216 删了
+            // 明文 http 与那条 MediaSource 缓冲播放，现在只剩这一条路。
             AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
             return
         }
@@ -2525,8 +2515,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         browserAddrKey = ""
         browserStatText = null
         browserPathText = null
-        browserPlainText = null
-        browserPlainText = null
         // 触摸只在这一层响应：首页/设置页上的滑动不该被换算成车联坐标
         cast.setOnTouchListener { v, e -> onRootTouch(v, e) }
         cast.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyLayerSize() }
@@ -4302,7 +4290,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val pad = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
         val v = TextView(this)
         v.setTextColor(Ui.PRIMARY)
-        // 14sp：等宽字在竖屏（约 272dp 可用宽）里 15sp 会把 `https://192.168.1.23:8099`
+        // 14sp：等宽字在竖屏（约 272dp 可用宽）里 15sp 会把 `https://192.168.1.23:5678`
         // 撑到折行，断开之后反而不如一行读完
         v.textSize = 14f
         v.typeface = Typeface.MONOSPACE
@@ -4368,14 +4356,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             } else {
                 more.visibility = View.GONE
             }
-        }
-        val host = all.firstOrNull()?.address ?: "127.0.0.1"
-        // 免证书入口跟第一行**同一个 IP**，只换协议和端口
-        val plain = "免证书入口 http://" + host + ":" + WebBridge.PLAIN_PORT +
-            "（和上面同一个地址，免证书；走 WebRTC，浏览器不支持时退缓冲播放）"
-        val ph = browserPlainText
-        if (ph != null && ph.text.toString() != plain) {
-            ph.text = plain
         }
     }
 
@@ -4600,9 +4580,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun startBrowser() {
-        // **不再初始化 WebRTC。** 画面改成「压缩帧直传 + 页面 MSE」之后，
-        // 手机这边既不解码也不编码：省掉一次硬件编码、省掉 ICE（VPN 环境下必挂），
-        // 也省掉加载 webrtc 那套 so 的时间。
+        // **只有一个监听（TLS，默认 5678），页面用 WebCodecs 解。**
+        // 手机这边既不解码也不编码：省掉一次硬件编码、省掉 ICE（VPN 环境下必挂）。
+        // 明文 8088 与它上面的缓冲播放 V216 一起删了。
         var w = web
         if (w == null) {
             val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
@@ -4624,22 +4604,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     // V215 之后永远是 0，删字段反而会让老脚本报错。
                     return "{\"connected\":" + (if (up) "true" else "false") +
                             ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
-                            ",\"fps\":" + (pump?.fpsNow() ?: 0) +
+                            ",\"fps\":0" +
                             ",\"rtc\":0" +
                             ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
                 }
-
-                override fun hasFrame(): Boolean = (pump?.frames() ?: 0) > 0
 
                 override fun audioFormat(): IntArray {
                     // 这是**送给浏览器的格式**，不是对端的格式：tap 出去之前已经
                     // 归一化成 48kHz/双声道/16bit 了（见 [tapNormalize]），
                     // 页面的播放器就按这个值往外放，不再做任何重采样。
                     return intArrayOf(TAP_RATE, 2, 16)
-                }
-
-                override fun onNeedMjpegFallback() {
-                    ui.post { browserFallbackToMjpeg() }
                 }
 
                 override fun onViewport(w: Int, h: Int, full: Boolean) {
@@ -4655,24 +4629,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             w.start()
             web = w
         }
-        // 帧泵（PixelCopy → JPEG）也一起关掉：页面既不看 MJPEG，本机也不解码，
-        // 留着它只是白烧 CPU
-        pump?.stop()
-        pump = null
-        AppLog.i("WEB", "Browser video path: compressed frames forwarded to the page (MSE)")
-    }
-
-    /**
-     * RTC 建不起来时的兜底 —— **已经没有了**。
-     *
-     * 以前这里会把解码器挪回 SurfaceView、起帧泵、让页面去拉 `/stream`，并在车机上
-     * 弹一句「已改用兼容模式约 10 帧」。MJPEG 那条管线在第 159 章整段删掉之后，
-     * 这一段只剩后果没有作用：弹一句不存在的话，还会把 `restartVideo` 叫起来重建解码器。
-     *
-     * 现在只留一行日志，方便从老日志里对上时间线。
-     */
-    private fun browserFallbackToMjpeg() {
-        AppLog.w("WEB", "RTC asked for the MJPEG fallback, but that pipeline is gone - ignored")
+        AppLog.i("WEB", "Browser video path: compressed frames forwarded to the page (WebCodecs)")
     }
 
     /**
@@ -4769,31 +4726,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
 
-    /**
-     * 帧泵绑定当前那块 SurfaceView。
-     *
-     * Surface 会在换分辨率 / 切页回来时被整块换掉（[rebuildSurface]），旧引用
-     * 指向一个 `isValid == false` 的 surface，抓帧会一直失败 —— 所以这里每次都重挂。
-     */
-    private fun attachPump() {
-        val sv = surfaceView ?: return
-        val w = web ?: return
-        val old = pump
-        if (old != null) {
-            old.stop()
-        }
-        val p = FramePump(
-            prefs?.browserFps() ?: 10,
-            prefs?.browserMaxWidth() ?: 1280,
-            prefs?.browserQuality() ?: 55
-        ) { jpeg -> w.publish(jpeg) }
-        p.start(sv)
-        pump = p
-    }
-
     private fun stopBrowser() {
-        pump?.stop()
-        pump = null
         web?.stop()
         web = null
         ui.removeCallbacks(browserTick)
@@ -4949,16 +4882,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             .plus("地址打不开：先确认车机和这台手机在同一个 Wi-Fi，"
                     + "或者车机连的是本机热点。")
         addr.addView(cert)
-        Ui.divider(addr, this)
-        // 免证书入口放在地址卡里（不放在下面的说明卡）：它和上面那条是**同一个 IP**，
-        // 放一起才能一眼看出「原来还有一条不用点证书的」。
-        val plain = TextView(this)
-        plain.setTextColor(Ui.PRIMARY)
-        plain.textSize = 12f
-        plain.setLineSpacing(Ui.dp(this, 3f).toFloat(), 1f)
-        plain.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 12f))
-        browserPlainText = plain
-        addr.addView(plain)
         val addrLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         addrLp.topMargin = Ui.dp(this, 2f)
         body.addView(addr, addrLp)
@@ -4971,9 +4894,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         helpText.textSize = 13f
         helpText.setLineSpacing(Ui.dp(this, 5f).toFloat(), 1f)
         helpText.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
-        // 免证书入口放到地址卡里了（它和第一条地址是同一个 IP，要一起变）
         helpText.text = "本机不显示画面：触摸、滚轮、双指都在浏览器里操作。\n"
-            .plus("声音由浏览器播放，本机保持静音。")
+            .plus("声音由浏览器播放，本机保持静音。\n")
+            .plus("页面用 WebCodecs 解码，浏览器版本要够新（Chrome / Edge 94 以上）；"
+                    + "太老的浏览器会提示「放不了画面」。")
         help.addView(helpText)
         val helpLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         helpLp.topMargin = Ui.dp(this, 2f)
@@ -5215,12 +5139,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
             // 否则用户照着旧地址打不开，还以为是服务挂了。
-            // 免证书入口和它同源，一起刷（见 [refreshBrowserAddresses]）。
             val before = browserAddrKey
             refreshBrowserAddresses()
             if (browserAddrKey != before) {
-                AppLog.i("WEB", "Browser address -> " + browserAddrKey
-                        + " | plain port " + WebBridge.PLAIN_PORT)
+                AppLog.i("WEB", "Browser address -> " + browserAddrKey)
             }
             ui.postDelayed(this, 1000)
         }

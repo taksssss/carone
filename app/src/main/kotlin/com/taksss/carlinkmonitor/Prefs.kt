@@ -124,25 +124,8 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("browserMode", v).commit()
     }
 
-    /** 浏览器模式的端口。默认 8099，避开 CarLife 自己那七个端口。 */
+    /** 浏览器模式的端口。默认 5678，避开 CarLife 自己那七个端口。 */
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
-
-    /** 画面上限宽度（越小越省带宽，车机浏览器多半只有 1280 宽）。 */
-    // 浏览器模式的 JS 画布尺寸。1280 是为了「别把 CPU 烧了」，但实测反馈「画面很糊」——
-    // 1920 才能对得上编码分辨率；真的跑不动时 FramePump 自己会丢帧，不会积压
-    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1920)
-
-    /**
-     * MJPEG 帧率。默认 15。
-     *
-     * 采集端是「上一帧没编完就丢」，所以调高不会把机器拖垮，只是画面复杂时自动
-     * 掉回 10 帧左右；而文字、列表这类简单画面能真的跑到 15 —— 那正是看导航、
-     * 点按钮时手感最需要的那几帧。
-     */
-    fun browserFps(): Int = sp.getInt("browserFps", 15)
-
-    /** JPEG 质量。 */
-    fun browserQuality(): Int = sp.getInt("browserQuality", 70)
 
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)

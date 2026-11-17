@@ -3,6 +3,7 @@ package com.taksss.carlinkmonitor
 import java.io.BufferedOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -69,28 +70,11 @@ class WebBridge(
         /** 给页面的状态串（分辨率、是否在投），浏览器用来判断要不要提示「还没连上」。 */
         fun stateJson(): String
 
-        /** 是否已经收到过第一帧 —— 页面据此把「等待画面」的遮罩撤掉。 */
-        fun hasFrame(): Boolean
-
         /** 音频格式 `[采样率, 声道, 位深]`，页面据此建 AudioContext。 */
         fun audioFormat(): IntArray
 
         /** 当前画面的像素尺寸 `[w, h]`。页面用它算坐标映射，拿不到就回 0。 */
         fun pictureSize(): IntArray
-
-        /**
-         * 页面说「这一轮 RTC 建不起来，请把我切成 MJPEG」。
-         *
-         * **也已无人调用**（页面不再有 MJPEG 这条路）。保留签名，免得 RtcVideo
-         * 相关的回归排查少一个入口。
-         *
-         * **也已无人调用**（页面不再有 MJPEG 这条路）。保留签名，免得 RtcVideo
-         * 相关的回归排查少一个入口。
-         *
-         * 服务端要先做一步真事：把解码器从 RTC 纹理挪回 SurfaceView、起帧泵 ——
-         * 否则 `/stream` 抓到的是一块黑，页面切过去照样没画面。
-         */
-        fun onNeedMjpegFallback()
 
         /**
          * 页面报来自己的尺寸（**物理像素**，页面已经乘过 devicePixelRatio）。
@@ -114,24 +98,10 @@ class WebBridge(
 
     private var server: ServerSocket? = null
 
-    /**
-     * 明文 HTTP 监听（[PLAIN_PORT]，8088）。
-     *
-     * 服务的是**同一个页面、同一套协议**，只是没有 TLS。浏览器在非安全上下文里
-     * 拿不到 `VideoDecoder`，页面会自动退到缓冲播放（MediaSource）—— 这是给
-     * 「不接受自签证书」或者老 WebView 留的入口，画质一样，延迟略高。
-     */
-    private var plainServer: ServerSocket? = null
-
     /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
     @Volatile
     private var secureReady = false
     private val running = AtomicBoolean(false)
-
-    /** 最新一帧 JPEG，以及它的序号（MJPEG 客户端靠序号判断「有没有新帧」）。 */
-    private val lock = Object()
-    private var frame: ByteArray? = null
-    private var frameSeq = 0
 
     private val clients = mutableListOf<Socket>()
     private val wsClients = mutableListOf<Ws>()
@@ -161,25 +131,23 @@ class WebBridge(
         if (running.getAndSet(true)) {
             return
         }
-        // **只有一条 HTTPS 监听，就在 8099**。明文那条删掉不是省事，是为了不再有人
-        // 打开旧地址：http 页面既拿不到 VideoDecoder，又会把人引回 fMP4 那条花屏路。
-        // Chromium 只在 secure context 里给 WebCodecs，所以 TLS 是唯一的入口。
+        // **只有一条监听，就在 [DEFAULT_PORT]（TLS）。**
+        //
+        // V216 把明文 8088 那条整个删了：它的页面拿不到 WebCodecs，只剩 MediaSource
+        // 缓冲播放 —— 现场表现是花屏加秒级延迟。留着一条「能打开但看不清」的地址，
+        // 比打不开更糟：用户会以为是我们画面不行，而不是他打开错了入口。
+        // 现在同一端口上给 `http://` 回 307（见 [openConnection]），地址栏少打一个 s
+        // 也不会撞墙。
         val ctx = Https.context()
         if (ctx == null) {
             running.set(false)
             AppLog.w("WEB", "TLS context unavailable - browser mode stays off")
             return
         }
-        val factory = ctx.serverSocketFactory
-        val t = Thread({ acceptOn(factory) }, "carlinkmonitor-web-tls")
+        val t = Thread({ acceptOn(ctx) }, "carlinkmonitor-web-tls")
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
-        // 明文入口（8088）：同一个页面、同一套协议，只是没有 TLS。
-        // 非安全上下文里浏览器不给 WebCodecs，页面自己会退到缓冲播放。
-        val r = Thread({ acceptOn(null) }, "carlinkmonitor-web-plain")
-        r.isDaemon = true
-        r.start()
     }
 
     /**
@@ -194,8 +162,6 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
-        closeQuietly(plainServer)
-        plainServer = null
         secureReady = false
         synchronized(gopLock) {
             // 缓存属于**这一次连接**：留到下次启动再回放，就是拿旧 SPS 的帧
@@ -216,23 +182,6 @@ class WebBridge(
                 closeQuietly(c)
             }
             clients.clear()
-        }
-        synchronized(lock) {
-            frame = null
-            frameSeq++
-            lock.notifyAll()
-        }
-    }
-
-    /**
-     * 投送一帧 JPEG。只保留最新一帧：浏览器读得慢的时候宁可让它跳过中间那些，
-     * 也不能让队列一直涨 —— 队列一涨，画面延迟就秒级了。
-     */
-    fun publish(jpeg: ByteArray) {
-        synchronized(lock) {
-            frame = jpeg
-            frameSeq++
-            lock.notifyAll()
         }
     }
 
@@ -406,34 +355,26 @@ class WebBridge(
     // ------------------------------------------------------------------ accept
 
     /**
-     * 一条监听。[factory] 为 null 就是明文（8088），否则是 TLS（8099）。
+     * 唯一的监听（TLS，默认 [DEFAULT_PORT]）。
      *
-     * 两条路服务的是**同一个页面、同一套协议** —— 页面按 `location.protocol` 选
-     * `ws://` / `wss://`，按有没有 `VideoDecoder` 选解码方式。
+     * 这一条口子**同时服务两种开头**：TLS 的 ClientHello，以及浏览器把 `http://`
+     * 打过来时那串明文的 `GET / HTTP/1.1`。前者照常握手，后者回一条 307 让它自己
+     * 跳到 https —— 否则用户看到的只是「连接被重置」，根本猜不到该加个 s。
+     * 判据是首字节（见 [openConnection]）。
      */
-    private fun acceptOn(factory: javax.net.ssl.SSLServerSocketFactory?) {
-        val secure = factory != null
-        val listenPort = if (secure) port else PLAIN_PORT
+    private fun acceptOn(ctx: javax.net.ssl.SSLContext) {
         var ss: ServerSocket? = null
         try {
-            ss = if (factory != null) factory.createServerSocket() else ServerSocket()
+            ss = ctx.serverSocketFactory.createServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", listenPort))
-            if (secure) {
-                server = ss
-                secureReady = true
-                AppLog.i("WEB", "Browser mode listening on " + listenPort + " (HTTPS, WebCodecs)")
-            } else {
-                plainServer = ss
-                AppLog.i("WEB", "Browser mode listening on " + listenPort
-                        + " (HTTP, buffered playback)")
-            }
+            ss.bind(InetSocketAddress("0.0.0.0", port))
+            server = ss
+            secureReady = true
+            AppLog.i("WEB", "Browser mode listening on " + port + " (HTTPS, WebCodecs)")
         } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot listen on " + listenPort + ": " + t.javaClass.simpleName
-                    + (if (secure) " - the HTTPS channel stays off" else " - no plain-HTTP fallback"))
-            if (secure) {
-                running.set(false)
-            }
+            AppLog.w("WEB", "Cannot listen on " + port + ": " + t.javaClass.simpleName
+                    + " - browser mode stays off")
+            running.set(false)
             closeQuietly(ss)
             return
         }
@@ -452,11 +393,144 @@ class WebBridge(
             val sock = c ?: continue
             n++
             synchronized(clients) { clients.add(sock) }
-            val t = Thread({ serve(sock) }, "carlinkmonitor-web-cli" + n)
+            // **嗅探放到连接线程里**：在 accept 线程读首字节，一个半开连接就能
+            // 把后面所有浏览器挡在门外。
+            val t = Thread({ openConnection(sock, ctx.socketFactory) }, "carlinkmonitor-web-cli" + n)
             t.isDaemon = true
             t.start()
         }
         closeQuietly(ss)
+    }
+
+    /**
+     * 一条新连接：先看首字节确定它是 TLS 还是明文 HTTP，再决定握手还是给 307。
+     *
+     * 为什么不在两个端口上各听一条：明文那条已经删了（V216）。同一个端口既能被
+     * `https://` 打开、也能被 `http://` 打开，靠的就是这个字节 —— TLS 的
+     * ClientHello 一定以 `0x16`（handshake）开头，HTTP 请求行一定是可打印字符。
+     *
+     * 把首字节还回去要用 `createSocket(Socket, InputStream, boolean)`（Java 9 的
+     * 重载，**Android 13 / API 33 才有**）。更老的系统上只能不看首字节、一律按
+     * TLS 处理：那样 `http://` 仍然握手失败，但和 V216 之前的表现一样，不算退步。
+     */
+    private fun openConnection(raw: Socket, factory: javax.net.ssl.SSLSocketFactory) {
+        try {
+            raw.tcpNoDelay = true
+            val wrap = tlsWithConsumed
+            if (wrap == null) {
+                // 系统太老：没法「看了首字节再把 socket 交给 TLS」，所以这里只认 TLS。
+                // 表现就是 http:// 打开仍然失败（不是我们不给 307，是给不了）。
+                if (!toldNoRedirect) {
+                    toldNoRedirect = true
+                    AppLog.w("WEB", "This Android has no TLS-over-consumed-socket API"
+                            + " (needs API 33); http:// will not be redirected to https")
+                }
+                serve(handshake(raw, factory.createSocket(raw, hostOf(raw), raw.port, true)))
+                return
+            }
+            val pin = PushbackInputStream(raw.getInputStream(), 1)
+            // 连上却不发字节（端口扫描、浏览器的预连接）不能一直占着一条线程
+            raw.soTimeout = SNIFF_TIMEOUT_MS
+            val b0 = pin.read()
+            if (b0 < 0) {
+                return
+            }
+            pin.unread(b0)
+            if (b0 != 0x16) {
+                redirectToHttps(raw, pin)
+                return
+            }
+            serve(handshake(raw, wrap.invoke(factory, raw, pin, true) as Socket))
+        } catch (t: Throwable) {
+            // 半截握手、对端关页面、切 WiFi、嗅探超时都会走到这里，属于正常情况
+            val ignored = t
+        } finally {
+            // **从 clients 里摘的是 raw**：accept 时存进去的就是它，TLS 包装是另一个对象。
+            // serve 里以前也 remove(sock)，对 TLS 连接永远摘不掉 —— 列表只增不减。
+            synchronized(clients) { clients.remove(raw) }
+            closeQuietly(raw)
+        }
+    }
+
+    /**
+     * 显式握手（带超时），失败就抛出去让 [openConnection] 收尾。
+     *
+     * 以前握手的时机是 serve 里第一次 read —— 那样一条只发半个 ClientHello 的连接
+     * 会**永远**占着一条读线程。完成之后必须把超时清回 0：WebSocket 是长连接，
+     * 正常空闲时不该被判超时。
+     */
+    private fun handshake(raw: Socket, s: Socket): Socket {
+        raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+        (s as? javax.net.ssl.SSLSocket)?.startHandshake()
+        raw.soTimeout = 0
+        return s
+    }
+
+    /**
+     * 明文 `http://` 请求：回 307 指向同一个端口的 https。
+     *
+     * 用 307 而不是 301/302：307 明确要求客户端**保持原方法和 body** 重新请求，
+     * 浏览器对 GET 的处理三种都一样，但 301 会被永久缓存 —— 换端口 / 换证书之后
+     * 用户再打开这个旧地址就再也回不到正确的地方。
+     */
+    private fun redirectToHttps(raw: Socket, input: InputStream) {
+        raw.soTimeout = SNIFF_TIMEOUT_MS
+        val head = readHead(input)
+        val path = if (head == null) "/" else targetOf(head)
+        val hostHeader = if (head == null) null else headerOf(head, "Host")
+        val hostOnly = when {
+            hostHeader == null -> null
+            hostHeader.startsWith("[") -> hostHeader.substringBefore(']') + "]"
+            else -> hostHeader.substringBefore(':')
+        }
+        val host = hostOnly?.takeIf { it.isNotBlank() } ?: hostOf(raw)
+        val loc = "https://" + host + ":" + port + (if (path.startsWith("/")) path else "/" + path)
+        val body = "请改用 " + loc + " 打开本页。"
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val resp = "HTTP/1.1 307 Temporary Redirect\r\n" +
+                "Location: " + loc + "\r\n" +
+                "Content-Type: text/plain; charset=utf-8\r\n" +
+                "Content-Length: " + bytes.size + "\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+        try {
+            val out = raw.getOutputStream()
+            out.write(resp.toByteArray(Charsets.US_ASCII))
+            out.write(bytes)
+            out.flush()
+        } catch (t: Throwable) {
+            // 对端已经走了，不需要补救
+            val ignored = t
+        }
+        AppLog.i("WEB", "Plain HTTP on " + port + " redirected to " + loc)
+        closeQuietly(raw)
+    }
+
+    /**
+     * `SSLSocketFactory.createSocket(Socket, InputStream, boolean)` —— Java 9 的重载，
+     * 用来「接着一个已经读过几个字节的 socket 做 TLS」。
+     *
+     * 明明是 public 方法，kotlinc 却解析不到（android.jar 的 stub 上是 Java 9 API，
+     * 而编译目标是 Java 11 的字节码），所以走一次反射。老系统（Android 12 及更早）
+     * 根本没有这个方法，返回 null，调用方退回「不看首字节」的老路径。
+     */
+    private val tlsWithConsumed: java.lang.reflect.Method? by lazy {
+        try {
+            javax.net.ssl.SSLSocketFactory::class.java.getMethod(
+                "createSocket", Socket::class.java, InputStream::class.java,
+                java.lang.Boolean.TYPE
+            )
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 上面那条「这个系统给不了 307」的日志只打一次。 */
+    private var toldNoRedirect = false
+
+    private fun hostOf(sock: Socket): String {
+        val a = sock.inetAddress
+        return if (a != null && a.hostAddress != null) a.hostAddress else "127.0.0.1"
     }
 
     // --------------------------------------------------------------- 每个连接
@@ -482,7 +556,6 @@ class WebBridge(
                     synchronized(wsClients) { wsClients.add(w) }
                     w.run()
                 }
-                bare == "/stream" -> streamLoop(sock, out)
                 bare.startsWith("/touch") -> {
                     handleTouch(query)
                     writeSimple(out, "text/plain; charset=utf-8", "ok")
@@ -504,7 +577,7 @@ class WebBridge(
                     AppLog.i("WEB", "The browser that was playing disconnected")
                 }
             }
-            synchronized(clients) { clients.remove(sock) }
+            // 从 clients 里摘除由 openConnection 负责（它持有 accept 时那个原始 socket）
             closeQuietly(sock)
         }
     }
@@ -603,46 +676,6 @@ class WebBridge(
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
         out.flush()
-    }
-
-    /** MJPEG：一个连接上持续写「边界 + JPEG」，直到浏览器关掉或服务停止。 */
-    private fun streamLoop(sock: Socket, out: OutputStream) {
-        val head = ("HTTP/1.1 200 OK\r\n" +
-                "Content-Type: multipart/x-mixed-replace; boundary=" + BOUNDARY + "\r\n" +
-                "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
-                "Pragma: no-cache\r\n" +
-                "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
-        out.write(head)
-        out.flush()
-        var last = -1
-        while (running.get() && !sock.isClosed) {
-            val data: ByteArray?
-            val seq: Int
-            synchronized(lock) {
-                while (running.get() && frameSeq == last) {
-                    lock.wait(500)
-                }
-                if (!running.get()) {
-                    return
-                }
-                data = frame
-                seq = frameSeq
-            }
-            last = seq
-            if (data == null) {
-                continue
-            }
-            try {
-                out.write(("\r\n--" + BOUNDARY + "\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                        + data.size + "\r\n\r\n").toByteArray(Charsets.US_ASCII))
-                out.write(data)
-                out.write("\r\n".toByteArray(Charsets.US_ASCII))
-                out.flush()
-            } catch (t: Throwable) {
-                // 浏览器关了页面 / 车机断了 WiFi：退出这个连接就行
-                return
-            }
-        }
     }
 
     private fun closeQuietly(c: java.io.Closeable?) {
@@ -932,8 +965,7 @@ class WebBridge(
                     soundOn = false
                 }
                 // **WebRTC 那条路 V215 整条移除了**（页面不再发 `RTC <offer>`）。
-                // 老页面（还没重载的标签页）发过来时，让它重载一次即可 ——
-                // 现在的页面在 http 8088 上走 MediaSource 缓冲播放。
+                // 老页面（还没重载的标签页）发过来时，让它重载一次即可。
                 s.startsWith("RTC ") -> {
                     AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
                     sendText("GO")
@@ -1253,19 +1285,22 @@ class WebBridge(
     private var gopOpen = false
 
     companion object {
-        /** 8099：避开 CarLife 自己那七个端口（7240/8240/9240…）。 */
-        const val DEFAULT_PORT = 8099
+        /**
+         * 5678：避开 CarLife 自己那七个端口（7240/8240/9240…）。**唯一的监听**。
+         *
+         * 曾经是 8099。换端口对用户唯一的可见影响是地址变了 —— 页面、WSS、
+         * 那套握手协议全都不认端口，只有浏览器地址栏里那一串要重敲一次。
+         */
+        const val DEFAULT_PORT = 5678
 
         /**
-         * 8088：明文 HTTP 入口。
-         *
-         * 为什么还要留一条明文：WebCodecs 只在安全上下文里可用，而自签证书那一步
-         * 有人就是不愿意点（或者浏览器是老的 WebView）。同一个页面在明文下会自动
-         * 退到缓冲播放，能看能用；代价是局域网内不加密。
+         * 嗅探首字节 / 读请求头的等待时间。连上却不说话的连接（端口扫描、
+         * 浏览器预连接）不能一直占着一条线程。
          */
-        const val PLAIN_PORT = 8088
+        private const val SNIFF_TIMEOUT_MS = 3000
 
-        private const val BOUNDARY = "carlinkmonitor-frame"
+        /** TLS 握手的上限。车机浏览器到本机是局域网，5 秒还没握完就是不会成了。 */
+        private const val HANDSHAKE_TIMEOUT_MS = 5000
 
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

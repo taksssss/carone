@@ -18642,3 +18642,116 @@ APK 里已经没有 `lib/` 目录。
 - 如果车机浏览器上 8088 之前**真的**看到过流畅的 WebRTC 画面，说明这条路本身能通，
   那删掉是错的 —— 把 `.so` 与 jar 放回 `libs/`，按 `proguard-rules.pro` 末尾注释
   恢复 keep，再按 `build.sh` 里那段恢复打包即可。
+
+## 第 195 章 去掉整条 http 链路、307 跳转与端口 5678
+
+### 195.1 缓冲播放的下场只有一个字：花
+
+V215 删掉 WebRTC 之后，http 8088 上只剩一条路：页面把压缩帧**自己封成 fMP4**，
+交给 MediaSource 缓冲播放。它的设计意图是「没有 WebCodecs 的浏览器也得能看」，
+现场的结论是**看不了**：
+
+- 花屏。MSE 那条路的每一帧都要经过 `toAvcc` 重排 + `moof/mdat` 重新封装，
+  一个 box 长度算错、或者一帧被 `appendBuffer` 之后没等到 `updateend` 就追加下一段，
+  解码器不会报错 —— 它只是把这一串丢掉，画面上就是「花一下、跳一下」。
+- 延迟。`updateLiveEdge` 把播放点钉在缓冲末尾前 0.35 秒，一次落后 1.5 秒以上就
+  硬 seek —— 每次 seek 都是一次可见的跳跃。
+
+这两条都不是「调参能好」的毛病：它是「把一条本来直传的流重新打包一遍」的固有代价。
+于是这轮把它整条删掉，**连端口一起删**。
+
+### 195.2 删了什么
+
+```
+WebBridge   plainServer / PLAIN_PORT(8088) / acceptOn(factory==null) 那条线程
+            publish() / frame / frameSeq / lock（MJPEG 的「最新一帧」）
+            streamLoop() / BOUNDARY（/stream，multipart JPEG）
+            Listener.hasFrame() / Listener.onNeedMjpegFallback()（都已无人调用）
+BrowserPage toAvcc 之外的所有容器代码：box/fullBox/uint/u8..u64/zero/ascii/concat
+            initSegment / mediaSegment / frameDurationMs
+            startMse / msePush / mseDuration / drainMse / onAppend / updateLiveEdge
+            <video id="vv"> 元素、vv 变量、vvKeyOk
+            tick() 里的 mse 分支、statLine() 里的 buf 字段
+DbgActivity attachPump()（帧泵，从未被调用）/ pump 字段 / browserFallbackToMjpeg()
+            「免证书入口 http://…」那一行
+FramePump.kt   整个文件（PixelCopy → JPEG，只服务 MJPEG，-196 行）
+Prefs          browserMaxWidth / browserFps / browserQuality（只喂帧泵）
+```
+
+`decodeSink` 现在只剩一条：**没有 `VideoDecoder` 就说明白**。
+
+> 这里没有「尽力兼容」的余地。以前遇到没有 WebCodecs 的浏览器，代码会悄悄退到
+> 缓冲播放 —— 用户看到的是花屏，而不是「这个浏览器不行」。黑屏说清楚原因，
+> 比花屏好查得多。所以 `noCodec()` 会 `warn('no-webcodecs')` 回传到车机日志，
+> 同时在画面上写「请用较新的 Chrome / Edge」。`sinkDead` 挡住 `onFrame` 每帧
+> 重试一次 `new VideoDecoder`（那是把主线程拖死的写法）。
+
+### 195.3 同一端口要接两种开头
+
+用户接着提了两条：「http 访问 8099 也 307 到 https」「端口改 5678」。
+
+只开一个端口，就不可能「http 和 https 各听一条」。所以改成**在 accept 之后看首字节**：
+
+```
+首字节 0x16（TLS handshake）→ 交给 TLS 层，照常握手
+其余（'G' 'P' 'H' …）        → 明文 HTTP，读请求头，回 307 + Location
+```
+
+坑在「读了首字节怎么还回去」：`Socket.getInputStream()` 不支持 mark，直接读掉这
+一个字节，TLS 层就从第二个字节开始算，握手必失败。
+
+正确的 API 是 `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`（Java 9
+的重载）—— 它接受一个「已经读过几个字节的输入流」，正好是我们要的语义，把
+`PushbackInputStream` 递进去就行。两个事实：
+
+1. **kotlinc 解析不到这个方法**（android.jar 里它是 Java 9 API，而编译目标是
+   Java 11 字节码）。所以走一次反射拿 `Method`，拿到就用。
+2. **它要到 Android 13 / API 33 才存在**。API 32 上反射拿不到 → 返回 null →
+   调用方退回「不看首字节、一律按 TLS」的老路径：`http://` 仍然握手失败，
+   但和 V215 之前的表现一样，不算退步。这条退化会打一行日志，别让人以为 307 生效了。
+
+307 的 `Location` 用请求里的 `Host` 头（只取主机部分，IPv6 走 `[...]` 分支），
+缺了才退回对端地址。**不用 301/302**：301 会被浏览器永久缓存，换端口、换证书之后
+用户再打开那个旧地址就再也回不到正确的地方了。
+
+### 195.4 顺手补上的两个线程问题
+
+- **嗅探放在连接线程里**，不在 accept 线程。在 accept 线程读首字节，一个连上不发数据的
+  客户端就把后面所有浏览器挡在门外。
+- **`clients` 里存的是 accept 那个原始 socket，而 `serve()` 拿到的是 TLS 包装对象** ——
+  以前 `serve` 的 `finally` 里 `clients.remove(sock)` 对 TLS 连接**永远摘不掉**，
+  列表只增不减（`clientCount()` 会虚高，UI 上就是「浏览器连接 3 个」但其实一个都没在）。
+  现在摘除统一由 `openConnection` 的 `finally` 对 `raw` 做。
+- 握手与嗅探都带超时（嗅探 3 秒、握手 5 秒），握完立刻把 `soTimeout` 清回 0 ——
+  WebSocket 是长连接，空闲时不该被判超时。
+
+### 195.5 端口 5678
+
+`DEFAULT_PORT = 8099 → 5678`。仍然避开 CarLife 自己那七个口
+（7240/8240/9240/9241/9242/9340/9440）。端口只影响浏览器地址栏里那一串：
+页面、WSS、握手协议都不认端口号。
+
+### 195.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 53 kt → **146 classes**（删 FramePump 后 -1 个文件） |
+| `build-test.sh` | **505 / 0** |
+| 页面桩（九种场景） | 36 / 36 / 39 / 38 / 36 / 36 / 15 / 15 / 36，全 0 失败 |
+| `.tmp/avcc_test.js` | **12 / 0**（原 `mse_test.js` 26 项：fMP4 那 14 项随代码一起删） |
+| APK | 1.44 MB（V216） |
+
+页面桩新增的两条反向断言（就是「证明删干净了」）：
+
+- `不再有 MSE 退路（一次 append 都不该发生）` —— 桩里保留了 `MediaSource` 全局，
+  页面如果还在偷偷建它，`mseAppends` 会涨，测试立刻失败。
+- 没有 `VideoDecoder` 时 `/dec=none/` + 画面提示含 `WebCodecs`，
+  而不是像以前那样 `/dec=mse/` 装出画面。
+
+### 195.7 真机要看的三件事
+
+1. `https://<ip>:5678` 正常出画（`P dec=wc`）。
+2. `http://<ip>:5678` 跳到 https；日志里出现 `Plain HTTP on 5678 redirected to …`。
+   没有这行、而是出现 `This Android has no TLS-over-consumed-socket API` —— 那台设备
+   是 Android 12，307 这条能力不存在（https 本身不受影响）。
+3. 拔掉浏览器标签页之后，首页「浏览器连接」那个数要回到实际值（195.4 那条泄漏）。
