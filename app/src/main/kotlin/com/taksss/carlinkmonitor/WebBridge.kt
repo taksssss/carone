@@ -4,6 +4,7 @@ import java.io.BufferedOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.PushbackInputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -98,6 +99,13 @@ class WebBridge(
 
     private var server: ServerSocket? = null
 
+    /** 内部那个只绑回环的 TLS 监听。 */
+    private var innerServer: ServerSocket? = null
+
+    /** 内部 TLS 监听的实际端口（每次启动随机）。 */
+    @Volatile
+    private var tlsPort = 0
+
     /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
     @Volatile
     private var secureReady = false
@@ -162,6 +170,8 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
+        closeQuietly(innerServer)
+        innerServer = null
         secureReady = false
         synchronized(gopLock) {
             // 缓存属于**这一次连接**：留到下次启动再回放，就是拿旧 SPS 的帧
@@ -355,41 +365,67 @@ class WebBridge(
     // ------------------------------------------------------------------ accept
 
     /**
-     * 唯一的监听（TLS，默认 [DEFAULT_PORT]）。
+     * 对外只有一条监听（默认 [DEFAULT_PORT]），但它同时服务两种开头：
+     * TLS 的 ClientHello，以及浏览器把 `http://` 打过来时那串明文的 `GET / HTTP/1.1`。
      *
-     * 这一条口子**同时服务两种开头**：TLS 的 ClientHello，以及浏览器把 `http://`
-     * 打过来时那串明文的 `GET / HTTP/1.1`。前者照常握手，后者回一条 307 让它自己
-     * 跳到 https —— 否则用户看到的只是「连接被重置」，根本猜不到该加个 s。
-     * 判据是首字节（见 [openConnection]）。
+     * ## 为什么不是「自己实现 TLS」
+     *
+     * 试过两条都走不通的路：
+     *
+     * 1. 直接把监听建成 SSLServerSocket —— 它 accept 回来的 socket 已经是 TLS，
+     *    `getInputStream()` 给的是**解密后的明文**，永远分不清客户端用的是哪种协议。
+     * 2. 普通 ServerSocket + `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`
+     *    —— 读过的首字节能还回去，但要 API 33，而且现场（Android 17 / Conscrypt）
+     *    握手直接失败，浏览器只有 `ERR_CONNECTION_RESET`。
+     * 3. 普通 ServerSocket + 自己用 SSLEngine 驱动握手 —— 握手能成，但同一批连接里
+     *    一半报 `protocol error`，页面始终连不上。
+     *
+     * **TLS 这种事不该手写。** 所以现在的分工是：
+     *
+     * ```
+     *   0.0.0.0:5678  普通 ServerSocket  ← 只看首字节，不碰 TLS
+     *      ├─ 0x16 → 原样转给 127.0.0.1:<内部端口>（平台自己的 SSLServerSocket）
+     *      └─ 其它 → 回 307 跳到 https://<同一地址>:5678
+     *   127.0.0.1:<随机的内部端口>  SSLServerSocket  ← 握手、加解密全交给平台
+     * ```
+     *
+     * 转发只是搬字节（一条连接两个方向各一个线程），但它让 https 回到了
+     * V215 那条久经验证的路径上：SSLServerSocket。
      */
     private fun acceptOn(ctx: javax.net.ssl.SSLContext) {
-        var ss: ServerSocket? = null
+        var outer: ServerSocket? = null
         try {
-            // **必须是普通的 ServerSocket，不能是 SSLServerSocket。**
-            //
-            // 第一版用的是 `ctx.serverSocketFactory.createServerSocket()`，那样 accept()
-            // 回来的 socket 已经是 TLS 了 —— 它的 getInputStream() 给的是**解密后的明文**。
-            // 于是嗅探读到的是 "GET ..." 的第一个字节而不是 0x16，https 请求被当成明文
-            // 又回一条 307（浏览器：ERR_TOO_MANY_REDIRECTS）；而真正的 http 连接在
-            // SSLServerSocket 上握手失败，直接断掉（ERR_EMPTY_RESPONSE）。
-            ss = ServerSocket()
-            ss.reuseAddress = true
-            ss.bind(InetSocketAddress("0.0.0.0", port))
-            server = ss
+            // ① 内部：平台自己的 TLS 监听，只绑回环，外面连不到
+            val inner = ctx.serverSocketFactory.createServerSocket(
+                0, 50, InetAddress.getByName("127.0.0.1")
+            )
+            innerServer = inner
+            tlsPort = inner.localPort
+            val it = Thread({ acceptTls(inner) }, "carlinkmonitor-web-tls")
+            it.isDaemon = true
+            it.start()
+
+            // ② 外部：普通 ServerSocket，只做分流
+            outer = ServerSocket()
+            outer.reuseAddress = true
+            outer.bind(InetSocketAddress("0.0.0.0", port))
+            server = outer
             secureReady = true
-            AppLog.i("WEB", "Browser mode listening on " + port + " (HTTPS, WebCodecs)")
+            AppLog.i("WEB", "Browser mode listening on " + port
+                    + " (HTTPS terminated on 127.0.0.1:" + tlsPort + ")")
         } catch (t: Throwable) {
             AppLog.w("WEB", "Cannot listen on " + port + ": " + t.javaClass.simpleName
                     + " - browser mode stays off")
             running.set(false)
-            closeQuietly(ss)
+            closeQuietly(outer)
+            closeQuietly(innerServer)
             return
         }
         var n = 0
         while (running.get()) {
             var c: Socket? = null
             try {
-                c = ss.accept()
+                c = outer.accept()
             } catch (t: Throwable) {
                 // 关闭 ServerSocket 会让 accept 抛异常，这是正常的退出路径
                 if (running.get()) {
@@ -402,7 +438,27 @@ class WebBridge(
             synchronized(clients) { clients.add(sock) }
             // **嗅探放到连接线程里**：在 accept 线程读首字节，一个半开连接就能
             // 把后面所有浏览器挡在门外。
-            val t = Thread({ openConnection(sock, ctx) }, "carlinkmonitor-web-cli" + n)
+            val t = Thread({ openConnection(sock) }, "carlinkmonitor-web-cli" + n)
+            t.isDaemon = true
+            t.start()
+        }
+        closeQuietly(outer)
+    }
+
+    /** 内部 TLS 监听的 accept 循环。这里拿到的 socket 已经是解密后的流。 */
+    private fun acceptTls(ss: ServerSocket) {
+        while (running.get()) {
+            var c: Socket? = null
+            try {
+                c = ss.accept()
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    AppLog.w("WEB", "TLS accept failed: " + t.javaClass.simpleName)
+                }
+                break
+            }
+            val sock = c ?: continue
+            val t = Thread({ serve(sock) }, "carlinkmonitor-web-page")
             t.isDaemon = true
             t.start()
         }
@@ -410,19 +466,12 @@ class WebBridge(
     }
 
     /**
-     * 一条新连接：先看首字节确定它是 TLS 还是明文 HTTP，再决定握手还是给 307。
+     * 一条新连接：看首字节决定「转发给内部 TLS」还是「回 307」。
      *
-     * 同一个端口既能被 `https://` 打开、也能被 `http://` 打开，靠的就是这个字节 ——
-     * TLS 的 ClientHello 一定以 `0x16`（handshake）开头，HTTP 请求行一定是可打印字符。
-     *
-     * TLS 那一侧走 [TlsPipe]（SSLEngine 手工包装），不用
-     * `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`：那个重载要 API 33，
-     * 而现场（OnePlus / Android 17 + Conscrypt）实测握手直接失败，浏览器只看到
-     * `ERR_CONNECTION_RESET`。SSLEngine 的输入缓冲在我们手里，首字节想怎么回灌就
-     * 怎么回灌，也不挑系统版本。
+     * 转发而不是自己解密，是为了让 TLS 落在平台实现上（见 [acceptOn] 的说明）。
+     * 首字节已经在嗅探时读掉了，所以先把它写给内部连接，之后两个方向都是纯字节搬运。
      */
-    private fun openConnection(raw: Socket, ctx: javax.net.ssl.SSLContext) {
-        var pipe: TlsPipe? = null
+    private fun openConnection(raw: Socket) {
         try {
             raw.tcpNoDelay = true
             val pin = PushbackInputStream(raw.getInputStream(), 1)
@@ -437,25 +486,72 @@ class WebBridge(
                 redirectToHttps(raw, pin)
                 return
             }
-            // 这个字节已经交给 TlsPipe，**不能再 unread**（否则 TLS 会看到两个 0x16）
-            raw.soTimeout = HANDSHAKE_TIMEOUT_MS
-            val p = TlsPipe(raw, b0, ctx)
-            pipe = p
-            p.handshake()
             raw.soTimeout = 0
-            AppLog.i("WEB", "TLS handshake done with " + hostOf(raw))
-            serve(raw, p.input, BufferedOutputStream(p.output, 16 * 1024))
+            forwardTls(pin, raw, b0.toByte())
         } catch (t: Throwable) {
-            // 半截握手、对端关页面、切 WiFi、嗅探超时都会走到这里。**但必须记下来** ——
-            // 上一版把这里写成 `val ignored = t`，现场只有一句 ERR_CONNECTION_RESET，
-            // 到底是握手失败还是别的原因，日志里一个字都没有。
+            // 半截握手、对端关页面、切 WiFi、嗅探超时都会走到这里。**必须记下来** ——
+            // 曾经写成 `val ignored = t`，现场只有一句 ERR_CONNECTION_RESET，什么都查不到。
             AppLog.w("WEB", "Connection setup failed: " + t.javaClass.simpleName
                     + (t.message?.let { ": " + it } ?: ""))
         } finally {
-            pipe?.close()
-            // **从 clients 里摘的是 raw**：accept 时存进去的就是它。
             synchronized(clients) { clients.remove(raw) }
             closeQuietly(raw)
+        }
+    }
+
+    /**
+     * 把一条已经开头的 TLS 连接转给内部的 SSLServerSocket。
+     *
+     * 两个方向各一个线程；任一侧 EOF / 出错就把两端一起关掉，另一个线程的
+     * `read` 会立刻抛异常退出，不会留下悬挂线程。
+     */
+    private fun forwardTls(clientIn: InputStream, client: Socket, firstByte: Byte) {
+        val inner = Socket()
+        try {
+            inner.tcpNoDelay = true
+            inner.connect(InetSocketAddress("127.0.0.1", tlsPort), CONNECT_TIMEOUT_MS)
+            inner.tcpNoDelay = true
+            inner.getOutputStream().write(firstByte.toInt() and 0xff)
+            inner.getOutputStream().flush()
+            val up = Thread(
+                { relay(clientIn, inner.getOutputStream(), inner, client) },
+                "carlinkmonitor-web-up"
+            )
+            val down = Thread(
+                { relay(inner.getInputStream(), client.getOutputStream(), inner, client) },
+                "carlinkmonitor-web-down"
+            )
+            up.isDaemon = true
+            down.isDaemon = true
+            up.start()
+            down.start()
+            up.join()
+            down.join()
+        } catch (t: Throwable) {
+            closeQuietly(inner)
+            throw t
+        }
+    }
+
+    private fun relay(src: InputStream, dst: OutputStream, inner: Socket, client: Socket) {
+        val buf = ByteArray(32 * 1024)
+        try {
+            while (true) {
+                val n = src.read(buf)
+                if (n < 0) {
+                    break
+                }
+                if (n > 0) {
+                    dst.write(buf, 0, n)
+                    dst.flush()
+                }
+            }
+        } catch (t: Throwable) {
+            // 任何一侧关闭都会让 read/write 抛异常，这就是退出条件
+            val ignored = t
+        } finally {
+            closeQuietly(inner)
+            closeQuietly(client)
         }
     }
 
@@ -506,9 +602,12 @@ class WebBridge(
 
     // --------------------------------------------------------------- 每个连接
 
-    private fun serve(sock: Socket, input: InputStream, out: OutputStream) {
+    private fun serve(sock: Socket) {
         var ws: Ws? = null
         try {
+            sock.tcpNoDelay = true
+            val input = sock.getInputStream()
+            val out = BufferedOutputStream(sock.getOutputStream(), 16 * 1024)
             val head = readHead(input) ?: return
             val path = targetOf(head)
             val query = queryOf(path)
@@ -545,8 +644,8 @@ class WebBridge(
                     AppLog.i("WEB", "The browser that was playing disconnected")
                 }
             }
-            // 关闭与 clients 摘除都由 openConnection 负责：它持有 accept 时那个原始
-            // socket，也持有 TLS 管道（要发 close_notify）
+            // clients 列表只记外部（分流层）的连接，见 openConnection
+            closeQuietly(sock)
         }
     }
 
@@ -1267,8 +1366,8 @@ class WebBridge(
          */
         private const val SNIFF_TIMEOUT_MS = 3000
 
-        /** TLS 握手的上限。车机浏览器到本机是局域网，5 秒还没握完就是不会成了。 */
-        private const val HANDSHAKE_TIMEOUT_MS = 5000
+        /** 连内部 TLS 监听的上限。就在本机回环上，连不上说明自己出问题了。 */
+        private const val CONNECT_TIMEOUT_MS = 3000
 
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

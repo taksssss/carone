@@ -18875,3 +18875,79 @@ V218 的两处修正（普通 ServerSocket + 只在 client mode 时才设服务�
 
 顺便把 `catch` 里的静默改成 `AppLog.w`，并给握手成功加一行
 `TLS handshake done with <ip>` —— 以后这条链路上任何一步断了，日志里都看得见。
+
+### 195.10 定稿：TLS 交回平台，外面只加一层字节分流
+
+195.9 的 SSLEngine 在真机上握不了手 —— 一批连接成功、另一批报
+`SSLHandshakeException: protocol error`，页面始终连不上。**手写 TLS 这条路到此为止。**
+
+三种尝试的对比：
+
+| 做法 | https | http→307 |
+|---|---|---|
+| SSLServerSocket 直接监听 | ✅ V215 一直正常 | ❌ 握手失败，拿不到明文 |
+| 普通 ServerSocket + `createSocket(consumed)` | ❌ Conscrypt 握手失败 | ✅ |
+| 普通 ServerSocket + 自己驱动 SSLEngine | ❌ 一半 `protocol error` | ✅ |
+| **普通 ServerSocket + 回环转发**（现在） | ✅ 平台实现 | ✅ |
+
+结构：
+
+```
+0.0.0.0:5678   普通 ServerSocket   — 只读一个字节做判断，不碰 TLS
+   ├─ 0x16 → 把这个字节写给 127.0.0.1:<随机端口>，然后两个方向纯搬字节
+   └─ 其它 → 回 307 跳到 https://<同地址>:5678
+127.0.0.1:<随机端口>   SSLServerSocket（平台实现，就是 V215 那条路）
+```
+
+代价是每条浏览器连接多两个转发线程和一跳回环（同一对 socket 之间的 `read`/`write`，
+微秒级）。换来的是 https 回到久经验证的路径上 —— **TLS 不该自己写**。
+
+实现细节：
+
+- 内部 TLS 监听 `createServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))` ——
+  **只绑回环**，端口每次启动随机，外面连不到它。
+- 转发时先把嗅探读掉的那一字节写给内部连接，之后每帧就是 `read` → `write`。
+- 任一方向 EOF / 抛异常就把**两个 socket 一起关**，另一个方向的 `read` 立刻退出 ——
+  否则会留下一条永远阻塞的线程。
+- `clients` 列表只记外部连接（`openConnection` 增删），内部 socket 归 `serve` 管。
+
+验证（`.tmp/tlstest/RelayBridge.java`，同一套逻辑的 JDK 版）：`http → 307`、
+`https → 200` 且 300000 字节内容完好，连打两次都正常。
+
+### 195.10 定稿：TLS 交回平台，外面只加一层字节分流
+
+195.9 的 SSLEngine 在真机上握不了手 —— 一批连接成功、另一批报
+`SSLHandshakeException: protocol error`，页面始终连不上。**手写 TLS 这条路到此为止。**
+
+三种尝试的对比：
+
+| 做法 | https | http→307 |
+|---|---|---|
+| SSLServerSocket 直接监听 | ✅ V215 一直正常 | ❌ 握手失败，拿不到明文 |
+| 普通 ServerSocket + `createSocket(consumed)` | ❌ Conscrypt 握手失败 | ✅ |
+| 普通 ServerSocket + 自己驱动 SSLEngine | ❌ 一半 `protocol error` | ✅ |
+| **普通 ServerSocket + 回环转发**（现在） | ✅ 平台实现 | ✅ |
+
+结构：
+
+```
+0.0.0.0:5678   普通 ServerSocket   — 只读一个字节做判断，不碰 TLS
+   ├─ 0x16 → 把这个字节写给 127.0.0.1:<随机端口>，然后两个方向纯搬字节
+   └─ 其它 → 回 307 跳到 https://<同地址>:5678
+127.0.0.1:<随机端口>   SSLServerSocket（平台实现，就是 V215 那条路）
+```
+
+代价是每条浏览器连接多两个转发线程和一跳回环（同一对 socket 之间的 `read`/`write`，
+微秒级）。换来的是 https 回到久经验证的路径上 —— **TLS 不该自己写**。
+
+实现细节：
+
+- 内部 TLS 监听 `createServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))` ——
+  **只绑回环**，端口每次启动随机，外面连不到它。
+- 转发时先把嗅探读掉的那一字节写给内部连接，之后每帧就是 `read` → `write`。
+- 任一方向 EOF / 抛异常就把**两个 socket 一起关**，另一个方向的 `read` 立刻退出 ——
+  否则会留下一条永远阻塞的线程。
+- `clients` 列表只记外部连接（`openConnection` 增删），内部 socket 归 `serve` 管。
+
+验证（`.tmp/tlstest/RelayBridge.java`，同一套逻辑的 JDK 版）：`http → 307`、
+`https → 200` 且 300000 字节内容完好，连打两次都正常。
