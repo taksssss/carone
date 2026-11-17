@@ -2564,7 +2564,15 @@ class CarlifePlusLink {
          * 读方向已经 EOF，然后关掉自己。太短（<100ms）会看到 EOF 不足 7 条，
          * 太长（>1s）就是让「重连」按钮明显卡一下。
          */
-        private const val BYE_GRACE_MS = 300L
+        /**
+         * 半关之后等对端 FIN 的收尾窗口。
+         *
+         * **200ms 而不是 300**：现场（OnePlus + Car+）这条链路对半关**从来不回 FIN**
+         * （日志里永远是 `peer EOF 0/7`），300ms 是纯等 —— 每次改分辨率重连都要多付
+         * 100ms，而它之后必然要 kill 掉 Car+ 的后台进程重来。
+         * 真会优雅收尾的版本，200ms 也够它把最后几个字节和 FIN 送完。
+         */
+        private const val BYE_GRACE_MS = 200L
 
         /** 队列上限。本地回环根本用不到这么大，纯粹是防「对端突然不读」时把内存吃光。 */
         private const val MAX_QUEUE = 240

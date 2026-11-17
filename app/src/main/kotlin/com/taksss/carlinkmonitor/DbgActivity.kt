@@ -208,7 +208,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      *
      * 一旦某个采样冲过 30 帧，两个都清零 —— 那说明这条流本来就能跑 60 帧档，
      * 起步那几拍的低帧不算证据。攒满 [FpsHint.QUICK_SAMPLES] 个就直接下结论，
-     * 不再等那 20 秒（见 [FpsHint.quickVerdict]）。
+     * 不再等那 20 秒（见 [FpsHint.quickVerdict]）—— **212 起这条捷径停用了**：
+     * 误判太多，现在只认「看满 20 秒 + 峰值始终没超过 30」。这两个计数仍然在算，只给日志。
      */
     private var fpsLowStreak = 0
     private var fpsLowActive = 0
@@ -301,6 +302,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 那时真实值本来就会变。
      */
     private var sizePendingUntil = 0L
+
+    /**
+     * 这台设备**吃不吃「补发 0x18007」**。
+     *
+     * 现场（OnePlus + Car+）实测：补发之后对端根本不重建编码器，流一直是老尺寸，
+     * 于是每次改分辨率都要白等一整段判据才重连。记住这件事之后，第二次起直接重连，
+     * 不再等 —— 反正结果一样，少等那两三秒。
+     */
+    private var peerIgnoresResend = false
 
     /** 地址列表是否展开（默认只显示第一个，点一下看全部）。 */
     private var browserUrlExpanded = false
@@ -660,6 +670,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     videoW = w
                     videoH = h
                     videoKnown = true
+                    // 改档后新尺寸到了：**当场认定成功**，不用等那 2.5 秒判据。
+                    // 也顺手把「对端不吃补发」的结论翻回来 —— 它是真吃了。
+                    if (sizePendingUntil > 0) {
+                        AppLog.i(TAG, "Encoder size switch took: " + w + "x" + h
+                                + " (new SPS, no reconnect)")
+                        sizePendingUntil = 0
+                        peerIgnoresResend = false
+                    }
                     // 记下这一轮的真实大小：断开后首页还要靠它显示「上次 1920×1080」
                     prefs?.setLastCast(w, h)
                     ui.post {
@@ -3648,9 +3666,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * ```
      *   一帧没上屏        → 等（换分辨率重连要先等新的 IDR，现场 4 秒左右）
      *   第一帧后          → 先跳 [FPS_WARMUP_MS]（解码器从起来到满帧那一段本来就低）
-     *   连续低 ×5 且动过  → [FpsHint.quickVerdict] 直接出结论（约 7 秒）
-     *   否则兜底          → 观测不满 20 秒 / 没动够 10 秒：[FpsHint.SKIP_EARLY] /
-     *                       [FpsHint.SKIP_STILL]：继续等，**不置** saidFpsWarn
+     *   一律等满 20 秒     → 观测不满 [FpsHint.OBSERVE_MIN_MS] / 没动够 10 秒：
+     *                       [FpsHint.SKIP_EARLY] / [FpsHint.SKIP_STILL]：继续等，
+     *                       **不置** saidFpsWarn（212 起不再有「连续低 5 秒」的快判）
      *   峰值超过 30 帧    → 60 帧档跑得动，不提示
      *   动过、峰值 ≤ 30、协商 60  → [FpsHint.ADVISE_30]：这台设备撑不住 60，建议调回 30
      *   动过、峰值 ≤ 30、协商 30  → [FpsHint.WARN]：档位本来就低，建议往上调
@@ -3730,12 +3748,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val f = link?.videoFormat()?.getOrNull(2) ?: 0
         // 观测时长从**预热结束**起算（fpsWarmUntil 在下面第一帧时置好，此时必然已过）。
         val observedMs = now - fpsWarmUntil
-        // 先问快判：连续低 + 动过就直接出结论；它说「还早 / 动得不够」再退回老路径
-        // （老路径用 20 秒 + 10 个动画面兜住「动一秒停一秒」那种攒不出连续窗口的情形）。
-        val quick = FpsHint.quickVerdict(f, fpsLowStreak, fpsLowActive)
-        val fastPath = quick == FpsHint.WARN || quick == FpsHint.ADVISE_30
-        val verdict = if (fastPath) quick
-        else FpsHint.decision(f, fpsPeak, fpsActiveSamples, observedMs)
+        // **只认「看满 20 秒 + 峰值始终没超过 30」**（212）。
+        //
+        // 138 章加过一条「连续低 5 秒就快判」的捷径（约 7 秒出声），误判太多：
+        // 换分辨率重连后等 IDR 那几拍、车联首页刚起来那几秒、或者用户正好停在
+        // 静止画面上，都能凑出 5 个「连续低」的样本 —— 明明不卡却弹一句劝改设置。
+        // 用户的原话是「太容易误判，20 秒还是没超过才提示」。
+        //
+        // decision() 已经包含两条闸门：[OBSERVE_MIN_MS]（20 秒）与「峰值 > 30 就不提」，
+        // 所以这里不再插快判。fpsLowStreak / fpsLowActive 仍然在算，只留给日志看。
+        val verdict = FpsHint.decision(f, fpsPeak, fpsActiveSamples, observedMs)
         // 时间没看够 / 画面还没怎么动过：**都不是结论**，继续攒，不能置 saidFpsWarn。
         if (FpsHint.isPending(verdict)) {
             if (now >= fpsObserveEnd) {
@@ -3776,14 +3798,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         //   WARN       档位本来就低 → 往上调
         //   ADVISE_30  已经调到 60 但跑不动 → 调回 30，这台设备撑不住 60
         val downgrade = verdict == FpsHint.ADVISE_30
-        // 日志里标明这一条是快判出来的还是等满 20 秒兜底出来的 —— 下次有人问「为什么弹得
-        // 这么早」，这一行就是答案。
-        val pathNote = if (fastPath) {
-            "quick scan: " + fpsLowStreak + " samples in a row below 60 fps, " + fpsLowActive +
-                    " of them moving"
-        } else {
-            "full window: observed " + (observedMs / 1000) + "s"
-        }
+        // 日志里写清这一条是「看满多长时间、连续低了几下」出来的 —— 下次有人问
+        // 「为什么弹这一条」，这一行就是答案。
+        val pathNote = "full window: observed " + (observedMs / 1000) + "s, "
+            .plus(fpsLowStreak.toString() + " low samples in a row ("
+                    + fpsLowActive + " of them moving)")
         if (downgrade) {
             AppLog.i(TAG, "Frame-rate hint: negotiated " + f + " fps but the measured peak is only "
                     + fpsPeak + " fps over " + fpsActiveSamples + " active samples (" + pathNote
@@ -3954,7 +3973,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun updateHomeRes() {
         val h = home ?: return
-        h.setResTitle(if (prefs?.browserMode() == true) "浏览器画面" else "投屏画面")
+        h.setResTitle(if (prefs?.browserMode() == true) "投屏画面" else "本地投屏")
         h.setResolutions(castResText())
     }
 
@@ -4418,8 +4437,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
     private fun pickOutputMode(anchor: View) {
-        // 选项只留名字：括号里那两句解释在正常态根本用不上，反而把下拉框撑得很宽
-        val items = arrayOf("投屏画面", "浏览器")
+        // 选项只留名字：括号里那两句解释在正常态根本用不上，反而把下拉框撑得很宽。
+        // 「投屏画面」现在指的是**在车机浏览器里看的那个**（用户定的叫法），
+        // 本机显示的那个叫「本地投屏」。
+        val items = arrayOf("本地投屏", "投屏画面")
         val cur = if (prefs?.browserMode() == true) 1 else 0
         Ui.dropdown(this, anchor, items, cur) { idx ->
             val browser = idx == 1
@@ -4432,7 +4453,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             prefs?.setBrowserMode(browser)
             AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (compressed frames over WSS)"
                                                else "cast screen"))
-            home?.setOutput(if (browser) "浏览器" else "投屏画面")
+            home?.setOutput(if (browser) "投屏画面" else "本地投屏")
             syncBrowserMode()
             // **换了输出方式就重连一次。**
             //
@@ -4458,10 +4479,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
     private fun syncBrowserMode() {
-        // 换输出方式是「换一套设置重新谈」，不是「改了档等它生效」——
-        // 把改档那个窗口清掉，否则切过去之后的几秒里这一行会显示旧模式的
-        // 目标值，看着莫名其妙。
-        sizePendingUntil = 0
+        // **切过去的那一刻就先按新模式显示目标尺寸**：本地投屏和浏览器报的根本不是
+        // 同一个数（前者是手机屏、后者是车机浏览器全屏），等新流上来才改这一行的话，
+        // 用户看到的是上一个模式留下的实测值，得等连上才「对」。
+        // 这里重开一个窗口（而不是清掉）—— 窗口里 castResText 走 plannedCastSize()，
+        // 那边按 `sizeModePref()` 取当前模式那一套，所以显示的必然是**新**模式的数字；
+        // 真值到了（onVideoSize）会自动修正，不用谁去关窗口。
+        sizePendingUntil = System.currentTimeMillis() + 15000
         val want = prefs?.browserMode() == true
         if (!want) {
             // 视口尺寸只属于浏览器模式：退出时清掉，免得状态卡上还留着上一次的比例
@@ -5436,6 +5460,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             hint(note)
             return
         }
+        // 上次已经证明它对补发没反应：直接重连，别再白等一轮判据。
+        if (peerIgnoresResend) {
+            AppLog.i(TAG, "Size switch: this peer ignored the resend before, reconnecting directly")
+            hint(note + "，正在重新连接…")
+            reconnect()
+            return
+        }
         val gen = ++sizeApplyGen
         if (!lk.resendEncoderSize()) {
             // 发不出去（会话已经断了）：这一行退回真实情况，别挂着目标值
@@ -5462,10 +5493,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 return@postDelayed
             }
             AppLog.w(TAG, "The peer ignored the new size " + target[0] + "x" + target[1]
-                    + " (stream still " + now[0] + "x" + now[1] + "), falling back to a reconnect")
+                    + " (stream still " + now[0] + "x" + now[1] + "), falling back to a reconnect"
+                    + " - future size changes will reconnect directly")
+            peerIgnoresResend = true
             sizePendingUntil = 0
             reconnect()
-        }, 5000)
+        }, 2500)
     }
 
     private fun pickResolution(anchor: View) {
@@ -6458,13 +6491,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 if (listen) {
                     // 对端模式：没有 Car+ 可拉，也就不用等它重新 bind
                     AppLog.i(TAG, "Peer mode: Car+ is not launched, looking for the peer "
-                            + "again in about 1.5s")
+                            + "again in about 0.9s")
                 } else {
                     // 先让 Car+ 重新建链：它的七条 listener 只有自己会 bind
                     goCarPlus()
-                    AppLog.i(TAG, "Car+ launched, connecting again in about 1.5s")
+                    AppLog.i(TAG, "Car+ launched, connecting again in about 0.9s")
                 }
-                ui.postDelayed({ restartSession() }, 1500)
+                // **0.9 秒而不是 1.5**：Car+ 从被拉起到 bind 好七条 listener 实测 0.4~0.9 秒
+                // （`Launched com.oplus.ocar.CarlifeActivity` 之后 0.5 秒左右就有端口），
+                // 1.5 秒里有一半是在干等。真没起来也不怕：connect 自带轮次重试，
+                // 下一轮会再试一次，代价只是日志里多一行 round 2。
+                ui.postDelayed({ restartSession() }, 900)
             }
         }, "carlinkmonitor-reconnect")
         t.isDaemon = true
