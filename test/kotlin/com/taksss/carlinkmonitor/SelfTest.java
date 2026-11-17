@@ -601,17 +601,21 @@ public final class SelfTest {
         check("屏幕还不知道时报对端档位，尺寸仍是 1600x720",
                 e[0] == 1600 && e[1] == 720);
 
-        // 方向不一致时**仍然**跟对端：Car+ 在手动档位下不采纳我们的
-        // 请求，不弹框确认它一帧都不发 —— 「跟着它走」必须压过「所选屏幕方向」，
-        // 否则竖屏档 + 横向手动档位就变成死锁。换方向时由 pickOrientation 调
-        // relearnSize() 重新试探，那一步才是按方向谈。
+        // **方向相反的对端档位不再采纳**（186 章之后）。
+        //
+        // 现场：车联把 1920x880（横）夹成 926x1920（竖），我们学到之后把它当成
+        // 「对端手动档位」一直跟随 —— 用户看到的是「明明没改过分辨率，画面自己
+        // 跳去跟随车机」。那种档位多半是对端按自己的朝向夹出来的，不是手动设置，
+        // 丢掉它、按用户选的档位谈。
         CarlifePlusLink rotated = new CarlifePlusLink();
         rotated.setCarScreen(2772, 1272);
         rotated.setPeerProfile(1080, 1920);          // 记的是竖的档位，现在设置是横屏
         rotated.setCarScreen(2772, 1272);
         e = rotated.encodeSize();
-        check("对端档位优先于方向档（不跟它谈就是黑屏 + 点不动的确认框）",
-                e[0] == 1080 && e[1] == 1920);
+        check("方向相反的对端档位不采纳（否则横屏设置会被竖档顶掉）",
+                e[0] == 1920 && e[1] == 880);
+        e = rotated.peerProfile();
+        check("方向相反的档位被丢掉，下拉框回到缩放", e[0] == 0 && e[1] == 0);
 
         rotated.relearnSize();                       // 换方向时走的就是这一步
         e = rotated.encodeSize();
@@ -652,6 +656,32 @@ public final class SelfTest {
                 e[0] == 1920 && e[1] == 1080);
         e = ro.encodeSize();
         check("选回之后 0x18007 报的也是 1920x1080", e[0] == 1920 && e[1] == 1080);
+
+        // 学到 ≠ 跟随：对端报上来的尺寸只记下来（给下拉框看），不接管用户的档位。
+        CarlifePlusLink learn = new CarlifePlusLink();
+        learn.setCarScreen(2772, 1272);
+        learn.notePeerSize(1600, 720);               // 同方向，但与我们请求的 1920x880 不同
+        e = learn.peerProfile();
+        check("学到对端档位不会自动接管（用户选的还是缩放）", e[0] == 0 && e[1] == 0);
+        e = learn.encodeSize();
+        check("不跟随时仍按缩放报 1920x880", e[0] == 1920 && e[1] == 880);
+
+        learn.setPeerProfile(1600, 720);             // 用户显式选「随车联设置」
+        learn.notePeerSize(1280, 720);               // 对端又换了一档
+        e = learn.peerProfile();
+        check("已在跟随时，学到的新尺寸会跟上", e[0] == 1280 && e[1] == 720);
+
+        learn.notePeerSize(1280, 720);               // 同一对再来一次
+        e = learn.peerProfile();
+        check("重复学到同一对不会清掉跟随", e[0] == 1280 && e[1] == 720);
+
+        CarlifePlusLink port = new CarlifePlusLink();
+        port.setCarScreen(2772, 1272);
+        port.notePeerSize(926, 1920);                // 现场那一对：竖向
+        e = port.peerProfile();
+        check("竖向的对端尺寸只记下来、不接管", e[0] == 0 && e[1] == 0);
+        e = port.encodeSize();
+        check("竖向尺寸学到来之后，仍按横屏缩放 1920x880 报", e[0] == 1920 && e[1] == 880);
     }
 
     // ------------------------------------------------------------ 帧率提示判据

@@ -81,6 +81,16 @@ class CarlifePlusLink {
          */
         fun onPeerProfile(w: Int, h: Int) {
         }
+
+        /**
+         * 只是**记下**对端会按多大编（`w × h`），不改变「是否跟随」。
+         *
+         * 和 [onPeerProfile] 的区别就一条：这里不该把用户选的缩放/屏幕顶掉 ——
+         * 学到尺寸只为了让下拉框里的「随车联设置（W×H）」显示得出来。
+         */
+        fun onPeerSize(w: Int, h: Int) {
+        }
+
     }
 
     /** 连上之后我们做什么。 */
@@ -364,6 +374,11 @@ class CarlifePlusLink {
     @Volatile
     private var peerOwnFormat: IntArray? = null
 
+    /** 上一次「只记下来、不跟随」的那一对尺寸（去重日志与回调，别每帧刷）。 */
+    private var peerSeenW = 0
+    private var peerSeenH = 0
+
+
     /**
      * VIDEO 通道的加密状态：0 = 还没判定，1 = 已确认加密，2 = 已确认明文。
      *
@@ -448,7 +463,25 @@ class CarlifePlusLink {
         screenSize = intArrayOf(w, h)
         val want = requestedSize()
         val cap = capLongEdge()
-        val own = peerOwnFormat
+        val remembered = peerOwnFormat
+        // **方向相反的档位直接不认**：现场 `926×1920`（竖）把「横屏 + 缩放」的设置整个顶掉，
+        // 用户看到的是"分辨率自己跳去跟随车机"。那种档位多半是对端按自己的朝向夹出来的，
+        // 不是用户手动设的。丢掉它，按用户选的档位谈。
+        val contradictory = remembered != null && w > 0 && h > 0 &&
+                (EncodeSize.isLandscape(remembered[0], remembered[1]) !=
+                        EncodeSize.isLandscape(w, h))
+        if (contradictory) {
+            peerOwnFormat = null
+            AppLog.w("CMD", "Dropping the remembered peer profile " + remembered!![0] + "x"
+                    + remembered[1] + ": other orientation than the requested "
+                    + want[0] + "x" + want[1] + ", the user's size mode wins")
+            try {
+                listener?.onPeerProfile(0, 0)
+            } catch (t: Throwable) {
+                AppLog.w("CMD", "onPeerProfile(clear) callback threw (ignored)")
+            }
+        }
+        val own = if (contradictory) null else remembered
         val size = if (own != null) intArrayOf(own[0], own[1]) else want
         val before = encodeSize
         encodeSize = size
@@ -522,16 +555,14 @@ class CarlifePlusLink {
         // 基准是「我们实际请求的那一对」而不是屏幕原生尺寸：缩放档下两者不同，
         // 拿屏幕当基准会把「对端听话地照缩放值编」误判成「对端有自己的档位」。
         val want = requestedSize()
+        val own = peerOwnFormat
         if (w == want[0] && h == want[1]) {
             // 对端照我们的请求编 → 它是「默认档位」，别留旧记忆
-            if (peerOwnFormat != null) {
+            if (own != null) {
                 AppLog.i("CMD", "Peer now encodes our requested " + w + "x" + h
                         + ": dropping the remembered peer profile "
                         + "(and the saved copy, otherwise the next cold start asks for it again)")
                 peerOwnFormat = null
-                // 持久化的那一份也要清。「开始连接」不会重新试探，
-                // 只清内存的话，下次开进程又把旧档位装回来，而 Car+ 在默认档位下
-                // 对任何请求都点头 —— 于是永远停在那个人工档位上，看起来像「没恢复自适应」。
                 try {
                     listener?.onPeerProfile(0, 0)
                 } catch (t: Throwable) {
@@ -540,18 +571,53 @@ class CarlifePlusLink {
             }
             return
         }
-        val own = peerOwnFormat
-        if (own != null && own[0] == w && own[1] == h) {
+        // **方向相反的档位不当成「对端档位」**：现场 `926×1920`（竖）把「横屏 + 缩放」
+        // 整个顶掉，用户看到的是"分辨率自己跳去跟随车机"。那种档位是对端按自己的朝向
+        // 夹出来的，不是手动设置；只记下来，绝不接管。
+        if (want[0] > 0 && want[1] > 0
+                && EncodeSize.isLandscape(w, h) != EncodeSize.isLandscape(want[0], want[1])) {
+            if (peerSeenW != w || peerSeenH != h) {
+                peerSeenW = w
+                peerSeenH = h
+                AppLog.w("CMD", "Peer encodes " + w + "x" + h + " while we asked "
+                        + want[0] + "x" + want[1] + " - other orientation, remembering it for the "
+                        + "menu only (not following it)")
+                try {
+                    listener?.onPeerSize(w, h)
+                } catch (t: Throwable) {
+                    AppLog.w("CMD", "onPeerSize callback threw (ignored)")
+                }
+            }
             return
         }
-        peerOwnFormat = intArrayOf(w, h)
-        AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
-                + want[0] + "x" + want[1] + " - Car+ has its own resolution profile, "
-                + "following it from the next handshake on (no more confirm dialog)")
-        try {
-            listener?.onPeerProfile(w, h)
-        } catch (t: Throwable) {
-            AppLog.w("CMD", "onPeerProfile callback threw (ignored): " + t.javaClass.simpleName)
+        // 已经在跟随：学到新的就更新成新的
+        if (own != null) {
+            if (own[0] == w && own[1] == h) {
+                return
+            }
+            peerOwnFormat = intArrayOf(w, h)
+            AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
+                    + want[0] + "x" + want[1] + " - following the new profile")
+            try {
+                listener?.onPeerProfile(w, h)
+            } catch (t: Throwable) {
+                AppLog.w("CMD", "onPeerProfile callback threw (ignored): " + t.javaClass.simpleName)
+            }
+            return
+        }
+        // **没在跟随就不接管**：用户选的是缩放/屏幕，学到的这一对只记下来（下拉框用），
+        // 下一次握手仍按用户的档位请求。
+        if (peerSeenW != w || peerSeenH != h) {
+            peerSeenW = w
+            peerSeenH = h
+            AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
+                    + want[0] + "x" + want[1] + " - remembering it for the menu, "
+                    + "the user's size mode stays in charge")
+            try {
+                listener?.onPeerSize(w, h)
+            } catch (t: Throwable) {
+                AppLog.w("CMD", "onPeerSize callback threw (ignored)")
+            }
         }
     }
 

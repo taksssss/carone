@@ -263,6 +263,20 @@ internal class Prefs(c: Context) {
      */
     fun peerActive(): Boolean = sp.getBoolean("peerActive", false)
 
+    /**
+     * 只记下「对端会按多大编」，**不动「是否跟随」这一位**。
+     *
+     * 用于 [CarlifePlusLink.notePeerSize] 学到的那一刻：尺寸要记（下拉框里
+     * 「随车联设置（W×H）」得显示得出来），但**不能顺手把用户选的缩放/屏幕顶掉** ——
+     * 现场就是「明明没手动改过分辨率，切换输出方式后莫名跳到跟随车机」。
+     */
+    fun setPeerSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) {
+            return
+        }
+        sp.edit().putInt("peerW", w).putInt("peerH", h).commit()
+    }
+
     /** 只把档位记成「不生效」（用户选了「屏幕分辨率」或「缩放分辨率」）：尺寸本身留着，随时能选回来。 */
     fun setPeerProfile(w: Int, h: Int) {
         if (w > 0 && h > 0) {

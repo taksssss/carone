@@ -2111,6 +2111,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * `w <= 0` 是「忘掉」。两个来源：用户点了「重连」（他在 Car+ 里改了设置），
      * 或者对端这次编出来的正好是我们请求的尺寸（说明它回到了默认档位）。
      */
+    /**
+     * 对端按自己的尺寸编，但我们**没有**在跟随它：只把这一对记下来。
+     *
+     * 用途只有一个 —— 首页「投屏画面 / 浏览器画面」点开时能看到
+     * 「随车联设置（W×H）」是多少。**绝不改「正在跟随」那一位**。
+     */
+    override fun onPeerSize(w: Int, h: Int) {
+        val ww = w
+        val hh = h
+        ui.post {
+            prefs?.setPeerSize(ww, hh)
+            AppLog.i(TAG, "Remembered the peer size " + ww + "x" + hh
+                    + " for the menu (not following it, the size mode stays in charge)")
+            updateHomeRes()
+        }
+    }
+
     override fun onPeerProfile(w: Int, h: Int) {
         val ww = w
         val hh = h
@@ -3846,6 +3863,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return live
         }
         val p = prefs ?: return intArrayOf(0, 0)
+        // **必须 `peerActive`**：`peerW/H` 是「历史值」，学到过就一直留着（好让下拉框
+        // 列得出来）。只看 w/h 的话，早就没在跟随的那一对会冒充「正在跟随」。
+        if (!p.peerActive()) {
+            return intArrayOf(0, 0)
+        }
         val w = p.peerW()
         val h = p.peerH()
         return if (w > 0 && h > 0) intArrayOf(w, h) else intArrayOf(0, 0)
@@ -6637,10 +6659,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             val shrink = 1f - 0.04f * p
             iv.scaleX = shrink
             iv.scaleY = shrink
-            // 起手时不收圆：整屏就是整屏，圆角是"被推走"才长出来的。
-            // 终值取**屏幕自己的圆角**（Display.getRoundedCorner），这样滑到底
-            // 和手机屏幕的四角是同一条弧。
-            backShotRadius = screenCornerRadius() * p
+            // **一开始就是圆角**：和屏幕四角同一条弧，不做"直角渐变"——
+            // 渐变会在起手那几帧明显看出四角在"长出来"，反而假。
+            backShotRadius = screenCornerRadius()
             iv.invalidateOutline()
         }
         backScrim?.alpha = 0.45f * (1f - p)

@@ -208,20 +208,16 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         primary = Ui.primaryButton(c, "开始连接")
         primary.setOnClickListener { a.onPrimary() }
-        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
-        plp.topMargin = Ui.dp(c, 20f)
-        card.addView(primary, plp)
 
-        // 连上之后主按钮变成「进入投屏」，下面再给一排**一样大**的次要动作：
-        // 断开 / 重连 / 退出。浏览器页上原来那四颗按钮已经去掉了，这三件事统一放这儿；
-        // 退出用错误色字（底仍是中性容器色，不跟主按钮抢注意力）。
+        // 连上之后主按钮变成「进入投屏」，它**上面**再给一排等宽的次要动作：
+        // 断开 / 重连 / 退出（浏览器页原来那四颗按钮已经去掉，这三件事统一放这儿）。
         //
-        // 为什么不做成「主按钮 + 右边一颗」：挤在一行时退出只有 76dp、主按钮被压窄，
-        // 四个动作轻重不分。现在主按钮独占一行，三颗次要动作等宽并列，一眼看得出主次。
+        // 顺序按拇指位置排：主按钮是这一页的目标（进入投屏 / 开始连接），放在最下面
+        // 最好按；三颗次要动作降一档放在它上面，误触也不会把会话断掉。
         val row = LinearLayout(c)
         row.orientation = LinearLayout.HORIZONTAL
         val secLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
-        secLp.topMargin = Ui.dp(c, 10f)
+        secLp.topMargin = Ui.dp(c, 18f)
         card.addView(row, secLp)
         idleRow = row
         stopBtn = secondaryAction(c, "断开", false) { a.onDisconnect() }
@@ -237,6 +233,10 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         row.addView(quit, last)
         // 没连上时整排收起（连上的状态由 [setState] 的 action 决定）
         row.visibility = View.GONE
+
+        val plp = LinearLayout.LayoutParams(Ui.MATCH, Ui.dp(c, 54f))
+        plp.topMargin = Ui.dp(c, 10f)
+        card.addView(primary, plp)
 
         val clp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         clp.topMargin = Ui.dp(c, 16f)
