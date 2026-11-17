@@ -18755,3 +18755,41 @@ Prefs          browserMaxWidth / browserFps / browserQuality（只喂帧泵）
    没有这行、而是出现 `This Android has no TLS-over-consumed-socket API` —— 那台设备
    是 Android 12，307 这条能力不存在（https 本身不受影响）。
 3. 拔掉浏览器标签页之后，首页「浏览器连接」那个数要回到实际值（195.4 那条泄漏）。
+
+### 195.8 第一版两个错误都出现，是因为监听器建错了
+
+现场第一版：`https` → `ERR_TOO_MANY_REDIRECTS`，`http` → `ERR_EMPTY_RESPONSE`。
+两个错误看着像两件事，其实是**同一个错**：`ss = ctx.serverSocketFactory.createServerSocket()`
+拿到的是 **SSLServerSocket**。
+
+它 accept() 回来的 socket 已经是 TLS 了，`getInputStream()` 读出来的是**解密后的明文**。
+于是：
+
+- 浏览器用 https 打开 → 我们读到 `GET / HTTP/1.1` 的首字节 `'G'`（0x47），
+  判定「这是明文」→ 回 307 → 浏览器再走 https → 又是 `'G'` → 又是 307 …
+  **ERR_TOO_MANY_REDIRECTS**（Location 指向自己）。
+- 浏览器用 http 打开 → 这条连接落到 SSLServerSocket 上，握手必然失败 →
+  连接被关掉，一个字节都没发出去 → **ERR_EMPTY_RESPONSE**。
+
+修法两处：
+
+```kotlin
+ss = ServerSocket()              // 普通监听，accept 出来的是裸 socket
+ss.bind(InetSocketAddress("0.0.0.0", port))
+...
+tls.useClientMode = false        // createSocket(Socket,…) 包出来的默认是 client mode
+tls.startHandshake()
+```
+
+第二条同样要命：`createSocket(Socket, InputStream, boolean)` / `createSocket(Socket, String, int, boolean)`
+包出来的 socket **默认是 client mode**，不显式设成服务端，我们会先朝浏览器发一个
+ClientHello，握手同样失败。以前用 SSLServerSocket 时这一点被它内部处理掉了，
+所以换成手工包装之后必须自己写。
+
+> **怎么快速认出这一类错**：`ERR_TOO_MANY_REDIRECTS` 说明「跳转目标又给了同样的跳转」，
+> 先怀疑**判断条件恒为真**（这里：读到的永远不是 0x16）；`ERR_EMPTY_RESPONSE`
+> 说明「连接被接受但什么都没回」，先怀疑**在错误的协议层上等数据**（这里：在 TLS socket 上等明文）。
+
+验证手段：`createSocket(Socket, InputStream, boolean)` 的语义（读过 1 字节再 unread 后传进去，
+握手能不能成、那 1 字节会不会丢）用一个 30 行的 JDK 单文件测试确认过 ——
+`consumed-stream WORKS`，握手成功且首字节没丢。所以 `PushbackInputStream` 这条写法本身是对的。

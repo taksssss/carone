@@ -365,7 +365,14 @@ class WebBridge(
     private fun acceptOn(ctx: javax.net.ssl.SSLContext) {
         var ss: ServerSocket? = null
         try {
-            ss = ctx.serverSocketFactory.createServerSocket()
+            // **必须是普通的 ServerSocket，不能是 SSLServerSocket。**
+            //
+            // 第一版用的是 `ctx.serverSocketFactory.createServerSocket()`，那样 accept()
+            // 回来的 socket 已经是 TLS 了 —— 它的 getInputStream() 给的是**解密后的明文**。
+            // 于是嗅探读到的是 "GET ..." 的第一个字节而不是 0x16，https 请求被当成明文
+            // 又回一条 307（浏览器：ERR_TOO_MANY_REDIRECTS）；而真正的 http 连接在
+            // SSLServerSocket 上握手失败，直接断掉（ERR_EMPTY_RESPONSE）。
+            ss = ServerSocket()
             ss.reuseAddress = true
             ss.bind(InetSocketAddress("0.0.0.0", port))
             server = ss
@@ -460,8 +467,13 @@ class WebBridge(
      * 正常空闲时不该被判超时。
      */
     private fun handshake(raw: Socket, s: Socket): Socket {
+        val tls = s as? javax.net.ssl.SSLSocket
+        // **必须显式设成服务端模式**：`createSocket(Socket, …)` 包出来的 socket 默认是
+        // client mode，不设的话我们会先朝浏览器发一个 ClientHello，握手必然失败。
+        // （SSLServerSocket.accept 出来的 socket 本来就是 server mode，所以以前没这问题。）
+        tls?.useClientMode = false
         raw.soTimeout = HANDSHAKE_TIMEOUT_MS
-        (s as? javax.net.ssl.SSLSocket)?.startHandshake()
+        tls?.startHandshake()
         raw.soTimeout = 0
         return s
     }
