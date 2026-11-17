@@ -18793,3 +18793,85 @@ ClientHello，握手同样失败。以前用 SSLServerSocket 时这一点被它�
 验证手段：`createSocket(Socket, InputStream, boolean)` 的语义（读过 1 字节再 unread 后传进去，
 握手能不能成、那 1 字节会不会丢）用一个 30 行的 JDK 单文件测试确认过 ——
 `consumed-stream WORKS`，握手成功且首字节没丢。所以 `PushbackInputStream` 这条写法本身是对的。
+
+### 195.9 最后一步：TLS 用 SSLEngine 自己包
+
+V218 的两处修正（普通 ServerSocket + 只在 client mode 时才设服务端模式）让 307 生效了
+（现场日志：`Plain HTTP on 5678 redirected to https://192.168.5.206:5678/`），但 https
+仍然 `ERR_CONNECTION_RESET` —— 而且我们什么都没记下来，因为异常在
+`catch (t: Throwable) { val ignored = t }` 里被吞了。**这条日志缺失本身就是 bug。**
+
+真正的原因在 `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`：
+
+| 环境 | 行为 |
+|---|---|
+| JDK 22 / SunJSSE | 从 consumed 流继续读，读掉的首字节不丢（30 行单文件测试验证：`consumed-stream WORKS`） |
+| OnePlus / Android 17 / Conscrypt | 同样调用，握手直接失败 → 我们关连接 → 浏览器 `ERR_CONNECTION_RESET` |
+
+与其赌「Conscrypt 到底怎么理解 consumed」，不如**不依赖它**：用 `SSLEngine` 手工包装，
+输入缓冲完全在自己手里。顺带两个好处：
+
+1. 不再需要 API 33 —— Android 12 也能收到 307（原来那条「老系统只能只认 TLS」的退化没了）。
+2. 首字节想怎么回灌就怎么回灌，不再有「读了就还不回去」的约束。
+
+新增 [TlsPipe]（约 260 行），要点三条，都是踩过才知道的：
+
+- **`wrap()` 之后必须 `flip()` 再写**。第一版 `writeRaw(netOut)` 直接写在写模式上，
+  `remaining()` 是「缓冲区剩余空间」而不是数据长度，结果一个字节都没发出去，
+  客户端等到超时后 reset —— 和现场症状一模一样。
+- **握手要一直 `wrap` 到状态不再是 `NEED_WRAP`**。一次握手会产出好几条记录
+  （ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished），
+  一次 `wrap` 只写一条。日志里连着三次 `NEED_WRAP` 就是这个原因。
+- **`BUFFER_OVERFLOW` 不是错误**。视频的一帧能有几十 KB，而 `netOut` 只有
+  `packetBufferSize`（约 16KB）：溢出就扩容继续，**绝不能当成失败**。
+- 并发：`engine` 不是线程安全的，而 WebSocket 一读一写两条线程同时用它。
+  所有 engine 操作 + 净缓冲读写都在一把锁里，**但从 socket 读密文在锁外** ——
+  否则读线程阻塞在网络上时会把写线程（推视频帧）一起卡死。
+
+验证方式：把同一套逻辑先用 Java 写一遍（`.tmp/tlstest/SslEngineBridge.java`），
+用 curl 打：`http → 307`、`https → 200`，再推 300KB（分 15 块、跨 packetBuffer 边界、
+同时另起一个读线程）→ 客户端收到 300000 字节且内容完好。
+
+顺便把 `catch` 里的静默改成 `AppLog.w`，并给握手成功加一行
+`TLS handshake done with <ip>` —— 以后这条链路上任何一步断了，日志里都看得见。
+
+### 195.9 最后一步：TLS 用 SSLEngine 自己包
+
+V218 的两处修正（普通 ServerSocket + 只在 client mode 时才设服务端模式）让 307 生效了
+（现场日志：`Plain HTTP on 5678 redirected to https://192.168.5.206:5678/`），但 https
+仍然 `ERR_CONNECTION_RESET` —— 而且我们什么都没记下来，因为异常在
+`catch (t: Throwable) { val ignored = t }` 里被吞了。**这条日志缺失本身就是 bug。**
+
+真正的原因在 `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`：
+
+| 环境 | 行为 |
+|---|---|
+| JDK 22 / SunJSSE | 从 consumed 流继续读，读掉的首字节不丢（30 行单文件测试验证：`consumed-stream WORKS`） |
+| OnePlus / Android 17 / Conscrypt | 同样调用，握手直接失败 → 我们关连接 → 浏览器 `ERR_CONNECTION_RESET` |
+
+与其赌「Conscrypt 到底怎么理解 consumed」，不如**不依赖它**：用 `SSLEngine` 手工包装，
+输入缓冲完全在自己手里。顺带两个好处：
+
+1. 不再需要 API 33 —— Android 12 也能收到 307（原来那条「老系统只能只认 TLS」的退化没了）。
+2. 首字节想怎么回灌就怎么回灌，不再有「读了就还不回去」的约束。
+
+新增 [TlsPipe]（约 260 行），要点三条，都是踩过才知道的：
+
+- **`wrap()` 之后必须 `flip()` 再写**。第一版 `writeRaw(netOut)` 直接写在写模式上，
+  `remaining()` 是「缓冲区剩余空间」而不是数据长度，结果一个字节都没发出去，
+  客户端等到超时后 reset —— 和现场症状一模一样。
+- **握手要一直 `wrap` 到状态不再是 `NEED_WRAP`**。一次握手会产出好几条记录
+  （ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished），
+  一次 `wrap` 只写一条。日志里连着三次 `NEED_WRAP` 就是这个原因。
+- **`BUFFER_OVERFLOW` 不是错误**。视频的一帧能有几十 KB，而 `netOut` 只有
+  `packetBufferSize`（约 16KB）：溢出就扩容继续，**绝不能当成失败**。
+- 并发：`engine` 不是线程安全的，而 WebSocket 一读一写两条线程同时用它。
+  所有 engine 操作 + 净缓冲读写都在一把锁里，**但从 socket 读密文在锁外** ——
+  否则读线程阻塞在网络上时会把写线程（推视频帧）一起卡死。
+
+验证方式：把同一套逻辑先用 Java 写一遍（`.tmp/tlstest/SslEngineBridge.java`），
+用 curl 打：`http → 307`、`https → 200`，再推 300KB（分 15 块、跨 packetBuffer 边界、
+同时另起一个读线程）→ 客户端收到 300000 字节且内容完好。
+
+顺便把 `catch` 里的静默改成 `AppLog.w`，并给握手成功加一行
+`TLS handshake done with <ip>` —— 以后这条链路上任何一步断了，日志里都看得见。

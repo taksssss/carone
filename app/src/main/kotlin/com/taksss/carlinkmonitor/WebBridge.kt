@@ -402,7 +402,7 @@ class WebBridge(
             synchronized(clients) { clients.add(sock) }
             // **嗅探放到连接线程里**：在 accept 线程读首字节，一个半开连接就能
             // 把后面所有浏览器挡在门外。
-            val t = Thread({ openConnection(sock, ctx.socketFactory) }, "carlinkmonitor-web-cli" + n)
+            val t = Thread({ openConnection(sock, ctx) }, "carlinkmonitor-web-cli" + n)
             t.isDaemon = true
             t.start()
         }
@@ -412,29 +412,19 @@ class WebBridge(
     /**
      * 一条新连接：先看首字节确定它是 TLS 还是明文 HTTP，再决定握手还是给 307。
      *
-     * 为什么不在两个端口上各听一条：明文那条已经删了（V216）。同一个端口既能被
-     * `https://` 打开、也能被 `http://` 打开，靠的就是这个字节 —— TLS 的
-     * ClientHello 一定以 `0x16`（handshake）开头，HTTP 请求行一定是可打印字符。
+     * 同一个端口既能被 `https://` 打开、也能被 `http://` 打开，靠的就是这个字节 ——
+     * TLS 的 ClientHello 一定以 `0x16`（handshake）开头，HTTP 请求行一定是可打印字符。
      *
-     * 把首字节还回去要用 `createSocket(Socket, InputStream, boolean)`（Java 9 的
-     * 重载，**Android 13 / API 33 才有**）。更老的系统上只能不看首字节、一律按
-     * TLS 处理：那样 `http://` 仍然握手失败，但和 V216 之前的表现一样，不算退步。
+     * TLS 那一侧走 [TlsPipe]（SSLEngine 手工包装），不用
+     * `SSLSocketFactory.createSocket(Socket, InputStream, boolean)`：那个重载要 API 33，
+     * 而现场（OnePlus / Android 17 + Conscrypt）实测握手直接失败，浏览器只看到
+     * `ERR_CONNECTION_RESET`。SSLEngine 的输入缓冲在我们手里，首字节想怎么回灌就
+     * 怎么回灌，也不挑系统版本。
      */
-    private fun openConnection(raw: Socket, factory: javax.net.ssl.SSLSocketFactory) {
+    private fun openConnection(raw: Socket, ctx: javax.net.ssl.SSLContext) {
+        var pipe: TlsPipe? = null
         try {
             raw.tcpNoDelay = true
-            val wrap = tlsWithConsumed
-            if (wrap == null) {
-                // 系统太老：没法「看了首字节再把 socket 交给 TLS」，所以这里只认 TLS。
-                // 表现就是 http:// 打开仍然失败（不是我们不给 307，是给不了）。
-                if (!toldNoRedirect) {
-                    toldNoRedirect = true
-                    AppLog.w("WEB", "This Android has no TLS-over-consumed-socket API"
-                            + " (needs API 33); http:// will not be redirected to https")
-                }
-                serve(handshake(raw, factory.createSocket(raw, hostOf(raw), raw.port, true)))
-                return
-            }
             val pin = PushbackInputStream(raw.getInputStream(), 1)
             // 连上却不发字节（端口扫描、浏览器的预连接）不能一直占着一条线程
             raw.soTimeout = SNIFF_TIMEOUT_MS
@@ -442,40 +432,31 @@ class WebBridge(
             if (b0 < 0) {
                 return
             }
-            pin.unread(b0)
             if (b0 != 0x16) {
+                pin.unread(b0)
                 redirectToHttps(raw, pin)
                 return
             }
-            serve(handshake(raw, wrap.invoke(factory, raw, pin, true) as Socket))
+            // 这个字节已经交给 TlsPipe，**不能再 unread**（否则 TLS 会看到两个 0x16）
+            raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val p = TlsPipe(raw, b0, ctx)
+            pipe = p
+            p.handshake()
+            raw.soTimeout = 0
+            AppLog.i("WEB", "TLS handshake done with " + hostOf(raw))
+            serve(raw, p.input, BufferedOutputStream(p.output, 16 * 1024))
         } catch (t: Throwable) {
-            // 半截握手、对端关页面、切 WiFi、嗅探超时都会走到这里，属于正常情况
-            val ignored = t
+            // 半截握手、对端关页面、切 WiFi、嗅探超时都会走到这里。**但必须记下来** ——
+            // 上一版把这里写成 `val ignored = t`，现场只有一句 ERR_CONNECTION_RESET，
+            // 到底是握手失败还是别的原因，日志里一个字都没有。
+            AppLog.w("WEB", "Connection setup failed: " + t.javaClass.simpleName
+                    + (t.message?.let { ": " + it } ?: ""))
         } finally {
-            // **从 clients 里摘的是 raw**：accept 时存进去的就是它，TLS 包装是另一个对象。
-            // serve 里以前也 remove(sock)，对 TLS 连接永远摘不掉 —— 列表只增不减。
+            pipe?.close()
+            // **从 clients 里摘的是 raw**：accept 时存进去的就是它。
             synchronized(clients) { clients.remove(raw) }
             closeQuietly(raw)
         }
-    }
-
-    /**
-     * 显式握手（带超时），失败就抛出去让 [openConnection] 收尾。
-     *
-     * 以前握手的时机是 serve 里第一次 read —— 那样一条只发半个 ClientHello 的连接
-     * 会**永远**占着一条读线程。完成之后必须把超时清回 0：WebSocket 是长连接，
-     * 正常空闲时不该被判超时。
-     */
-    private fun handshake(raw: Socket, s: Socket): Socket {
-        val tls = s as? javax.net.ssl.SSLSocket
-        // **必须显式设成服务端模式**：`createSocket(Socket, …)` 包出来的 socket 默认是
-        // client mode，不设的话我们会先朝浏览器发一个 ClientHello，握手必然失败。
-        // （SSLServerSocket.accept 出来的 socket 本来就是 server mode，所以以前没这问题。）
-        tls?.useClientMode = false
-        raw.soTimeout = HANDSHAKE_TIMEOUT_MS
-        tls?.startHandshake()
-        raw.soTimeout = 0
-        return s
     }
 
     /**
@@ -518,28 +499,6 @@ class WebBridge(
         closeQuietly(raw)
     }
 
-    /**
-     * `SSLSocketFactory.createSocket(Socket, InputStream, boolean)` —— Java 9 的重载，
-     * 用来「接着一个已经读过几个字节的 socket 做 TLS」。
-     *
-     * 明明是 public 方法，kotlinc 却解析不到（android.jar 的 stub 上是 Java 9 API，
-     * 而编译目标是 Java 11 的字节码），所以走一次反射。老系统（Android 12 及更早）
-     * 根本没有这个方法，返回 null，调用方退回「不看首字节」的老路径。
-     */
-    private val tlsWithConsumed: java.lang.reflect.Method? by lazy {
-        try {
-            javax.net.ssl.SSLSocketFactory::class.java.getMethod(
-                "createSocket", Socket::class.java, InputStream::class.java,
-                java.lang.Boolean.TYPE
-            )
-        } catch (t: Throwable) {
-            null
-        }
-    }
-
-    /** 上面那条「这个系统给不了 307」的日志只打一次。 */
-    private var toldNoRedirect = false
-
     private fun hostOf(sock: Socket): String {
         val a = sock.inetAddress
         return if (a != null && a.hostAddress != null) a.hostAddress else "127.0.0.1"
@@ -547,12 +506,9 @@ class WebBridge(
 
     // --------------------------------------------------------------- 每个连接
 
-    private fun serve(sock: Socket) {
+    private fun serve(sock: Socket, input: InputStream, out: OutputStream) {
         var ws: Ws? = null
         try {
-            sock.tcpNoDelay = true
-            val input = sock.getInputStream()
-            val out = BufferedOutputStream(sock.getOutputStream(), 16 * 1024)
             val head = readHead(input) ?: return
             val path = targetOf(head)
             val query = queryOf(path)
@@ -589,8 +545,8 @@ class WebBridge(
                     AppLog.i("WEB", "The browser that was playing disconnected")
                 }
             }
-            // 从 clients 里摘除由 openConnection 负责（它持有 accept 时那个原始 socket）
-            closeQuietly(sock)
+            // 关闭与 clients 摘除都由 openConnection 负责：它持有 accept 时那个原始
+            // socket，也持有 TLS 管道（要发 close_notify）
         }
     }
 
