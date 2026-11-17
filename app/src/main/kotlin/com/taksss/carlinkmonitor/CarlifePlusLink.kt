@@ -459,6 +459,36 @@ class CarlifePlusLink {
      * 已经发出去的 0x18007 不会补发：重发会把对端的编码器重置掉（hypercar 的
      * 重连教训：`VIDEO_ENCODER_INIT` 会重建 GL / 渲染源，表现为帧刚来就断）。
      */
+    /**
+     * 会话中途**补发** 0x18007，让对端按新的编码尺寸重建编码器。
+     *
+     * 这和 [setCarScreen] 注释里那句「已经发出去的 0x18007 不补发」是**相反的取舍**，
+     * 两边都写在这儿：
+     *
+     * - 补发：对端重建一次编码器（GL / 渲染源重建），随后发新 SPS + IDR，
+     *   本机 `onVideoSize` 跟到新尺寸 —— 几秒内画面就是新的，链路不断。
+     * - 不补发：得等下一次握手。而一次握手要断开、等对端收尾、重新授权，
+     *   现场感受是 5~10 秒黑屏。
+     *
+     * 用户的要求是「改完分辨率立刻上屏，不要等重连」，所以这里补发。
+     * 对端不理我们（Car+ 手动档位那一套）时由调用方兜底重连，
+     * 见 `DbgActivity.applyNewEncodeSize`。
+     */
+    fun resendEncoderSize(): Boolean {
+        if (sockets.isEmpty()) {
+            return false
+        }
+        val size = encodeSize
+        if (size[0] <= 0 || size[1] <= 0) {
+            return false
+        }
+        val fmt = Pb.videoEncoderInit(size[0], size[1], VIDEO_FPS, needAdapterScreen)
+        AppLog.i("CMD", "Resending 0x18007 mid-session: " + size[0] + "x" + size[1]
+                + " (the peer rebuilds its encoder, the stream restarts with a new SPS)")
+        reply(MSG_ENCRYPT_READY, fmt, "resend video format " + size[0] + "x" + size[1])
+        return true
+    }
+
     fun setCarScreen(w: Int, h: Int) {
         screenSize = intArrayOf(w, h)
         val want = requestedSize()

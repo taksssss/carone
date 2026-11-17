@@ -1489,7 +1489,9 @@ function sendSizeMode(scaled){ send('SZ '+(scaled?'0':'1')); }
 function aspPick(scaled){
   sendSizeMode(scaled);
   hideAspect();
-  tipShow('已选择'+(scaled?'缩放分辨率':'屏幕分辨率')+'，重连后生效');
+  // 车机那边收到 SZ 会**直接补发 0x18007**（不重连），几秒内新尺寸的 SPS 就到了 ——
+  // 所以这里说的是「正在切换」，不再提「要断开重连才生效」那套。
+  tipShow('正在切到'+(scaled?'缩放分辨率':'屏幕分辨率')+'…');
   later(function(){ if(shown) tip.style.display='none'; },2500);
 }
 function aspIgnore(){ hideAspect(); }

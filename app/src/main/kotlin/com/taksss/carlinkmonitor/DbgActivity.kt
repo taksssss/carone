@@ -283,6 +283,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var browserOverlay: View? = null
     private var browserUrlText: TextView? = null
 
+    /**
+     * 「改完分辨率立刻生效」的代号。
+     *
+     * 换档后会在几秒后检查对端到底有没有换过来；连续换档时只认最后一次 ——
+     * 否则第一次的检查会把第二次刚发出去的请求判成「没生效」并触发重连。
+     */
+    private var sizeApplyGen = 0
+
     /** 地址列表是否展开（默认只显示第一个，点一下看全部）。 */
     private var browserUrlExpanded = false
     private var browserStatText: TextView? = null
@@ -4727,8 +4735,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     + got[0] + "x" + got[1])
             val what = "随车联设置（" + got[0] + "×" + got[1] + "）"
             if (castingLive() || lk.connectedCount() > 0) {
-                hint("车联已设定分辨率，已切到" + what + "，正在重连…")
-                reconnect(false)
+                // 同 [pickResolution]：「随车联设置」也是先补发，不重连
+                applyNewEncodeSize("车联已设定分辨率，已切到" + what)
             } else {
                 hint("车联已设定分辨率，已切到" + what + "，下次连接生效")
             }
@@ -4746,8 +4754,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         AppLog.i("WEB", "Browser asked for the " + (if (scaled) "scaled" else "screen")
                 + " size mode -> " + got[0] + "x" + got[1])
         if (castingLive() || lk.connectedCount() > 0) {
-            hint("已切到" + name + "（" + got[0] + "×" + got[1] + "），正在重连…")
-            reconnect(false)
+            // 同 [pickResolution]：补发 0x18007 让它当场换，不重连。
+            // 页面那边会收到新 SPS（`pushVideoConfig`），自己重建解码器，1 秒内就出画。
+            applyNewEncodeSize("已切到" + name + "（" + got[0] + "×" + got[1] + "）")
         } else {
             hint("已切到" + name + "，下次连接生效")
         }
@@ -5356,6 +5365,70 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
+    /** 对端**实际**编了多大（SPS 优先，其次 `0x10008`）。`0,0` = 还不知道。 */
+    private fun actualStreamSize(): IntArray {
+        if (videoKnown && videoW > 0 && videoH > 0) {
+            return intArrayOf(videoW, videoH)
+        }
+        val fmt = link?.videoFormat()
+        if (fmt != null && fmt.size >= 2 && fmt[0] > 0 && fmt[1] > 0) {
+            return intArrayOf(fmt[0], fmt[1])
+        }
+        return intArrayOf(0, 0)
+    }
+
+    /**
+     * 换完尺寸档之后让对端**立刻**按新尺寸重建编码器 —— 不重连。
+     *
+     * 以前这里一律 `reconnect()`：`0x18007` 只发一次，只能靠下一次握手生效。
+     * 可一次握手要断开、等对端收尾、重新走授权，现场是 5~10 秒黑屏 ——
+     * 用户的原话是「改完立刻上屏，不需要等重连」。
+     *
+     * 现在直接补发 `0x18007`：对端重建编码器 → 发新 SPS + IDR → 本机
+     * `onVideoSize` 跟着 `applyLayerSize / applyOrientation`，画面几秒内就是新的。
+     *
+     * **兜底**：对端若不理（Car+ 手动档位下不采纳我们的尺寸），5 秒后实际流尺寸没变，
+     * 就退回重连 —— 那条路至少会把「需要确认修改分辨率」那一轮走完。
+     */
+    private fun applyNewEncodeSize(note: String) {
+        val lk = link ?: return
+        syncEncodeSize()
+        updateHomeRes()
+        val target = lk.encodeSize()
+        val before = actualStreamSize()
+        if (before[0] > 0 && before[0] == target[0] && before[1] == target[1]) {
+            // 流的尺寸本来就是目标值（例如切回「随车联设置」，对端一直在按它编）：
+            // 不用惊动对端，一次补发都省了。
+            AppLog.i(TAG, "Size switch: the stream is already " + target[0] + "x" + target[1]
+                    + ", nothing to resend")
+            hint(note)
+            return
+        }
+        val gen = ++sizeApplyGen
+        if (!lk.resendEncoderSize()) {
+            hint(note + "，下一次连接生效")
+            return
+        }
+        hint(note + "，正在切换…")
+        AppLog.i(TAG, "Size switch: asked for " + target[0] + "x" + target[1]
+                + " (stream was " + before[0] + "x" + before[1] + "), no reconnect needed")
+        ui.postDelayed({
+            if (gen != sizeApplyGen) {
+                return@postDelayed
+            }
+            val now = actualStreamSize()
+            val changed = now[0] > 0 && (now[0] != before[0] || now[1] != before[1])
+            if (changed) {
+                AppLog.i(TAG, "Encoder size switch took: " + now[0] + "x" + now[1]
+                        + " (asked " + target[0] + "x" + target[1] + ")")
+                return@postDelayed
+            }
+            AppLog.w(TAG, "The peer ignored the new size " + target[0] + "x" + target[1]
+                    + " (stream still " + now[0] + "x" + now[1] + "), falling back to a reconnect")
+            reconnect()
+        }, 5000)
+    }
+
     private fun pickResolution(anchor: View) {
         val lk = link ?: return
         val s = encodeScreenSize()
@@ -5406,9 +5479,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 首页那一行立刻对上：否则用户看到的是上一轮的尺寸，像没生效
                 updateHomeRes()
                 if (castingLive() || lk.connectedCount() > 0) {
-                    hint("已改成随车联设置（" + kw + "×" + kh + "），正在按它重新握手…")
-                    // 不清记忆的那条重连：这次正是要带着这个尺寸再谈一次
-                    reconnect()
+                    // 同样不重连：目标尺寸就是车联自己的档位，补发一次 0x18007 它就会
+                    // 按这个尺寸编（当前流若是别的档，几秒内就换过来）。
+                    applyNewEncodeSize("已改成随车联设置（" + kw + "×" + kh + "）")
                 } else {
                     hint("已改成随车联设置（" + kw + "×" + kh + "），下一次连接生效")
                 }
@@ -5436,11 +5509,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 首页那一行立刻换成新尺寸（见 [castResText] 的「下次」分支）
             updateHomeRes()
             if (now) {
-                hint("已改成" + what + "，正在重新协商…（若车联用的是它自己的档位，"
-                        + "它会退回那一档，属正常）")
-                // 重新握手才会真的把新尺寸报过去；reconnect(relearn = true) 里会再清一次
-                // 记忆（此时已经是空的，等于空操作），但会多做一次 syncEncodeSize。
-                reconnect(relearn = true)
+                // **不重连**：直接补发 0x18007，让对端当场换尺寸
+                // （见 [applyNewEncodeSize]；它不理我们时才退回重连）。
+                applyNewEncodeSize("已改成" + what)
             } else {
                 hint("已改成" + what + "，下一次连接生效")
             }
