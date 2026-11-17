@@ -72,25 +72,8 @@ class WebBridge(
         /** 是否已经收到过第一帧 —— 页面据此把「等待画面」的遮罩撤掉。 */
         fun hasFrame(): Boolean
 
-        /**
-         * 浏览器发来的 SDP offer → 返回 answer（含内联 ICE 候选）。
-         *
-         * **页面已经不用这条路了**（改成压缩帧直传 + MSE），保留是为了 RtcVideo
-         * 那套代码还能单独验证；没有任何调用点。
-         *
-         * **页面已经不用这条路了**（改成压缩帧直传 + MSE），保留是为了 RtcVideo
-         * 那套代码还能单独验证；没有任何调用点。
-         *
-         * 返回 null 表示这条路当前走不通，页面会退回 MJPEG。
-         * **可能阻塞一两秒**（等候选收齐），所以只在 WS 读线程上调用。
-         */
-        fun onRtcOffer(offer: String): String?
-
         /** 音频格式 `[采样率, 声道, 位深]`，页面据此建 AudioContext。 */
         fun audioFormat(): IntArray
-
-        /** RTC 视频链路此刻可用吗。不可用就别让页面白等，直接给 MJPEG。 */
-        fun rtcReady(): Boolean
 
         /** 当前画面的像素尺寸 `[w, h]`。页面用它算坐标映射，拿不到就回 0。 */
         fun pictureSize(): IntArray
@@ -127,18 +110,6 @@ class WebBridge(
          */
         fun onSizeMode(scaled: Boolean)
 
-        /**
-         * 页面 trickle 过来的一条 ICE 候选。
-         *
-         * 方向必须是双向的：answer 里内联我们的候选，只保证浏览器知道我们在哪；
-         * 页面那份 offer 里**可能一个候选都没有**（个别车机 WebView 的 gathering
-         * 不跑），那时 ICE 只能一路 CHECKING 到 15 秒超时，画面永远是黑的。
-         *
-         * @param mid       SDP 里的 media id
-         * @param index     m-line index
-         * @param candidate 形如 `candidate:1 1 udp 2130706431 192.168.31.23 51234 typ host`
-         */
-        fun onRtcCandidate(mid: String, index: Int, candidate: String)
     }
 
     private var server: ServerSocket? = null
@@ -177,8 +148,6 @@ class WebBridge(
     /** 曾经有几个页面连上来过（只用于日志）。 */
     private var videoClients = 0
 
-    /** 这一轮会话里收到过几次 RTC offer（只用于日志，前三次打全）。 */
-    private var rtcOffers = 0
 
     /** 当前连着几个浏览器。首页/投屏页可以据此说「已连上 N 个浏览器」。 */
     fun clientCount(): Int = synchronized(clients) { clients.size }
@@ -962,21 +931,12 @@ class WebBridge(
                 s == "S0" -> {
                     soundOn = false
                 }
-                // 明文页面（8088）的 WebRTC 信令：`RTC <offer>` → `ANS <answer>`。
-                //
-                // 为什么明文走 RTC：非安全上下文没有 WebCodecs，只剩 MediaSource，
-                // 而那条路的花屏我们已经在 176 章见识过。RTC 把拆包/抖动缓冲/解码
-                // 全交给浏览器，手机这边只负责编码。
+                // **WebRTC 那条路 V215 整条移除了**（页面不再发 `RTC <offer>`）。
+                // 老页面（还没重载的标签页）发过来时，让它重载一次即可 ——
+                // 现在的页面在 http 8088 上走 MediaSource 缓冲播放。
                 s.startsWith("RTC ") -> {
-                    if (rtcOffers++ < 3) {
-                        AppLog.i("WEB", "RTC offer from the page (" + s.length + "B)")
-                    }
-                    val ans = listener.onRtcOffer(s.substring(4))
-                    if (ans == null) {
-                        sendText("ERR rtc-unavailable")
-                    } else {
-                        sendText("ANS " + ans)
-                    }
+                    AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
+                    sendText("GO")
                 }
                 // 老页面的 MJPEG 请求：直接让它重载（那条管线早就没有了）
                 s == "MJ" -> {

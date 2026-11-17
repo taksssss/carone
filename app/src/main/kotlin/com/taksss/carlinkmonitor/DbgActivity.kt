@@ -262,35 +262,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     // ---------------------------------------------------------- 浏览器模式
     private var web: WebBridge? = null
 
-    /** 浏览器模式的视频出口（解码器 → OES 纹理 → 硬件编码 → WebRTC）。 */
-    private var rtcVideo: RtcVideo? = null
-
-    /**
-     * 页面（明文 8088）要了 WebRTC。
-     *
-     * 只有它为 true 时才在浏览器模式下重新开本机解码 —— 解到 RTC 的 OES 纹理上，
-     * 编码器直接吃纹理。https 那条路（WebCodecs 直传）仍然不解码。
-     */
-    private var rtcWanted = false
-
-    /** 解码器现在是不是正往 RTC 那条纹理上解（切换模式时要据此决定重不重启）。 */
-    private var decodeOnRtc = false
-
-    /**
-     * 本次会话里 RTC 已经明确失败过。置上之后不再尝试，直接把画面交给 MJPEG ——
-     * 否则每建一次解码器都会再撞一次同样的墙，用户看到的是「一直黑着」。
-     * 换模式/重连时清掉（见 [stopBrowser]）。
-     */
-    private var rtcGaveUp = false
-
-    /**
-     * 本次运行里 WebRTC 失败过几次（ICE 连不上）。
-     *
-     * 一次失败还允许「重连」再试 —— 网络抖一下、对端刚起来都可能恢复。
-     * **两次都失败就别再试了**：典型场景是浏览器在 VPN 里（候选是 `172.19.0.1`），
-     * 每试一次用户要黑 10 秒，而他可能只是想改个分辨率。
-     */
-    private var rtcFailCount = 0
     private var pump: FramePump? = null
     private var browserOverlay: View? = null
 
@@ -1523,8 +1494,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 有自己的分辨率档位（手动档位），记下来下轮跟随，别再跟它对着来。
                 link?.notePeerSize(wh[0], wh[1])
                 decoder?.setVideoSize(wh[0], wh[1])
-                // 编码器的输出尺寸必须跟真实画面一致，否则编出来会是一条一条的
-                rtcVideo?.setSize(wh[0], wh[1])
                 m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps(), negFps())
                 ui.post {
                     applyLayerSize(force = true)
@@ -1559,15 +1528,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     }
                 }
                 web?.pushVideo(au, key)
-                // 明文页面的 WebRTC 需要一份解码后的纹理：这里再喂一次本机解码器。
-                // 转发那一份照发，别的窗口（https / WebCodecs）不受影响。
-                if (rtcWanted && rtcVideo?.isRunning() == true) {
-                    try {
-                        decoder?.feed(au)
-                    } catch (t: Throwable) {
-                        AppLog.e(TAG, "Feeding the local decoder for WebRTC failed", t)
-                    }
-                }
                 return
             }
             if (useM3) {
@@ -1606,39 +1566,25 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
-        if (browserPass() && !rtcWanted) {
-            // **浏览器模式默认本机不解码。**
+        if (browserPass()) {
+            // **浏览器模式本机不解码。**
             //
-            // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去（https 页面
-            // 用 WebCodecs 解，延迟最低、CPU 最省）。
-            // 只有明文页面（8088）要 WebRTC 时才走到下面那条路 —— 它必须有一份
-            // 解码后的纹理可编。
-            decodeOnRtc = false
+            // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面自己解
+            // （https 用 WebCodecs，http 8088 用 MediaSource）—— 延迟最低、CPU 最省。
+            // V215 起没有 WebRTC 那条「解到 OES 纹理再编」的路了。
             AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
             return
         }
         if (useM3) {
-            // media3 的输出面在它自己手里，我们拿不到 —— 浏览器模式只能走 MJPEG
-            decodeOnRtc = false
             surfaceView?.let { m3?.start(it) }
             if (videoKnown) {
                 m3?.setVideoFormat(videoW, videoH, a?.sps(), a?.pps(), negFps())
             }
         } else {
             decoder?.setCodecConfig(a?.sps(), a?.pps())
-            // 浏览器模式下画面不上本机屏幕：直接解到 RTC 的 OES 纹理上，
-            // 编码器拿纹理就能编，全程不过 CPU（见 RtcVideo 的类注释）
-            val rtc = ensureRtcVideo()
-            val target = rtc?.surface() ?: h.surface
-            decodeOnRtc = rtc != null
-            // 解到纹理上时，卡死看门狗会把「编码器顶住」误判成「解码器坏了」，
-            // 重建只会多等一个 IDR —— 浏览器模式下关掉它
-            decoder?.stallWatch = !decodeOnRtc
-            if (rtc != null) {
-                AppLog.i("RTC", "Decoder output -> WebRTC texture ("
-                        + (rtcVideo?.isRunning() == true) + ")")
-            }
-            decoder?.start(target)
+            // 本地解码必须有卡死看门狗（以前解到 RTC 纹理时会关掉它）
+            decoder?.stallWatch = true
+            decoder?.start(h.surface)
         }
         // 新解码器只认关键帧起步。缓存里那段要是「以 IDR 开头」的干净 AU，重放一次屏幕立刻有东西；
         // 否则宁可等对端下一个 IDR（约 1~2 秒），也不要拿一段可疑字节去试 —— 试坏的代价是永久黑屏。
@@ -1664,7 +1610,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun stopDecoders() {
         m3?.stop()
         decoder?.stop()
-        decodeOnRtc = false
     }
 
     /**
@@ -2627,14 +2572,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 surfaceReady = false
                 surfaceGoneAt = System.currentTimeMillis()
-                // 浏览器模式下解码器解到 RTC 那条纹理上，跟这块 SurfaceView 没关系 ——
-                // 锁屏、切后台导致 Surface 销毁时**不能**把它收掉，否则就是
-                // 「浏览器画面停在最后一帧、声音还在走」。
-                if (prefs?.browserMode() == true && decodeOnRtc) {
-                    AppLog.i(TAG, "Surface destroyed, but the decoder renders into the browser "
-                            + "texture: leaving it running (audio keeps flowing too)")
-                    return
-                }
                 if (useM3) {
                     // media3 没有「换输出面」这种接口，只能停掉，回来重建
                     AppLog.i(TAG, "Surface destroyed: media3 has to restart")
@@ -4138,8 +4075,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun stopConnect() {
         val lk = link ?: return
         linkWanted = false
-        // 断开 = 本轮会话结束：下一轮重新给 WebRTC 一次机会（理由同 reconnectImpl）
-        rtcGaveUp = false
         // 用户主动断开：保活通知一起撤。
         // 注意与「按 Home 回桌面」区分 —— 那条路不断链也不撤通知。
         KeepAliveService.stop(this)
@@ -4215,12 +4150,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // （现场日志里那串 `forwarding compressed frames` 就是它刷的）。
         // 这里直接退出 —— 没有任何东西需要被「保持」。
         if (browserPass()) {
-            ensureSince = 0
-            return
-        }
-        // 浏览器模式下画面解进 RTC 的纹理，SurfaceView 只是块占位：
-        // 锁屏时它会「没有有效 Surface」，那是正常的 —— 别为它重建、更别因此重启解码器
-        if (prefs?.browserMode() == true && decodeOnRtc) {
             ensureSince = 0
             return
         }
@@ -4691,35 +4620,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun stateJson(): String {
                     val pic = pictureSize()
                     val up = (link?.connectedCount() ?: 0) > 0
+                    // rtc 字段保留（恒 0）：页面/诊断脚本按它判断「有没有 WebRTC 那条路」，
+                    // V215 之后永远是 0，删字段反而会让老脚本报错。
                     return "{\"connected\":" + (if (up) "true" else "false") +
                             ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
-                            ",\"fps\":" + (if (rtcVideo?.isRunning() == true) -1
-                                            else (pump?.fpsNow() ?: 0)) +
-                            ",\"rtc\":" + (if (rtcVideo?.isRunning() == true) 1 else 0) +
+                            ",\"fps\":" + (pump?.fpsNow() ?: 0) +
+                            ",\"rtc\":0" +
                             ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
                 }
 
-                override fun hasFrame(): Boolean =
-                    rtcVideo?.isRunning() == true || (pump?.frames() ?: 0) > 0
-
-                override fun onRtcOffer(offer: String): String? {
-                    // 明文页面要 RTC：**先让本机解码跑起来**（输出到 RTC 的纹理），
-                    // 再回答 offer。顺序反过来也能连上，但连上的头几百毫秒没有帧。
-                    rtcWanted = true
-                    // 先把链路架起来（同步，回答 offer 之前要有编码器在）
-                    if (rtcVideo?.isRunning() != true) {
-                        startRtcForBrowser()
-                    }
-                    val rv = rtcVideo
-                    val ans = rv?.answer(offer)
-                    if (ans == null) {
-                        rtcWanted = false
-                        AppLog.w("WEB", "RTC answer failed ("
-                                + (rv?.lastError ?: "no video path")
-                                + "), the page will fall back to buffered playback")
-                    }
-                    return ans
-                }
+                override fun hasFrame(): Boolean = (pump?.frames() ?: 0) > 0
 
                 override fun audioFormat(): IntArray {
                     // 这是**送给浏览器的格式**，不是对端的格式：tap 出去之前已经
@@ -4727,8 +4637,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     // 页面的播放器就按这个值往外放，不再做任何重采样。
                     return intArrayOf(TAP_RATE, 2, 16)
                 }
-
-                override fun rtcReady(): Boolean = rtcVideo?.isRunning() == true
 
                 override fun onNeedMjpegFallback() {
                     ui.post { browserFallbackToMjpeg() }
@@ -4740,12 +4648,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
                 override fun onSizeMode(scaled: Boolean) {
                     ui.post { applyBrowserSizeMode(scaled) }
-                }
-
-                override fun onRtcCandidate(mid: String, index: Int, candidate: String) {
-                    // 页面 trickle 的候选：offer 里没有 a=candidate 的那类浏览器
-                    // 只能靠这条路把地址送过来（见 WebBridge.Listener）
-                    rtcVideo?.addCandidate(mid, index, candidate)
                 }
 
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
@@ -4868,143 +4770,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
 
     /**
-     * 建（或确认）浏览器模式的视频出口。
-     *
-     * 只有「浏览器模式 + 本地解码器」才可能：media3 那条链路的输出面在它自己手里，
-     * 我们拿不到，所以那种情况直接放弃 RTC、退回 MJPEG。
-     *
-     * 分辨率先用 [plannedCastSize]（协商值，连接前就有），等 SPS 到了再用真实值
-     * [RtcVideo.setSize] 校正 —— 解码器必须**先**有输出面才能启动，
-     * 不能等尺寸知道才建。
-     */
-    /**
-     * 明文页面（8088）要 WebRTC 时，直接从零把链路架起来。
-     *
-     * **为什么不用 `startDecoder()` 里那条分支**：它挂在 `if (useM3) ... else ...`
-     * 的 else 上，而 `decodeOnRtc` 只在那个 else 里被置真 —— R8 一路推下来会认为
-     * 「这段永远不会执行」，把整段连同日志字符串一起删掉。上一版就是这么静默失效的：
-     * dex 里连 `Decoder output -> WebRTC` 都查不到。这里从 `onRtcOffer` 直接调用，
-     * 调用点活着，代码就活着。
-     */
-    private fun startRtcForBrowser(): RtcVideo? {
-        val cur = rtcVideo
-        if (cur != null && cur.isRunning()) {
-            return cur
-        }
-        // **必须先初始化 PeerConnectionFactory**。
-        // 175 章把浏览器模式改成"不解码也不建 RTC"之后，`Rtc.ensure()` 就没有调用点了。
-        // 少了这一步，`Rtc.factory()` 恒为 null —— R8 据此把下面整段判成"必然返回 null"
-        // 直接删掉（上一版 dex 里连 `Local decoder -> WebRTC texture` 都查不到）。
-        if (!Rtc.ensure(this)) {
-            AppLog.w("RTC", "PeerConnectionFactory init failed (" + (Rtc.lastError ?: "?") + ")")
-            return null
-        }
-        if (Rtc.factory() == null) {
-            AppLog.w("RTC", "No PeerConnectionFactory (" + (Rtc.lastError ?: "init failed") + ")")
-            return null
-        }
-        val pic = pictureSize()
-        if (pic[0] <= 0 || pic[1] <= 0) {
-            AppLog.w("RTC", "Picture size unknown yet, cannot start WebRTC")
-            return null
-        }
-        val r = RtcVideo()
-        r.onState = { st ->
-            AppLog.i("RTC", "Browser video: " + st)
-            if (st == "failed") {
-                rtcWanted = false
-                web?.broadcast("ERR ice-failed")
-            }
-            ui.post { updateBrowserStat() }
-        }
-        if (!r.start(pic[0], pic[1])) {
-            AppLog.w("RTC", "Cannot start WebRTC (" + (r.lastError ?: "?") + ")")
-            return null
-        }
-        rtcVideo = r
-        // 解码器输出到 RTC 的 OES 纹理：编码器直接吃纹理，不过 CPU
-        decoder?.setCodecConfig(avc?.sps(), avc?.pps())
-        decoder?.stallWatch = false
-        val surf = r.surface()
-        if (surf != null) {
-            decoder?.start(surf)
-            AppLog.i("RTC", "Local decoder -> WebRTC texture (" + pic[0] + "x" + pic[1] + ")")
-        } else {
-            AppLog.w("RTC", "WebRTC started but it gave no surface")
-        }
-        return r
-    }
-
-    private fun ensureRtcVideo(): RtcVideo? {
-        // 以前这里写着「浏览器模式一律不建」，因为那条路上挂着一个「10 秒连不上就切
-        // MJPEG」的兜底 —— 而 MJPEG 早删了，切过去只会得到一块黑屏。
-        // 现在明文页面（8088）明确要用 RTC，兜底改成"告诉页面起不来，让它自己退
-        // 缓冲播放"，所以浏览器模式下也可以建了（前提是页面真的要）。
-        if (useM3) {
-            // **浏览器模式必须用本地解码器**：media3 的输出面在它自己手里，我们拿不到，
-            // 也就没有帧能喂给 WebRTC。上一次会话里自动切到 media3 的话，这里会永久
-            // 只剩 MJPEG —— 现场表现就是「热点连接时 WebRTC 不生效」，日志里写着
-            // `WebRTC video path skipped: media3 is driving the decoder`。
-            AppLog.w("RTC", "Browser mode needs the decoder's surface, switching back from media3")
-            fallbackToLocal("browser mode: WebRTC needs the decoder's surface")
-            if (useM3) {
-                AppLog.w("RTC", "WebRTC video path skipped: still on media3")
-                return null
-            }
-        }
-        if (rtcGaveUp) {
-            AppLog.w("RTC", "WebRTC video path skipped: gave up earlier this session")
-            return null
-        }
-        val cur = rtcVideo
-        if (cur != null && cur.isRunning()) {
-            return cur
-        }
-        // 这里**不再调 Rtc.ensure**：startBrowser() 刚刚调过，重复调只会多一个
-        // 「它到底返回了什么」的不确定点（现场出现过一次静默失败，日志里连一行
-        // RTC 都没有，只能靠猜）。直接看 factory 在不在，判据更硬。
-        if (Rtc.factory() == null) {
-            AppLog.w("RTC", "WebRTC video path skipped: no PeerConnectionFactory ("
-                    + (Rtc.lastError ?: "init failed") + ")")
-            return null
-        }
-        val pic = pictureSize()
-        val plan = if (pic[0] > 0 && pic[1] > 0) pic else plannedCastSize()
-        val r = RtcVideo()
-        r.onState = { st ->
-            AppLog.i("RTC", "Browser video: " + st)
-            // ICE FAILED 是不可逆的：**立刻**让页面别再等（它自己等 15 秒超时），
-            // 好尽快退回 MJPEG —— 用户看到的差别是「黑 3 秒」还是「黑半分钟」
-            if (st == "failed") {
-                web?.broadcast("ERR ice-failed")
-            }
-            ui.post { updateBrowserStat() }
-        }
-        if (!r.start(plan[0], plan[1])) {
-            AppLog.w("RTC", "Cannot use WebRTC for the browser (" + (r.lastError ?: "?")
-                    + "), sticking with MJPEG")
-            return null
-        }
-        rtcVideo = r
-        // **主动放弃**：ICE 连不上时它自己要等 15 秒才 FAILED，页面重试一次又是 15 秒 ——
-        // 用户看到的是黑屏半分钟。局域网里 ICE 正常是几十毫秒，10 秒还没连上就是连不上了
-        // （现场常见原因：浏览器那边的候选是 VPN 的 `172.19.0.1`，两边永远碰不到）。
-        // 这里到点直接换 MJPEG 管线并通知页面，画面立刻出来（10fps，但看得见）。
-        ui.postDelayed({
-            if (rtcVideo === r && r.isRunning() && r.connectedAt <= 0L) {
-                // 局域网里 ICE 正常是几十毫秒；这么久还没通就是通不了。
-                // **不再切 MJPEG**（那条管线已经没了），告诉页面自己退缓冲播放。
-                AppLog.w("RTC", "No ICE connection in " + (RTC_GIVE_UP_MS / 1000)
-                        + "s, telling the page to fall back")
-                rtcWanted = false
-                web?.broadcast("ERR ice-timeout")
-                ui.post { updateBrowserStat() }
-            }
-        }, RTC_GIVE_UP_MS)
-        return r
-    }
-
-    /**
      * 帧泵绑定当前那块 SurfaceView。
      *
      * Surface 会在换分辨率 / 切页回来时被整块换掉（[rebuildSurface]），旧引用
@@ -5027,23 +4792,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     private fun stopBrowser() {
-        rtcWanted = false
         pump?.stop()
         pump = null
         web?.stop()
         web = null
-        val had = rtcVideo != null
-        rtcVideo?.stop()
-        rtcVideo = null
-        // 下一次开浏览器模式重新给 RTC 一次机会（可能是换了连接、换了网）
-        rtcGaveUp = false
-        rtcFailCount = 0
         ui.removeCallbacks(browserTick)
-        // 解码器的输出面刚才在 RTC 那条纹理上，现在要挪回 SurfaceView ——
-        // 不挪的话退出浏览器模式就是一块黑屏（解码器还在往一块没人看的纹理里解）
-        if (had && page == PAGE_CAST) {
-            restartVideo("browser-off")
-        }
     }
 
     /** 浏览器里的触摸 → 车联触摸消息。坐标按画面尺寸换算，和本机投屏页同一套编码。 */
@@ -6503,24 +6256,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         reconnecting = true
         linkWanted = true
-        // **新一轮会话给 WebRTC 一次机会。**
-        //
-        // `rtcGaveUp` 是「本轮会话 RTC 已经明确失败过」的标记，只在 stopBrowser() 里清
-        // —— 而浏览器模式下重连/重开链路都不会走 stopBrowser。于是现场出现：
-        // 一次 ICE 失败之后，用户再怎么重连都只得到 MJPEG，看起来像「WebRTC 又不生效了」。
-        // 用户主动重连本来就意味着「按新的条件再谈一次」，这里必须清掉。
-        if (rtcGaveUp) {
-            if (rtcFailCount >= 2) {
-                // 已经连败两次：再试只会让用户多黑 10 秒（改个分辨率也要重连），
-                // 稳稳留在 MJPEG 上，画面至少是通的
-                AppLog.w("RTC", "Reconnect: WebRTC already failed " + rtcFailCount
-                        + " times this run, staying on MJPEG")
-            } else {
-                rtcGaveUp = false
-                AppLog.i("RTC", "Reconnect: WebRTC gets another chance this session")
-                ui.post { syncBrowserMode() }
-            }
-        }
         syncEncodeSize()
         // 新一轮协商，无论清不清记忆都给「学到新档位后自动重握」留一次名额：
         // 对端若真改过档位（手动档换到另一个），这一轮就会学到它，得有人去用。

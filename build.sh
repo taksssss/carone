@@ -57,8 +57,8 @@ VMINOR=3
 #
 # 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
 # 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
-VBASE=214
-VCODE=214
+VBASE=215
+VCODE=215
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -231,18 +231,12 @@ if [ ! -f "$KS" ]; then
     -dname "CN=CarLifeDbg, OU=dev, O=ocar, L=NA, ST=NA, C=CN" >/dev/null 2>&1
 fi
 
-# 原生库：WebRTC 的 libjingle_peerconnection_so.so。
-# aapt2 link 只处理 res/manifest，不认 lib/ —— 这一步得自己把 .so 塞进 zip。
-# 用 jar 而不是 zip：Windows 上 git-bash 未必带 zip，JDK 一定有。
-# 路径必须是 lib/<abi>/xxx.so，打包器只认这个位置。
-if [ -d "$ROOT/libs/jni/lib" ]; then
-  echo "    + 原生库"
-  "$JDK_WIN/bin/jar.exe" uf "$ROOT_WIN/build/unsigned.apk" -C "$ROOT_WIN/libs/jni" lib || {
-    echo "    !! 塞 .so 失败，包会缺 native 库（浏览器模式起不来）" >&2
-  }
-else
-  echo "    !! libs/jni/lib 不存在：跑一次 fetch-deps.sh，否则浏览器模式起不来" >&2
-fi
+# 这里**没有原生库**了：WebRTC 那一套（libjingle_peerconnection_so.so，12MB）在
+# V215 整条移除 —— 它只服务 http 8088 的 WebRTC，而那条路现场从来没有真正跑起来过，
+# 一直退到缓冲播放。去掉之后 APK 从 7.2MB 降到 1.5MB。
+# 哪天要恢复 WebRTC：把 libs/jni/lib/arm64-v8a/*.so 放回来，再补一段
+#   jar uf build/unsigned.apk -C libs/jni lib
+# （aapt2 link 不处理 lib/，必须自己塞进 zip）。
 
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" sign \
