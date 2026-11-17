@@ -127,6 +127,38 @@ internal class Prefs(c: Context) {
     /** 浏览器模式的端口。默认 5678，避开 CarLife 自己那七个端口。 */
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
 
+    /**
+     * JPEG 通道的画面上限宽度。
+     *
+     * 只有 Tesla 兼容模式会用到它（那条链路没有 WebCodecs，画面只能是 JPEG）。
+     * 1920 是能对上编码分辨率的值；跑不动时 [FramePump] 自己会丢帧，不会积压。
+     */
+    fun browserMaxWidth(): Int = sp.getInt("browserMaxWidth", 1920)
+
+    /**
+     * JPEG 帧率，默认 15。
+     *
+     * 采集端是「上一帧没编完就丢」，所以调高不会把机器拖垮；文字、列表这类简单
+     * 画面能真的跑到 15，而那正是看导航、点按钮时手感最需要的那几帧。
+     */
+    fun browserFps(): Int = sp.getInt("browserFps", 15)
+
+    /** JPEG 质量。 */
+    fun browserQuality(): Int = sp.getInt("browserQuality", 70)
+
+    /**
+     * Tesla 兼容（免 Root）：把 6.6.6.6 变成本机地址，车机用 http 打开。
+     *
+     * 为什么是「本机地址」而不是转发：车机浏览器只认这个固定地址，而手机的
+     * 热点网段是 192.168.x.x —— 让它也属于本机，监听 0.0.0.0 的服务就自然能收到。
+     * 见 [TeslaVpnService]。
+     */
+    fun teslaCompat(): Boolean = sp.getBoolean("teslaCompat", false)
+
+    fun setTeslaCompat(v: Boolean) {
+        sp.edit().putBoolean("teslaCompat", v).commit()
+    }
+
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)
 

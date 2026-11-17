@@ -18951,3 +18951,91 @@ V218 的两处修正（普通 ServerSocket + 只在 client mode 时才设服务�
 
 验证（`.tmp/tlstest/RelayBridge.java`，同一套逻辑的 JDK 版）：`http → 307`、
 `https → 200` 且 300000 字节内容完好，连打两次都正常。
+
+## 第 196 章 Tesla 兼容（免 Root）：让 6.6.6.6 变成「本机地址」
+
+### 196.1 要解决的是什么
+
+有的车机浏览器被限制成只能访问一个固定地址（Tesla 上是 `6.6.6.6`）。手机在热点
+网段里是 `192.168.5.x`，车机照着 `6.6.6.6` 打过来，包的目地址在手机网卡上根本不存在，
+内核直接丢掉 —— 页面上就是「打不开」。
+
+wheelplay（`docs/TESLA_HTTP.md`）的解法很巧：**不转发，只让内核认为这个地址归我们**。
+
+### 196.2 机制：VpnService 加地址，但不读包
+
+```kotlin
+Builder()
+    .allowFamily(AF_INET).allowFamily(AF_INET6)
+    .allowBypass()
+    .addAddress("6.6.6.6", 32)
+    .addRoute("6.6.6.6", 32)
+    .establish()
+```
+
+- tun 上**不挂任何读线程**、不给默认路由 —— 没有任何流量真的被 VPN 转出去；
+- 但 `6.6.6.6` 成了本机地址，发往它的连接会走**本地投递**，落到监听 `0.0.0.0:5678`
+  的 socket 上。所以业务代码一行都不用改。
+- 再建第二个 tun（`192.168.229.229/32`）是跟 wheelplay 学的：Android 一个用户只允许
+  一个「活动 VPN」，后建的会把前一个挤下去，但**地址仍留在接口上**。放一个占位接口，
+  我们那个 anchor 就不会被别的 VPN 抢走语义。
+- 两个 FD 都保留（`anchor` + `anchor.dup()`）：系统在切 VPN 时可能关掉其中一个，
+  留两份才稳。地址是否真的生效靠 `NetworkInterface` 实测（**故意不判 `isUp`**，
+  anchor 接口本来就是 DOWN 的）。
+
+全部走公开 API，不需要 root、不需要 `su`/`ip`。
+
+### 196.3 顺带必须解决的一件事：JavaScript 拿不到 WebCodecs
+
+`6.6.6.6` 是 http 源，Chromium 在**非安全上下文**里不提供 `VideoDecoder`。也就是说
+地址通了、页面开了，画面还是黑的 —— 这不是可选项，是和地址同一等的事。
+
+所以这条链路补了一条 **JPEG 通道**：
+
+```
+手机本机解码到 SurfaceView → FramePump(PixelCopy) → JPEG
+   → WebSocket 二进制 [3][jpeg] → 页面 createImageBitmap → 画到 canvas
+```
+
+- **只有 Tesla 兼容打开时才本机解码**（`startDecoder` 里 `teslaActive()` 判定）：
+  那条链路必须有画面才能抓帧，代价是 CPU。关掉就回到「只转发、零解码」。
+- 页面在 `startSink()` 里发现没有 `VideoDecoder` 就 `send('JPG')`，服务端把这个
+  客户端标记成 `wantJpeg`：**H.264 不再发给它**（`pushVideo` 里跳过），只推 JPEG。
+- 每个页面只留**最新一帧**（`jpegLatest`），车机网速跟不上时宁可跳帧，不能让队列涨。
+- 帧率/质量沿用 `Prefs.browserFps/browserMaxWidth/browserQuality`（15fps / 1920 / 70），
+  这三个键在 V216 删掉 MJPEG 时一起删了，这一版恢复。
+
+### 196.4 明文直服：同一个端口上的第二种服务
+
+Tesla 不认自签证书，只能走 http。所以 5678 上多了一条分支：
+
+```
+首字节 0x16  → 转发给内部 SSLServerSocket（https，WebCodecs）
+其余（GET …）→ plainServing ? 直接以明文服务 : 307 到 https
+```
+
+`plainServing` 只在 Tesla 兼容真的生效时（开关 + 地址实测在）才为 true，其余时候
+普通浏览器打 http 仍然是 307 跳转。
+
+### 196.5 已知边界（都写进了界面说明和日志）
+
+- 占用本用户的 VPN 槽位，不能和真正的 VPN 同时用（系统限制）。
+- `6.6.6.6` 是公网地址形式：地址/路由一旦被系统回收，客户端的包可能发往上游。
+  所以界面状态看的是「地址实测在不在」，不是「开关是不是开的」。
+- 部分 ROM 会在热点侧丢弃发往非本网段地址的包 —— 那种机器上本模式无效。
+- JPEG 那条链路帧率就是 10~15fps，看导航、点按钮够用，看视频不如 https 那条。
+
+### 196.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **150 classes**（+TeslaVpnService，+恢复的 FramePump） |
+| `build-test.sh` | **505 / 0** |
+| 页面桩（九种场景） | 36 / 36 / 39 / 38 / 36 / 36 / 36 / 36 / 14，全 0 失败 |
+| APK | 1.451 MB（V221，+4KB） |
+
+页面桩里改了两条断言：没有 WebCodecs 时不再是「什么都不建」，而是 `/dec=jpg/`
+且必须发出 `JPG`；MSE 那条「一次 append 都不该发生」的原样留着。
+
+真机待验：授权 → 6.6.6.6 出现在接口上 → 车机打开 `http://6.6.6.6:5678` 能出画、
+能触摸、有声音；关闭后 https 那条不受影响。

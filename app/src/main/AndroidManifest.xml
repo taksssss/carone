@@ -122,5 +122,20 @@
             android:name="com.taksss.carlinkmonitor.KeepAliveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!--
+            Tesla 兼容（免 Root）：只是借 VpnService 把 6.6.6.6 加成本机地址，
+            不转发任何流量。必须有 BIND_VPN_SERVICE 权限 + 那个 intent-filter，
+            否则 VpnService.prepare() 找不到目标，系统也不会把它当 VPN 处理。
+            exported=false：授权由本应用的 Activity 发起，没有对外入口。
+        -->
+        <service
+            android:name="com.taksss.carlinkmonitor.TeslaVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

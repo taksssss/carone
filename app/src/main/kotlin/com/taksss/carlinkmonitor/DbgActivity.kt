@@ -308,6 +308,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 「画面通路」那一行的值（压缩帧直传 / 有没有人在放声音）。 */
     private var browserPathText: TextView? = null
 
+    /** JPEG 帧泵：只在 Tesla 兼容模式（没有 WebCodecs 的那条链路）里跑。 */
+    private var pump: FramePump? = null
+
+    /** Tesla 兼容那行的开关（授权回调里要回滚它的状态）。 */
+    private var teslaRowSwitch: M3Switch? = null
+
+    /** Tesla 兼容那一行下面的说明（地址就绪后要改文案）。 */
+    private var teslaSubText: TextView? = null
+
+    /** 上一轮 tick 时 6.6.6.6 在不在。变一次就重启一次解码（解不解码取决于它）。 */
+    private var teslaWasRunning = false
+
 
     /**
      * 浏览器**全屏时**的尺寸（物理像素），`0,0` = 还没报过。
@@ -1436,6 +1448,78 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun browserPass(): Boolean = prefs?.browserMode() == true && web != null
 
     /**
+     * Tesla 兼容真的生效了没有：开关打开 **且** 6.6.6.6 确实在本机网卡上。
+     *
+     * 只认实测，不认开关 —— 授权被撤、ROM 回收接口时开关还亮着，但地址已经没了。
+     */
+    private fun teslaActive(): Boolean =
+        (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
+
+    /** 打开 / 关闭 Tesla 兼容（含 VPN 授权那一跳）。 */
+    private fun applyTeslaCompat() {
+        val on = prefs?.teslaCompat() ?: false
+        if (!on) {
+            TeslaVpnService.stop(this)
+            web?.plainServing = false
+            refreshTeslaRow()
+            return
+        }
+        val perm = TeslaVpnService.requestPermission(this)
+        if (perm != null) {
+            // 第一次用要用户在系统对话框里点「确定」，结果在 onActivityResult 里
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(perm, REQ_TESLA_VPN)
+            } catch (t: Throwable) {
+                AppLog.w("WEB", "Cannot ask for VPN permission: " + t.javaClass.simpleName)
+                prefs?.setTeslaCompat(false)
+                teslaRowSwitch?.setChecked(false, false)
+            }
+            return
+        }
+        TeslaVpnService.start(this)
+        // 地址要过一会儿才真的出现在网卡上，这里先按「打算给明文」设上；
+        // 每秒的 tick 会按 teslaActive() 再校准一次
+        web?.plainServing = true
+        refreshTeslaRow()
+    }
+
+    /** 刷新 Tesla 那一行的说明文字（每秒跟着 tick 走）。 */
+    private fun refreshTeslaRow() {
+        val on = prefs?.teslaCompat() ?: false
+        val running = TeslaVpnService.running
+        // 开关与真实状态对齐（授权被撤时系统会让 running 变 false）
+        teslaRowSwitch?.let { if (it.isChecked() != on) it.setChecked(on, false) }
+        web?.plainServing = on && running
+        if (running != teslaWasRunning) {
+            teslaWasRunning = running
+            // 本机解不解码完全取决于它：开着要出 JPEG（必须本机解码抓帧），
+            // 关着就回到「只转发、零解码」。切换一次就重启一次解码。
+            if (browserPass()) {
+                if (running) {
+                    restartVideo("tesla on")
+                } else {
+                    stopPump()
+                    restartVideo("tesla off")
+                }
+            }
+        }
+        val t = teslaSubText ?: return
+        val text = when {
+            !on -> "只认固定地址的车机浏览器（Tesla）用它。关闭时不影响上面的地址。"
+            running -> {
+                val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+                "车机浏览器打开 http://" + TeslaVpnService.ADDRESS + ":" + port +
+                    "\n（明文 http，画面走 JPEG 压缩帧）"
+            }
+            else -> "正在配置 " + TeslaVpnService.ADDRESS + "…没反应就检查系统里的 VPN 授权"
+        }
+        if (t.text.toString() != text) {
+            t.text = text
+        }
+    }
+
+    /**
      * 让拼帧器丢掉半张图、等下一个关键帧重新对齐。
      *
      * **浏览器模式下直接不做**：本机没有解码器，页面是按「关键帧 → P 帧」自己起播的，
@@ -1556,7 +1640,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
-        if (browserPass()) {
+        if (browserPass() && !teslaActive()) {
             // **浏览器模式本机不解码。**
             //
             // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面用
@@ -1564,6 +1648,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 明文 http 与那条 MediaSource 缓冲播放，现在只剩这一条路。
             AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
             return
+        }
+        if (browserPass()) {
+            // Tesla 兼容：那条链路是明文 http，Chromium 在非安全上下文里不给
+            // VideoDecoder，页面只能看 JPEG。要抓帧就得先有画面 —— 所以本机照常
+            // 解码到 SurfaceView，再让帧泵用 PixelCopy 抓下来。
+            AppLog.i("WEB", "Tesla compat: decoding locally so the JPEG pump has a picture")
+            attachPump()
+        } else {
+            stopPump()
         }
         if (useM3) {
             surfaceView?.let { m3?.start(it) }
@@ -4627,6 +4720,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
             })
             w.start()
+            // 明文直服只在 Tesla 兼容生效时打开（其余情况明文请求一律 307 到 https）
+            w.plainServing = teslaActive()
             web = w
         }
         AppLog.i("WEB", "Browser video path: compressed frames forwarded to the page (WebCodecs)")
@@ -4726,7 +4821,56 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
 
+    /**
+     * Tesla 兼容专用：把投屏画面抓成 JPEG 推给页面。
+     *
+     * **为什么这里要本机解码**：那条链路是明文 http，Chromium 在非安全上下文里
+     * 不给 `VideoDecoder`，页面只能看 JPEG。要抓帧就得先有画面，所以本机照常解码
+     * 到 SurfaceView，再用 `PixelCopy` 抓下来 —— 这条路线的代价是 CPU，只在
+     * Tesla 兼容打开时才走。
+     */
+    private fun attachPump() {
+        val sv = surfaceView ?: return
+        val w = web ?: return
+        if (pump != null) {
+            pump?.stop()
+            pump = null
+        }
+        val p = FramePump(
+            prefs?.browserFps() ?: 15,
+            prefs?.browserMaxWidth() ?: 1920,
+            prefs?.browserQuality() ?: 70
+        ) { jpeg -> w.publish(jpeg) }
+        p.start(sv)
+        pump = p
+        AppLog.i("WEB", "Tesla compat: JPEG pump started")
+    }
+
+    private fun stopPump() {
+        pump?.stop()
+        pump = null
+    }
+
+    @Deprecated("手写 Activity，回调只走 startActivityForResult")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_TESLA_VPN) {
+            return
+        }
+        if (resultCode == RESULT_OK) {
+            TeslaVpnService.start(this)
+            web?.plainServing = true
+        } else {
+            // 拒绝授权：把开关退回去，别留一个「开着但没地址」的状态
+            prefs?.setTeslaCompat(false)
+            teslaRowSwitch?.setChecked(false, false)
+            notifyUser("没有得到 VPN 授权，Tesla 兼容用不了")
+        }
+        refreshTeslaRow()
+    }
+
     private fun stopBrowser() {
+        stopPump()
         web?.stop()
         web = null
         ui.removeCallbacks(browserTick)
@@ -4886,6 +5030,29 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         addrLp.topMargin = Ui.dp(this, 2f)
         body.addView(addr, addrLp)
 
+        // ------------------------------------------------ Tesla 兼容
+        Ui.section(body, this, "Tesla 兼容")
+        val tesla = Ui.card(this)
+        val tRow = Ui.switchRow(
+            this, "Tesla 兼容（免 Root）", null, prefs?.teslaCompat() ?: false
+        ) { _, checked ->
+            prefs?.setTeslaCompat(checked)
+            applyTeslaCompat()
+        }
+        teslaRowSwitch = tRow.toggle
+        tesla.addView(tRow.view)
+        Ui.divider(tesla, this)
+        val tAddr = TextView(this)
+        tAddr.setTextColor(Ui.ON_SURFACE_VARIANT)
+        tAddr.textSize = 12f
+        tAddr.setLineSpacing(Ui.dp(this, 3f).toFloat(), 1f)
+        tAddr.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 12f))
+        teslaSubText = tAddr
+        tesla.addView(tAddr)
+        val teslaLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        teslaLp.topMargin = Ui.dp(this, 2f)
+        body.addView(tesla, teslaLp)
+
         // ------------------------------------------------ 说明
         Ui.section(body, this, "说 明")
         val help = Ui.card(this)
@@ -4896,13 +5063,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         helpText.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
         helpText.text = "本机不显示画面：触摸、滚轮、双指都在浏览器里操作。\n"
             .plus("声音由浏览器播放，本机保持静音。\n")
-            .plus("页面用 WebCodecs 解码，浏览器版本要够新（Chrome / Edge 94 以上）；"
-                    + "太老的浏览器会提示「放不了画面」。")
+            .plus("https 地址用 WebCodecs 解码，浏览器版本要够新（Chrome / Edge 94 以上）。\n")
+            .plus("Tesla 兼容那条是明文 http：车机浏览器拿不到 WebCodecs，画面改走 JPEG，"
+                    + "帧率会低一些，但触摸、滚轮、双指和声音都不受影响。")
         help.addView(helpText)
         val helpLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         helpLp.topMargin = Ui.dp(this, 2f)
         body.addView(help, helpLp)
 
+        // 先把那一行文字填好，别等第一次 tick（1 秒后才刷）
+        refreshTeslaRow()
         return page
     }
 
@@ -5139,6 +5309,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
             // 否则用户照着旧地址打不开，还以为是服务挂了。
+            refreshTeslaRow()
             val before = browserAddrKey
             refreshBrowserAddresses()
             if (browserAddrKey != before) {
@@ -8285,6 +8456,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     companion object {
         private const val TAG = "DBG"
+
+        /** 向系统要 VPN 授权用的 requestCode（Tesla 兼容）。 */
+        private const val REQ_TESLA_VPN = 0x7E51
 
         /**
          * 「上次没走完」的标记文件。
