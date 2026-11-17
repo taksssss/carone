@@ -3841,7 +3841,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (System.currentTimeMillis() < sizePendingUntil) {
             val pl = plannedCastSize()
             if (pl[0] > 0 && pl[1] > 0) {
-                return "约 " + pl[0] + "×" + pl[1]
+                return pl[0].toString() + "×" + pl[1]
             }
         }
         // 浏览器模式下这一行讲的是「浏览器那一套」：投屏的实测尺寸（videoW/H）
@@ -3852,7 +3852,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 协商值同理：浏览器模式下这一行要走下面的 [plannedCastSize]（浏览器基准）
         val fmt = if (prefs?.browserMode() == true) null else link?.videoFormat()
         if (fmt != null && fmt[0] > 0 && fmt[1] > 0) {
-            return "约 " + fmt[0] + "×" + fmt[1]
+            return fmt[0].toString() + "×" + fmt[1]
         }
         // ★ 没连上时显示「按现在的设置会投多大」，不是「上一次投了多大」。
         //
@@ -3867,8 +3867,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (p[0] > 0 && p[1] > 0) {
             return p[0].toString() + "×" + p[1]
         }
-        // 连屏幕都拿不到（极早期）：只能退回上一次的实测值。同样不带后缀 ——
-        // 这一行在全站只出现两种形态：`1920×880` 和 `约 1920×880`。
+        // 连屏幕都拿不到（极早期）：只能退回上一次的实测值。
+        // 这一行在全站**只有一种形态**：`1920×880`。不加「约」「下次」这类前缀 ——
+        // 用户要的就是「多大」，多一个字都得多读一遍，而"这个数是目标还是实测"
+        // 对他没有意义。
         val lw = prefs?.lastCastW() ?: 0
         val lh = prefs?.lastCastH() ?: 0
         if (lw > 0 && lh > 0) {
@@ -4456,6 +4458,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
     private fun syncBrowserMode() {
+        // 换输出方式是「换一套设置重新谈」，不是「改了档等它生效」——
+        // 把改档那个窗口清掉，否则切过去之后的几秒里这一行会显示旧模式的
+        // 目标值，看着莫名其妙。
+        sizePendingUntil = 0
         val want = prefs?.browserMode() == true
         if (!want) {
             // 视口尺寸只属于浏览器模式：退出时清掉，免得状态卡上还留着上一次的比例
