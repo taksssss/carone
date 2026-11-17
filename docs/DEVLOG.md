@@ -18572,3 +18572,73 @@ https://10.8.0.2:8099
 - 浏览器 → 本地投屏：即使上一次重连还没收尾，也会补一次（日志
   `Reconnect is already running: queued another one after it` →
   `Running the queued reconnect`）。
+
+---
+
+## 第 194 章 删掉 WebRTC：7.16 MB → 1.38 MB
+
+### 194.1 体积构成
+
+`unzip -l` 一排序就很清楚：
+
+| 内容 | 大小 | 说明 |
+|---|---|---|
+| `lib/arm64-v8a/libjingle_peerconnection_so.so` | 11.7 MB（压缩后 5.64） | **占 APK 79%** |
+| `classes.dex` | 3.56 MB | 其中 media3 + guava 有 2740 个类，我们自己的代码 130 个 |
+| 其余 | 几十 KB | 图标、证书、manifest |
+
+实测只去掉 `.so`：**7.16 MB → 1.52 MB**。
+
+### 194.2 为什么删它
+
+它只服务 **http 8088 的 WebRTC** 那一条路。而现场日志里这条路从来没通过：
+
+```
+W/RTC: WebRTC video path skipped: no PeerConnectionFactory (init failed)
+```
+
+每轮会话都是这一行，然后 8088 退到 MediaSource 缓冲播放。也就是说 5.64 MB 换来的是
+「一个从没跑起来的兜底」，而且它要的那套东西还很重：浏览器模式重新开本机解码 →
+解到 OES 纹理 → 硬件 H.264 再编一次 → ICE/DTLS/SRTP 信令（140 章实测 13fps）。
+
+删掉之后：8088 只剩缓冲播放（MSE），8099 的 WebCodecs 主路完全不受影响。
+**media3 保留**（用户明确要求）—— 它是「media3 解码」这个可选模式用的。
+
+### 194.3 删了什么
+
+```
+Rtc.kt / RtcVideo.kt                     两个文件整删（-1.3k 行）
+DbgActivity    rtcVideo / rtcWanted / decodeOnRtc / rtcGaveUp / rtcFailCount
+               startRtcForBrowser() / ensureRtcVideo()
+               startDecoder 里的「解到 RTC 纹理」分支、surfaceDestroyed 里的豁免
+               onRtcOffer / rtcReady / onRtcCandidate 的实现
+WebBridge      Listener 里三个 RTC 方法、`RTC <offer>` → `ANS`，
+               现在老页面发 RTC 一律回 GO（让它重载成新页面）
+BrowserPage    整个 WebRTC 分块（var rtc / rtcStop / startRtcSink）、ANS/ERR 分支
+build.sh       塞 .so 那一步（附了恢复方法）
+fetch-deps.sh  不再拉 webrtc 的 aar
+proguard       4 条 org.webrtc / org.jni_zero 的 keep（注释里留了恢复清单）
+```
+
+`stateJson()` 里的 `"rtc"` 字段保留、恒为 0：诊断脚本按它判断「有没有这条路」，
+删字段会让老脚本报错。
+
+### 194.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 54 kt → **148 classes**（原来 56 kt / 154） |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 33 / 36 / 36，全 0 失败 |
+| **APK** | **1.38 MB**（原 7.16 MB，-81%） |
+
+出包 215（`VCODE` / `VBASE` 同时 +1，`0.3.0` 不变），签名不变（`aec0b047…`），
+APK 里已经没有 `lib/` 目录。
+
+### 194.5 代价与真机判据
+
+- http 8088 现在只有缓冲播放：`P dec=mse`。那条路的画质/延迟就是 MSE 的水平，
+  想干净就走 https 8099（WebCodecs）。
+- 如果车机浏览器上 8088 之前**真的**看到过流畅的 WebRTC 画面，说明这条路本身能通，
+  那删掉是错的 —— 把 `.so` 与 jar 放回 `libs/`，按 `proguard-rules.pro` 末尾注释
+  恢复 keep，再按 `build.sh` 里那段恢复打包即可。
