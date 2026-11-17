@@ -317,7 +317,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         // 靠的是本机起的一个 HTTP 服务（见 WebBridge）。
         outputRow = Ui.row(
             c, "输出方式", null,
-            if (p.browserMode()) "浏览器" else "投屏画面",
+            // 清除数据后 prefs 全是默认值 → 走这里。默认是**本地投屏**，
+            // 以前写的是「投屏画面」—— 那是窗口标题的名字，被当成了输出方式名。
+            if (p.browserMode()) "浏览器" else "本地投屏",
             true, picker = true
         ) { v -> a.onPickOutput(v) }
         outputRow.value?.setTextColor(Ui.PRIMARY)
