@@ -314,6 +314,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** Tesla 兼容那一行下面的说明（地址就绪后要改文案）。 */
     private var teslaSubText: TextView? = null
 
+    /** 「访问地址」那一行（改完要立刻反映出来）。 */
+    private var teslaAddrRow: Ui.Row? = null
+
+    /** 地址卡里的「端口」那一行。 */
+    private var browserPortRow: Ui.Row? = null
+
     /** 上一轮 tick 时 6.6.6.6 在不在。变一次就重启一次解码（解不解码取决于它）。 */
     private var teslaWasRunning = false
 
@@ -1477,6 +1483,111 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         refreshTeslaRow()
     }
 
+    /** 改 Tesla 访问地址：校验 → 落盘 → 重建 tun（地址变了只能重建）。 */
+    private fun askTeslaAddress() {
+        val cur = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS
+        askText("访问地址", cur, "例如 6.6.6.6") { v ->
+            val ip = v.trim()
+            if (!validTetherAddress(ip)) {
+                notifyUser("地址要用 IPv4（例如 192.168.229.1），且不能是 192.168.229.229")
+                false
+            } else {
+                prefs?.setTeslaAddress(ip)
+                if (prefs?.teslaCompat() == true) {
+                    // 先关再开：tun 上的地址是一次性建立的
+                    TeslaVpnService.stop(this)
+                    TeslaVpnService.start(this, ip)
+                }
+                teslaWasRunning = false
+                refreshTeslaRow()
+                true
+            }
+        }
+    }
+
+    /**
+     * 地址能不能用。
+     *
+     * 只收 IPv4 单播（车机浏览器按点分十进制输入），并且**不能等于占位 tun 的地址**
+     * `192.168.229.229` —— 那个地址我们自己已经用了，撞上就等于把占位接口变成业务入口。
+     */
+    private fun validTetherAddress(v: String): Boolean {
+        if (v.isEmpty() || v == "0.0.0.0" || v == "255.255.255.255") {
+            return false
+        }
+        if (v == "192.168.229.229") {
+            return false
+        }
+        val parts = v.split('.')
+        if (parts.size != 4) {
+            return false
+        }
+        for (p in parts) {
+            val n = p.toIntOrNull() ?: return false
+            if (n < 1 || n > 254) {
+                return false
+            }
+        }
+        // 回环、组播、链路本地都不该出现在车机的地址栏里
+        val first = parts[0].toIntOrNull() ?: return false
+        return first != 127 && first < 224
+    }
+
+    /** 改浏览器端口：校验 → 落盘 → 重启监听（旧端口上的页面会断开，需重新打开）。 */
+    private fun askBrowserPort() {
+        val cur = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+        askText("端口", "" + cur, "1024 ~ 65535") { v ->
+            val n = v.trim().toIntOrNull()
+            val reserved = intArrayOf(7240, 8240, 9240, 9241, 9242, 9340, 9440)
+            if (n == null || n < 1024 || n > 65535 || reserved.contains(n)) {
+                notifyUser("端口要在 1024 ~ 65535 之间，且不能占用车联自己的端口")
+                false
+            } else {
+                prefs?.setBrowserPort(n)
+                restartBrowserServer()
+                true
+            }
+        }
+    }
+
+    /** 换端口后必须重建监听：WebBridge 的端口是构造参数。 */
+    private fun restartBrowserServer() {
+        val wasOn = prefs?.browserMode() == true
+        stopBrowser()
+        if (wasOn) {
+            startBrowser()
+        }
+        browserAddrKey = ""
+        refreshBrowserAddresses()
+        notifyUser("端口已改成 " + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT)
+                + "，请用新地址重新打开页面")
+    }
+
+    /**
+     * 一个最小的文本输入框。
+     *
+     * 系统的 `AlertDialog` + `EditText`：这两项一年改不了几次，自己画一套输入法弹层
+     * 不划算。回调返回 false 表示校验没过（对话框已经关了，提示由调用方给）。
+     */
+    private fun askText(title: String, value: String, hint: String, onOk: (String) -> Unit) {
+        val pad = Ui.dp(this, 20f)
+        val input = android.widget.EditText(this)
+        input.setText(value)
+        input.hint = hint
+        input.setSingleLine(true)
+        input.setTextSize(16f)
+        input.setSelection(input.text.length)
+        val box = android.widget.FrameLayout(this)
+        box.setPadding(pad, Ui.dp(this, 8f), pad, 0)
+        box.addView(input, android.widget.FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("确定") { _, _ -> onOk(input.text.toString().trim()) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     /**
      * 跳到系统的「个人热点」设置。
      *
@@ -1515,14 +1626,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         val t = teslaSubText ?: return
         val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
-        val url = "https://" + TeslaVpnService.ADDRESS + ":" + port
+        val addr = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS
+        val url = "https://" + addr + ":" + port
+        teslaAddrRow?.value?.text = addr
+        browserPortRow?.value?.text = "" + port
         val text = when {
-            !on -> "只认固定地址的车机浏览器（Tesla）用它。打开后 " + TeslaVpnService.ADDRESS +
+            !on -> "只认固定地址的车机浏览器（Tesla）用它。打开后 " + addr +
                 " 就是这台手机，上面的地址照旧可用。"
             running -> "① 打开手机热点，让车机连上这个热点\n" +
                 "② 车机浏览器打开 " + url + "\n" +
                 "③ 首次会提示自签证书：点「高级 → 继续前往」即可"
-            else -> "正在配置 " + TeslaVpnService.ADDRESS +
+            else -> "正在配置 " + addr +
                 "…没反应就检查系统里的 VPN 授权（部分系统会在锁屏后收回）"
         }
         if (t.text.toString() != text) {
@@ -4425,26 +4539,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
         // 点一下才展开其余 —— 多行会把卡片撑得很高，而多数时候第一条就通
         val base = if (browserUrlExpanded) all else all.take(1)
-        // Tesla 兼容生效时，**热点那一条换成 6.6.6.6**：车机浏览器只认它。
-        // 没有热点条目（比如现在没开热点）就补一条在最前面 —— 车机要用的就是它。
+        // Tesla 兼容生效时**只显示一条**：车机浏览器只认那个固定地址，多给几条
+        // 只会让人犹豫「该打哪个」。点「查看全部」才把局域网地址也铺开。
         val teslaOn = (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
-        val shown = if (!teslaOn) {
-            base
-        } else {
-            val mapped = base.map { e ->
-                if (e.kind == LanAddresses.Kind.HOTSPOT) {
-                    e.copy(address = TeslaVpnService.ADDRESS)
-                } else {
-                    e
-                }
-            }
-            if (mapped.any { it.address == TeslaVpnService.ADDRESS }) {
-                mapped
-            } else {
-                listOf(
-                    LanAddresses.Entry("热点", TeslaVpnService.ADDRESS, LanAddresses.Kind.HOTSPOT, true)
-                ) + mapped
-            }
+        val teslaEntry = LanAddresses.Entry(
+            "热点", prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS,
+            LanAddresses.Kind.HOTSPOT, true
+        )
+        val shown = when {
+            !teslaOn -> base
+            browserUrlExpanded -> listOf(teslaEntry) + all
+            else -> listOf(teslaEntry)
         }
         val list = browserAddrList
         if (list != null) {
@@ -4999,6 +5104,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             .plus("地址打不开：先确认车机和这台手机在同一个 Wi-Fi，"
                     + "或者车机连的是本机热点。")
         addr.addView(cert)
+        Ui.divider(addr, this)
+        // 端口也可改：5678 只是默认值（避开 CarLife 那七个口）
+        val portRow = Ui.row(
+            this, "端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT), true, true
+        ) { askBrowserPort() }
+        browserPortRow = portRow
+        addr.addView(portRow.view)
         val addrLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         addrLp.topMargin = Ui.dp(this, 2f)
         body.addView(addr, addrLp)
@@ -5007,7 +5119,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         Ui.section(body, this, "Tesla 兼容")
         val tesla = Ui.card(this)
         val tRow = Ui.switchRow(
-            this, "Tesla 兼容（免 Root）", null, prefs?.teslaCompat() ?: false
+            this, "Tesla 兼容", null, prefs?.teslaCompat() ?: false
         ) { _, checked ->
             prefs?.setTeslaCompat(checked)
             applyTeslaCompat()
@@ -5022,6 +5134,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         tAddr.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 12f))
         teslaSubText = tAddr
         tesla.addView(tAddr)
+        Ui.divider(tesla, this)
+        // 访问地址可改：有的车机认别的地址，或者 6.6.6.6 在自家网络里已被占用
+        val addrRow = Ui.row(
+            this, "访问地址", null,
+            prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS, true, true
+        ) { askTeslaAddress() }
+        teslaAddrRow = addrRow
+        tesla.addView(addrRow.view)
         // 热点那一跳做成可点的：很多人找不到「个人热点」在哪一级菜单里
         Ui.divider(tesla, this)
         val hotspot = TextView(this)

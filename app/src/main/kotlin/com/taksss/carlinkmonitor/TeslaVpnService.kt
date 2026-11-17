@@ -8,7 +8,7 @@ import android.system.OsConstants
 import java.net.NetworkInterface
 
 /**
- * Tesla 兼容（免 Root）：让 `6.6.6.6` 成为**本机地址**。
+ * Tesla 兼容：让一个固定地址（默认 `6.6.6.6`）成为**本机地址**。
  *
  * ## 它要解决的是哪一步
  *
@@ -16,7 +16,7 @@ import java.net.NetworkInterface
  * 热点网段里是 `192.168.x.x` —— 车机照着那个地址打过来，手机的网卡上根本没有它，
  * 包进来就被丢了。
  *
- * ## 怎么做到「免 Root」
+ * ## 怎么做到不需要 root
  *
  * 用公开的 [VpnService.Builder] 建一个 tun，把 `6.6.6.6/32` 加在**地址**上、
  * 同时加一条 `6.6.6.6/32` 的路由。这一步只是让内核认为「这是我自己拥有的地址」，
@@ -55,7 +55,7 @@ class TeslaVpnService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val addr = intent?.getStringExtra(EXTRA_ADDRESS) ?: ADDRESS
+        val addr = intent?.getStringExtra(EXTRA_ADDRESS) ?: DEFAULT_ADDRESS
         apply(addr)
         return START_NOT_STICKY
     }
@@ -75,8 +75,8 @@ class TeslaVpnService : VpnService() {
             address = if (present) addr else null
             running = present
             if (present) {
-                AppLog.i("WEB", "Tesla compat: " + addr + " is a local address now"
-                        + " (browser page: https://" + addr + ":" + WebBridge.DEFAULT_PORT + ")")
+                // 端口由浏览器模式的设置决定，这里不猜（日志里那份可能是旧值）
+                AppLog.i("WEB", "Tesla compat: " + addr + " is a local address now")
             } else {
                 AppLog.w("WEB", "Tesla compat: the system did not keep " + addr
                         + " as a local address")
@@ -162,7 +162,7 @@ class TeslaVpnService : VpnService() {
 
     companion object {
         /** 车机浏览器要求的固定地址。 */
-        const val ADDRESS = "6.6.6.6"
+        const val DEFAULT_ADDRESS = "6.6.6.6"
 
         /** 第二个 tun 的地址：只为了把「活动 VPN」让出去，不承载任何流量。 */
         private const val PLACEHOLDER_ADDRESS = "192.168.229.229"
@@ -183,7 +183,7 @@ class TeslaVpnService : VpnService() {
         /** 需要用户授权时返回一个必须 startActivityForResult 的 Intent，否则 null。 */
         fun requestPermission(ctx: Context): Intent? = VpnService.prepare(ctx)
 
-        fun start(ctx: Context, addr: String = ADDRESS) {
+        fun start(ctx: Context, addr: String = DEFAULT_ADDRESS) {
             val i = Intent(ctx, TeslaVpnService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_ADDRESS, addr)

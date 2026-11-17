@@ -127,14 +127,32 @@ internal class Prefs(c: Context) {
     /** 浏览器模式的端口。默认 5678，避开 CarLife 自己那七个端口。 */
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
 
+    fun setBrowserPort(v: Int) {
+        sp.edit().putInt("browserPort", v).commit()
+    }
+
     /**
-     * Tesla 兼容（免 Root）：把 6.6.6.6 变成本机地址，车机用 http 打开。
+     * Tesla 兼容：把可配置的固定地址变成本机地址，车机浏览器照常走 https 打开。
      *
      * 为什么是「本机地址」而不是转发：车机浏览器只认这个固定地址，而手机的
      * 热点网段是 192.168.x.x —— 让它也属于本机，监听 0.0.0.0 的服务就自然能收到。
      * 见 [TeslaVpnService]。
      */
     fun teslaCompat(): Boolean = sp.getBoolean("teslaCompat", false)
+
+    /**
+     * Tesla 兼容用的访问地址。默认 `6.6.6.6`（Tesla 车机固定访问它）。
+     *
+     * 可改：有的车机认的是别的地址，或者家里的网络里 6.6.6.6 已经被占用。
+     * 改完要重建 tun —— 见 `TeslaVpnService.start`。
+     */
+    fun teslaAddress(): String =
+        sp.getString("teslaAddress", TeslaVpnService.DEFAULT_ADDRESS)
+            ?.takeIf { it.isNotBlank() } ?: TeslaVpnService.DEFAULT_ADDRESS
+
+    fun setTeslaAddress(v: String) {
+        sp.edit().putString("teslaAddress", v).commit()
+    }
 
     fun setTeslaCompat(v: Boolean) {
         sp.edit().putBoolean("teslaCompat", v).commit()
