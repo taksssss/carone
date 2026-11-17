@@ -215,8 +215,8 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         // 四个动作**两行摆**，**同一套样式**（54dp 胶囊、同字号、同圆角），只换配色：
         //
-        //   [ 进入投屏 ][ 重连 ]      实心强调 / 强调淡底
-        //   [  断开   ][  退出 ]      中性底   / 错误淡底
+        //   [ 进入投屏 ][ 重连 ]      实心强调 / 中性底
+        //   [  断开   ][  退出 ]      中性底   / 中性底 + 错误色字
         //
         // 为什么不排成一行四颗：一行里每个只剩 80dp 左右，「进入投屏」会被挤到折行；
         // 四颗轻重也不分，拇指容易按到隔壁那颗（按错「退出」= 会话没了）。
@@ -236,7 +236,10 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         rowMain.orientation = LinearLayout.HORIZONTAL
         acts.addView(rowMain, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
         rowMain.addView(primary, LinearLayout.LayoutParams(0, hp, 1f))
-        reconBtn = actionPill(c, "重连", Ui.PRIMARY_CONTAINER, Ui.ON_PRIMARY_CONTAINER) {
+        // 三个次要动作**同一个底色**：再按「强调淡底 / 中性 / 错误淡底」分三色就太花了，
+        // 一屏四个色块看不出哪个是哪个。只有「退出」把**字**染成错误色 ——
+        // 它是唯一会结束会话的动作，靠颜色提醒就够了，不用再换一整块底。
+        reconBtn = actionPill(c, "重连", Ui.CONTAINER_HIGHEST, Ui.TEXT) {
             a.onReconnect()
         }
         val mid = LinearLayout.LayoutParams(0, hp, 1f)
@@ -250,7 +253,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         endLp.topMargin = Ui.dp(c, 8f)
         acts.addView(rowEnd, endLp)
         stopBtn = actionPill(c, "断开", Ui.CONTAINER_HIGHEST, Ui.TEXT) { a.onDisconnect() }
-        quit = actionPill(c, "退出", Ui.ERROR_CONTAINER, Ui.ON_ERROR_CONTAINER) { a.onQuit() }
+        quit = actionPill(c, "退出", Ui.CONTAINER_HIGHEST, Ui.ERROR) { a.onQuit() }
         rowEnd.addView(stopBtn, LinearLayout.LayoutParams(0, hp, 1f))
         val lq = LinearLayout.LayoutParams(0, hp, 1f)
         lq.leftMargin = Ui.dp(c, 8f)

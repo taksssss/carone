@@ -291,6 +291,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var browserPathText: TextView? = null
 
     /**
+     * 「免证书入口」那一行。
+     *
+     * 它和第一条地址**必须同源**：两处各调一次地址发现，热点刚开关的那一秒可能
+     * 拿到两张不同的表 —— 上面写 192.168.1.23、下面写 192.168.43.1，一个通一个不通。
+     * 所以两条文本都由 [refreshBrowserAddresses] 用同一次结果一起刷。
+     */
+    private var browserPlainText: TextView? = null
+
+
+    /**
      * 浏览器**全屏时**的尺寸（物理像素），`0,0` = 还没报过。
      *
      * 浏览器模式下这就是「车机那块屏有多大」：[encodeScreenSize] 直接返回它，
@@ -2512,6 +2522,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         browserUrlText = null
         browserStatText = null
         browserPathText = null
+        browserPlainText = null
+        browserPlainText = null
         // 触摸只在这一层响应：首页/设置页上的滑动不该被换算成车联坐标
         cast.setOnTouchListener { v, e -> onRootTouch(v, e) }
         cast.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyLayerSize() }
@@ -4277,9 +4289,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun browserHost(): String = browserEntries().firstOrNull()?.address ?: "127.0.0.1"
 
-    /** 车机浏览器要打开的地址（首选那个）。现在只有 HTTPS 一条路，端口就是 8099。 */
-    private fun browserUrl(): String = "https://" + browserHost() + ":" + browserPort()
-
     /**
      * 浮层上显示的地址：**全部列出**，一行一个，后面标来源。
      *
@@ -4287,9 +4296,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 那条不通（换了网 / 热点刚开）时他连第二条都不知道存在。地址本来就不多
      * （通常 1~3 条），全列出来最省事，代价只是状态卡高两行。
      */
-    private fun browserUrls(): String {
-        // 一块网卡都没有时退回回环（车机浏览器和本机是同一台设备才可能）
-        val all = browserEntries().ifEmpty { listOf(LanAddresses.loopbackOnly()) }
+    private fun browserUrls(all: List<LanAddresses.Entry>): String {
         // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
         // 点一下才列出其余候选 —— 多行会把状态卡撑得很高，而多数时候第一条就通
         val shown = if (browserUrlExpanded) all else all.take(1)
@@ -4298,17 +4305,65 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (sb.isNotEmpty()) {
                 sb.append("\n")
             }
+            // 每条地址下面跟一句**「这个地址什么时候连得上」**（wheelplay 也是这么提示的）。
+            // 光给 IP 没用：用户看到 192.168.43.1 不知道是"车机连我热点"才能用，
+            // 看到 10.8.x.x（VPN）更不知道它根本不通。
             sb.append("https://").append(e.address).append(":").append(browserPort())
-                .append("（").append(e.source).append("）")
+                .append("\n  ").append(browserReach(e.kind))
+                .append("（").append(e.iface).append("）")
         }
-        // 证书提示和「免证书入口」都搬到下面那张说明卡里了：这行只放地址本身，
-        // 否则一段等宽字里混着两种语气，既不像地址也不像说明。
+        // 这一行只放地址本身 + 一句「怎么连得上」：证书怎么放行、免证书入口
+        // 都在这一张卡下面，混在这段等宽字里既不像地址也不像说明。
         if (!browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("点这里看全部 ").append(all.size).append(" 个地址")
         } else if (browserUrlExpanded && all.size > 1) {
             sb.append("\n").append("收起")
         }
         return sb.toString()
+    }
+
+    /** 现在能当浏览器入口的地址（一块网卡都没有时退回回环）。 */
+    private fun browserEntriesNow(): List<LanAddresses.Entry> =
+        browserEntries().ifEmpty { listOf(LanAddresses.loopbackOnly()) }
+
+    /**
+     * 把「地址行」和「免证书入口」用**同一次**地址发现结果一起刷。
+     *
+     * 点展开、进页面、每秒定时都走这里 —— 两处必须永远是同一台机器的同一个 IP。
+     */
+    private fun refreshBrowserAddresses() {
+        val all = browserEntriesNow()
+        val t = browserUrls(all)
+        val u = browserUrlText
+        if (u != null && u.text.toString() != t) {
+            u.text = t
+        }
+        val host = all.firstOrNull()?.address ?: "127.0.0.1"
+        // 免证书入口跟第一行**同一个 IP**，只换协议和端口
+        val plain = "免证书入口 http://" + host + ":" + WebBridge.PLAIN_PORT +
+            "（和上面同一个地址，免证书；走 WebRTC，浏览器不支持时退缓冲播放）"
+        val ph = browserPlainText
+        if (ph != null && ph.text.toString() != plain) {
+            ph.text = plain
+        }
+    }
+
+    /**
+     * 这个网络类型「通常能不能连上」，一句话说清怎么连。
+     *
+     * 判断依据只有一条：车机浏览器和本机得在**同一个可用局域网**里。
+     * Wi-Fi / 网线 / 热点都能满足；VPN、移动网络、P2P 基本不行 ——
+     * 那些地址排在后头，是给「万一」用的，但必须写清楚。
+     */
+    private fun browserReach(kind: LanAddresses.Kind): String = when (kind) {
+        LanAddresses.Kind.WIFI -> "同一 Wi-Fi 下通常可用"
+        LanAddresses.Kind.ETHERNET -> "同一网线下通常可用"
+        LanAddresses.Kind.HOTSPOT -> "车机连本机热点时可用"
+        LanAddresses.Kind.USB -> "USB 网络共享时可用（少见）"
+        LanAddresses.Kind.P2P -> "Wi-Fi 直连时可用"
+        LanAddresses.Kind.OTHER -> "不一定能连上"
+        LanAddresses.Kind.VPN -> "多半连不上（VPN 地址）"
+        LanAddresses.Kind.CELLULAR -> "连不上（移动网络）"
     }
 
     /**
@@ -4332,15 +4387,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
     private fun pickOutputMode(anchor: View) {
-        val items = arrayOf("投屏画面（本机显示）", "浏览器（车机浏览器打开）")
+        // 选项只留名字：括号里那两句解释在正常态根本用不上，反而把下拉框撑得很宽
+        val items = arrayOf("投屏画面", "浏览器")
         val cur = if (prefs?.browserMode() == true) 1 else 0
         Ui.dropdown(this, anchor, items, cur) { idx ->
             val browser = idx == 1
             if (prefs?.browserMode() == browser) {
-                // 选的还是当前那个：不重启服务，但把地址再报一遍 —— 用户点它多半是想看地址
-                if (browser) {
-                    alert("浏览器模式已开启\n\n在车机的浏览器里打开：\n" + browserUrl())
-                }
+                // 选的还是当前那个：不重启服务、也不弹框。
+                // 地址在「浏览器」那一页上写着（点主页面的输出方式就能看到），
+                // 这里再弹一个「已开启 + 地址」纯属重复。
                 return@dropdown
             }
             prefs?.setBrowserMode(browser)
@@ -4361,14 +4416,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 AppLog.i(TAG, "Output mode changed: reconnecting so the new size/channel takes effect")
                 reconnect()
             }
-            if (browser) {
-                alert("浏览器模式已开启"
-                        + (if (reconnectNow) "\n\n正在用新的分辨率重新连接…" else "")
-                        + "\n\n在车机的浏览器里打开：\n" + browserUrl()
-                        + "\n\n本机不再显示投屏画面；触摸在浏览器里点，会回传到手机上。")
-            } else {
-                hint(if (reconnectNow) "已改回投屏画面，正在用新的分辨率重新连接…"
-                     else "已改回投屏画面")
+            // **不再弹提示框**：地址、证书怎么放行、本机不出画面这些，浏览器页上
+            // 三张卡写得比弹窗清楚；切换本身也已经由下面这条短提示交代了。
+            if (reconnectNow) {
+                hint(if (browser) "已切到浏览器模式，正在用新的分辨率重新连接…"
+                     else "已改回投屏画面，正在用新的分辨率重新连接…")
             }
         }
     }
@@ -5012,7 +5064,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 默认只给排第一的那条（与 wheelplay 的取法一致），点一下展开其余，再点收起
         url.setOnClickListener {
             browserUrlExpanded = !browserUrlExpanded
-            browserUrlText?.text = browserUrls()
+            refreshBrowserAddresses()
         }
         browserUrlText = url
         addr.addView(url)
@@ -5022,8 +5074,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         cert.textSize = 12f
         cert.setLineSpacing(Ui.dp(this, 3f).toFloat(), 1f)
         cert.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 14f))
-        cert.text = "首次打开会提示自签证书：点「高级 → 继续前往」即可。"
+        cert.text = "首次打开会提示自签证书：点「高级 → 继续前往」即可。\n"
+            .plus("地址打不开：先确认车机和这台手机在同一个 Wi-Fi，"
+                    + "或者车机连的是本机热点。")
         addr.addView(cert)
+        Ui.divider(addr, this)
+        // 免证书入口放在地址卡里（不放在下面的说明卡）：它和上面那条是**同一个 IP**，
+        // 放一起才能一眼看出「原来还有一条不用点证书的」。
+        val plain = TextView(this)
+        plain.setTextColor(Ui.PRIMARY)
+        plain.textSize = 12f
+        plain.setLineSpacing(Ui.dp(this, 3f).toFloat(), 1f)
+        plain.setPadding(padH, Ui.dp(this, 12f), padH, Ui.dp(this, 12f))
+        browserPlainText = plain
+        addr.addView(plain)
         val addrLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         addrLp.topMargin = Ui.dp(this, 2f)
         body.addView(addr, addrLp)
@@ -5036,10 +5100,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         helpText.textSize = 13f
         helpText.setLineSpacing(Ui.dp(this, 5f).toFloat(), 1f)
         helpText.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
+        // 免证书入口放到地址卡里了（它和第一条地址是同一个 IP，要一起变）
         helpText.text = "本机不显示画面：触摸、滚轮、双指都在浏览器里操作。\n"
-            .plus("声音由浏览器播放，本机保持静音。\n")
-            .plus("免证书入口 http://" + browserHost() + ":" + WebBridge.PLAIN_PORT
-                    + "（走 WebRTC，浏览器不支持时退缓冲播放）。")
+            .plus("声音由浏览器播放，本机保持静音。")
         help.addView(helpText)
         val helpLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         helpLp.topMargin = Ui.dp(this, 2f)
@@ -5083,7 +5146,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         topArea?.bringToFront()
         // 提示胶囊也提到页面之上，并抬高底距 —— 底下那排按钮会把它压住、挡住
         raiseHintForBrowserPage(true)
-        browserUrlText?.text = browserUrls()
+        refreshBrowserAddresses()
         ui.removeCallbacks(browserTick)
         ui.post(browserTick)
     }
@@ -5280,14 +5343,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
             }
             // 地址每秒跟着刷新：热点是随时开关的，地址变了要立刻反映出来，
-            // 否则用户照着旧地址打不开，还以为是服务挂了
-            val u = browserUrlText
-            if (u != null) {
-                val now = browserUrls()
-                if (u.text.toString() != now) {
-                    u.text = now
-                    AppLog.i("WEB", "Browser address -> " + now.replace("\n", " / "))
-                }
+            // 否则用户照着旧地址打不开，还以为是服务挂了。
+            // 免证书入口和它同源，一起刷（见 [refreshBrowserAddresses]）。
+            val before = browserUrlText?.text?.toString()
+            refreshBrowserAddresses()
+            val after = browserUrlText?.text?.toString()
+            if (before != null && before != after) {
+                AppLog.i("WEB", "Browser address -> " + (after ?: "").replace("\n", " / ")
+                        + " | plain port " + WebBridge.PLAIN_PORT)
             }
             ui.postDelayed(this, 1000)
         }
