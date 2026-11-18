@@ -71,6 +71,17 @@ class WebBridge(
         /** 给页面的状态串（分辨率、是否在投），浏览器用来判断要不要提示「还没连上」。 */
         fun stateJson(): String
 
+        /**
+         * 页面发来的 SDP offer → 返回 answer（含内联 ICE 候选）。
+         *
+         * 用于**明文页面**（非安全上下文里没有 WebCodecs）：视频改走 WebRTC，
+         * 拆包/抖动缓冲/解码全交给浏览器的媒体管线。返回 null 表示这条路现在
+         * 走不通（工厂没起来 / 没有候选），页面会显示提示而不是干等。
+         *
+         * **可能阻塞一两秒**（等候选收齐），只在 WS 读线程上调用。
+         */
+        fun onRtcOffer(offer: String): String? = null
+
         /** 音频格式 `[采样率, 声道, 位深]`，页面据此建 AudioContext。 */
         fun audioFormat(): IntArray
 
@@ -98,6 +109,18 @@ class WebBridge(
     }
 
     private var server: ServerSocket? = null
+
+    /**
+     * 明文请求**直接以明文服务**，而不是回 307 跳到 https。
+     *
+     * 只有 Tesla 兼容模式会打开：那类车机浏览器没有「继续前往」按钮，进不了 https。
+     * 这条链路没有 WebCodecs，页面会自动改走 WebRTC。
+     */
+    @Volatile
+    var plainServing = false
+
+    /** 这一轮收到过几次 RTC offer（只用于日志，前三次打全）。 */
+    private var rtcOffers = 0
 
     /** 内部那个只绑回环的 TLS 监听。 */
     private var innerServer: ServerSocket? = null
@@ -493,7 +516,13 @@ class WebBridge(
             }
             if (b0 != 0x16) {
                 pin.unread(b0)
-                redirectToHttps(raw, pin)
+                if (plainServing) {
+                    // Tesla 兼容：这条就是明文 HTTP/WS，直接服务，不跳转
+                    raw.soTimeout = 0
+                    serve(raw, pin, BufferedOutputStream(raw.getOutputStream(), 16 * 1024))
+                } else {
+                    redirectToHttps(raw, pin)
+                }
                 return
             }
             raw.soTimeout = 0
@@ -1045,6 +1074,20 @@ class WebBridge(
                 s.startsWith("RTC ") -> {
                     AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
                     sendText("GO")
+                }
+                // 明文页面的 WebRTC 信令：`RTC <offer>` → `ANS <answer>`。
+                // 非安全上下文没有 WebCodecs，WebRTC 是唯一能出 30fps 的路：
+                // 拆包/抖动缓冲/解码都在浏览器自己的媒体管线里。
+                s.startsWith("RTC ") -> {
+                    if (rtcOffers++ < 3) {
+                        AppLog.i("WEB", "RTC offer from the page (" + s.length + "B)")
+                    }
+                    val ans = listener.onRtcOffer(s.substring(4))
+                    if (ans == null) {
+                        sendText("ERR rtc-unavailable")
+                    } else {
+                        sendText("ANS " + ans)
+                    }
                 }
                 // 老页面的 MJPEG 请求：直接让它重载（那条管线早就没有了）
                 s == "MJ" -> {

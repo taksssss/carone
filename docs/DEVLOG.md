@@ -19120,3 +19120,68 @@ tun 上的地址是一次性建立的，就地改只会保留旧值。
 `AlertDialog` 换成自己画的弹层：遮罩 + `Ui.card()`（同款圆角/底色）+ 标题 + 透明
 背景的 `EditText` + 分割线 + `Ui.textButton` 的「取消/确定」。键盘在视图挂上之后
 再弹，点空白关闭。只有这一处输入，值得多这 40 行。
+
+## 第 197 章 0.3.1：把 WebRTC 恢复回来（Tesla 只能走明文）
+
+### 197.1 为什么又把它请回来
+
+0.3.0 里 Tesla 兼容是「https + WebCodecs」，前提是车机浏览器能点「高级 → 继续前往」
+接受自签证书。**实车那条路不存在**：Tesla 的证书错误页没有「继续」，所以它只能走
+明文 http；而明文是非安全上下文，`VideoDecoder` 拿不到 —— 页面必然黑屏。
+
+非安全上下文里能出画面的只剩三条：MSE（V216 删）、JPEG（V222 删）、WebRTC。
+前两条要么花屏要么 10~15fps，所以把 WebRTC 请回来。
+
+> 代价说清楚：`libjingle_peerconnection_so.so` 12.2MB（压缩后约 6MB），
+> APK 1.45MB → 7.5MB。换来的是明文链路能到 30fps，且不需要域名和证书。
+
+### 197.2 恢复清单
+
+```
+fetch-deps.sh     重新拉 io.github.webrtc-sdk:android:150.7871.04 的 aar
+build.sh          jar uf unsigned.apk -C libs/jni lib（aapt2 不处理 lib/）
+proguard-rules    4 条 keep：org.webrtc.** / org.jni_zero.** / org.webrtc.audio.** + dontwarn
+Rtc.kt            进程级 PeerConnectionFactory 单例（136 行，原样取回）
+RtcVideo.kt       解码器输出 → SurfaceTexture → 硬件编码 → SRTP（620 行，原样取回）
+WebBridge         Listener.onRtcOffer + `RTC <offer>` → `ANS <answer>` / `ERR`
+DbgActivity       rtcVideo/rtcWanted/decodeOnRtc/rtcGaveUp、startRtcForBrowser、
+                  startDecoder 的「解到 OES 纹理」分支、surfaceDestroyed 豁免
+BrowserPage       <video> 元素 + startRtcSink + ANS/ERR 分支 + `ws://` 协议跟随
+```
+
+新增的一处（0.3.0 没有的）：**明文直服** `plainServing` —— Tesla 兼容打开时，
+5678 上的明文请求直接以明文服务，不再 307 到 https。
+
+### 197.3 两个必须记住的坑
+
+**① 幂等判断被注释骗过一次。**
+
+恢复 build.sh 的 `.so` 段和 proguard 的 keep 时，脚本用的是
+`if 'libs/jni/lib' not in s` / `if '-keep class org.webrtc.**' not in s` ——
+而这两串**本来就写在注释里**（「哪天要恢复就加这几条」），于是判断永远为真、
+补丁直接跳过。结果是：包能出、dex 里 `org.webrtc` 也在（Rtc.kt 直接引用了工厂类），
+但 `.so` 没进 APK、`org.jni_zero` 被 R8 删掉 —— 一跑就是 `initialize` 失败。
+
+现在改成**匹配带前缀的整段**（`#   -keep class ...` 带注释号那一版），
+并且出包后必须验：`unzip -l` 里有 `lib/arm64-v8a/libjingle_peerconnection_so.so`，
+`strings classes.dex | grep org/jni_zero` 有命中。
+
+**② R8 会删掉「可证明失败」的整条路径（179 章的老账）。**
+
+`Rtc.ensure()` 只在 `startRtcForBrowser()` 里被调用，而后者只从 `onRtcOffer()`
+（页面的活路径）进来。如果只把它挂在 `startDecoder()` 的 else 分支上，R8 会推成
+「永远不可达」，连日志字符串一起删 —— 现场表现是「日志里一行 RTC 都没有」。
+
+### 197.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **154 classes** |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 10 种场景全 0 失败；**新增 `PLAIN=1`**：http 页面 → `/dec=rtc/` 且必须发出 `RTC <sdp>` |
+| APK | **7.51MB**（0.3.1 / V230），`lib/arm64-v8a/libjingle_peerconnection_so.so` 12.2MB |
+
+真机待验（Tesla 或任意车机浏览器，明文）：授权 → 打开 `http://6.6.6.6:5678` →
+页面进入 WebRTC，日志出现 `RTC offer from the page` 与 `Answer ready (…candidate…)`；
+`P dec=rtc`。若 answer 里候选为 0，日志会写 `no ICE candidate`，那是热点隔离/防火墙，
+不是我们的 bug。

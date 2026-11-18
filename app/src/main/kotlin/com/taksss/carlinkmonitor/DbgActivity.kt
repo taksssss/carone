@@ -320,6 +320,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 地址卡里的「端口」那一行。 */
     private var browserPortRow: Ui.Row? = null
 
+    /** 浏览器模式的视频出口（解码器 → OES 纹理 → 硬件编码 → WebRTC）。 */
+    private var rtcVideo: RtcVideo? = null
+
+    /**
+     * 页面（明文 http）要了 WebRTC。
+     *
+     * 只有它为 true 时才在浏览器模式下重新开本机解码 —— 解到 RTC 的 OES 纹理上，
+     * 编码器直接吃纹理。https 那条路（WebCodecs 直传）仍然不解码。
+     */
+    private var rtcWanted = false
+
+    /** 解码器现在是不是正往 RTC 那条纹理上解。 */
+    private var decodeOnRtc = false
+
+    /** 本轮会话里 WebRTC 已经明确失败过：不再尝试，免得每次建解码器都撞同一堵墙。 */
+    private var rtcGaveUp = false
+
     /** 正在显示的输入弹层（同一时间只允许一个）。 */
     private var askScrim: View? = null
 
@@ -1756,6 +1773,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val running = TeslaVpnService.running
         // 开关与真实状态对齐（授权被撤时系统会让 running 变 false）
         teslaRowSwitch?.let { if (it.isChecked() != on) it.setChecked(on, false) }
+        web?.plainServing = on && running
         if (running != teslaWasRunning) {
             teslaWasRunning = running
             // 地址刚生效 / 刚失效：地址卡上的那一条要跟着换（热点那行改写成 6.6.6.6）
@@ -1905,14 +1923,30 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
-        if (browserPass()) {
-            // **浏览器模式本机不解码。**
+        if (browserPass() && !rtcWanted) {
+            // **浏览器模式默认本机不解码。**
             //
             // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面用
-            // WebCodecs 解 —— 延迟最低、CPU 最省。V215 删了 WebRTC、V216 删了
-            // 明文 http 与那条 MediaSource 缓冲播放，V222 删了 JPEG 那条。
-            // Tesla 兼容也一样：它是 https + WebCodecs，本机仍然一个字节都不解。
+            // WebCodecs 解 —— 延迟最低、CPU 最省。
+            // 只有明文页面（http）要 WebRTC 时才走到下面那条路：它必须有一份
+            // 解码后的纹理可编。
             AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
+            decodeOnRtc = false
+            return
+        }
+        if (browserPass()) {
+            // 明文链路（Tesla 兼容）：解到 RTC 的 OES 纹理上，编码器直接吃纹理。
+            // media3 的输出面在它自己手里拿不到，浏览器模式一律用本地解码器。
+            val rtc = rtcVideo
+            val target = rtc?.surface() ?: h.surface
+            decodeOnRtc = rtc != null
+            decoder?.setCodecConfig(a?.sps(), a?.pps())
+            // 解到纹理上时，卡死看门狗会把「编码器顶住」误判成「解码器坏了」
+            decoder?.stallWatch = !decodeOnRtc
+            if (rtc != null) {
+                AppLog.i("RTC", "Decoder output -> WebRTC texture")
+            }
+            decoder?.start(target)
             return
         }
         if (useM3) {
@@ -2910,6 +2944,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 surfaceReady = false
                 surfaceGoneAt = System.currentTimeMillis()
+                if (prefs?.browserMode() == true && decodeOnRtc) {
+                    // 解码器解到 RTC 那条纹理上，跟这块 SurfaceView 没关系 ——
+                    // 收掉它等于「浏览器画面停在最后一帧、声音还在走」。
+                    AppLog.i(TAG, "Surface destroyed, but the decoder renders into the "
+                            + "browser texture: leaving it running")
+                    return
+                }
                 if (useM3) {
                     // media3 没有「换输出面」这种接口，只能停掉，回来重建
                     AppLog.i(TAG, "Surface destroyed: media3 has to restart")
@@ -4966,12 +5007,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun stateJson(): String {
                     val pic = pictureSize()
                     val up = (link?.connectedCount() ?: 0) > 0
-                    // rtc 字段保留（恒 0）：页面/诊断脚本按它判断「有没有 WebRTC 那条路」，
-                    // V215 之后永远是 0，删字段反而会让老脚本报错。
+                    // rtc 字段：1 = 这条会话正在用 WebRTC（明文 http），0 = 没在用。
+                    // 老诊断脚本按它判断「有没有 WebRTC 那条路」，字段名不能改。
                     return "{\"connected\":" + (if (up) "true" else "false") +
                             ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
                             ",\"fps\":0" +
-                            ",\"rtc\":0" +
+                            ",\"rtc\":" + (if (rtcVideo?.isRunning() == true) 1 else 0) +
                             ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
                 }
 
@@ -4980,6 +5021,24 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     // 归一化成 48kHz/双声道/16bit 了（见 [tapNormalize]），
                     // 页面的播放器就按这个值往外放，不再做任何重采样。
                     return intArrayOf(TAP_RATE, 2, 16)
+                }
+
+                override fun onRtcOffer(offer: String): String? {
+                    // 明文页面要 WebRTC：**先让本机解码跑起来**（输出到 RTC 的纹理），
+                    // 再回答 offer。顺序反过来也能连上，但连上的头几百毫秒没有帧。
+                    rtcWanted = true
+                    if (rtcVideo?.isRunning() != true) {
+                        startRtcForBrowser()
+                    }
+                    val rv = rtcVideo
+                    val ans = rv?.answer(offer)
+                    if (ans == null) {
+                        rtcWanted = false
+                        AppLog.w("WEB", "RTC answer failed ("
+                                + (rv?.lastError ?: "no video path")
+                                + "), the page will fall back to its own hint")
+                    }
+                    return ans
                 }
 
                 override fun onViewport(w: Int, h: Int, full: Boolean) {
@@ -4993,6 +5052,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
             })
             w.start()
+            // 明文直服只在 Tesla 兼容生效时打开（其余情况明文请求一律 307 到 https）
+            w.plainServing = teslaActive()
             web = w
         }
         // **tick 必须跟着服务一起回来**：`stopBrowser()` 会 removeCallbacks，
@@ -5098,7 +5159,71 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
 
+    /**
+     * 明文页面要 WebRTC 时，从零把链路架起来。
+     *
+     * **必须先从 [onRtcOffer] 这条活路径调进来**：如果只在 `startDecoder()` 的分支里
+     * 用，R8 会顺着调用链把「浏览器模式 + 解码到纹理」判成不可达，连同日志字符串
+     * 一起删掉（179 章的坑）。
+     */
+    private fun startRtcForBrowser(): RtcVideo? {
+        val cur = rtcVideo
+        if (cur != null && cur.isRunning()) {
+            return cur
+        }
+        if (Rtc.ensure(this).not()) {
+            AppLog.w("RTC", "PeerConnectionFactory init failed (" + (Rtc.lastError ?: "?") + ")")
+            return null
+        }
+        if (Rtc.factory() == null) {
+            AppLog.w("RTC", "No PeerConnectionFactory (" + (Rtc.lastError ?: "init failed") + ")")
+            return null
+        }
+        val pic = pictureSize()
+        if (pic[0] <= 0 || pic[1] <= 0) {
+            AppLog.w("RTC", "Picture size unknown yet, cannot start WebRTC")
+            return null
+        }
+        val r = RtcVideo()
+        r.onState = { st ->
+            AppLog.i("RTC", "Browser video: " + st)
+            if (st == "failed") {
+                rtcWanted = false
+                rtcGaveUp = true
+                web?.broadcast("ERR ice-failed")
+            }
+            ui.post { updateBrowserStat() }
+        }
+        if (r.start(pic[0], pic[1]).not()) {
+            AppLog.w("RTC", "Cannot start WebRTC (" + (r.lastError ?: "?") + ")")
+            rtcGaveUp = true
+            return null
+        }
+        rtcVideo = r
+        // 解码器输出到 RTC 的 OES 纹理：编码器直接吃纹理，不过 CPU
+        decoder?.setCodecConfig(avc?.sps(), avc?.pps())
+        decoder?.stallWatch = false
+        val surf = r.surface()
+        if (surf != null) {
+            decoder?.start(surf)
+            decodeOnRtc = true
+            AppLog.i("RTC", "Local decoder -> WebRTC texture (" + pic[0] + "x" + pic[1] + ")")
+        } else {
+            AppLog.w("RTC", "WebRTC started but it gave no surface")
+        }
+        return r
+    }
+
+    private fun stopRtc() {
+        rtcVideo?.stop()
+        rtcVideo = null
+        rtcWanted = false
+        decodeOnRtc = false
+    }
+
     private fun stopBrowser() {
+        stopRtc()
+        rtcGaveUp = false
         web?.stop()
         web = null
         ui.removeCallbacks(browserTick)

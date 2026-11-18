@@ -54,8 +54,8 @@ object BrowserPage {
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
   #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
         touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
-  #cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
-      background:#000;display:none;-webkit-user-drag:none}
+  #vv,#cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+          background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
   #fs{position:absolute;right:10px;top:10px;z-index:9;
@@ -105,6 +105,7 @@ object BrowserPage {
 </style></head>
 <body>
 <div id="wrap">
+  <video id="vv" playsinline webkit-playsinline muted autoplay></video>
   <canvas id="cv"></canvas>
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
@@ -125,6 +126,7 @@ object BrowserPage {
 'use strict';
 
 var wrap=document.getElementById('wrap'),
+    vv=document.getElementById('vv'),
     cv=document.getElementById('cv'),
     tip=document.getElementById('tip'),
     fsBtn=document.getElementById('fs'),
@@ -171,9 +173,9 @@ function tipShow(t){
 var ws=null, wsTries=0;
 
 function wsUrl(){
-  // 服务端只有一条 TLS 监听（默认 5678）。地址栏里存着 http:// 也没关系：
-  // 服务端会给一条 307 跳过来，页面本身永远是 https。
-  return 'wss://' + location.host + '/ws';
+  // 跟着页面自己的协议走：https → wss；Tesla 兼容那条是明文 http → ws。
+  // 车机浏览器进不了 https（没有「继续前往」可点），明文那条必须能连。
+  return (location.protocol === 'http:' ? 'ws://' : 'wss://') + location.host + '/ws';
 }
 
 function send(t){
@@ -216,6 +218,7 @@ function connect(){
     if(ws!==s) return;
     ws=null;
     dropAudio();
+    rtcStop();
     stopSink();
     shown=0;
     var wait=Math.min(500+wsTries*400,3000);
@@ -242,10 +245,26 @@ function onText(s){
   if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
   if(s==='BUSY'){ tipShow('已经有一个页面在放画面了\n请关掉其它标签页再试'); return; }
   if(s==='ARESET'){ dropAudio(); return; }
+  if(has(s,'ANS ')){
+    if(rtc){
+      try{
+        rtc.setRemoteDescription({type:'answer', sdp:s.substring(4)})
+           .catch(function(){ warn('rtc-answer'); rtcStop(); });
+      }catch(e){ warn('rtc-answer'); rtcStop(); }
+    }
+    return;
+  }
   if(has(s,'ERR ')){
-    // 车机那边说不成（V215 之后只可能是别的错，WebRTC 那条路已经没了）
+    // 车机那边说这一轮 WebRTC 起不来（没有工厂 / 没有候选）
     warn('server-err');
-    recover('server-err');
+    if(sink && sink.kind==='rtc'){
+      rtcStop();
+      sink=null;
+      sinkDead=1;
+      tipShow('车机侧的 WebRTC 没起来。\n请在手机上确认「Tesla 兼容」已打开，再刷新本页。');
+    } else {
+      recover('server-err');
+    }
     return;
   }
   if(s==='VRESET'){ recover('server-reset'); return; }
@@ -263,6 +282,7 @@ function onText(s){
 // ---------------------------------------------------------------- 触摸
 function frameSize(){
   if(sink && sink.kind==='wc' && cv.width) return [cv.width, cv.height];
+  if(vv && vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
   return [picW, picH];
 }
 // ---------------------------------------------------------------- 触摸
@@ -685,6 +705,10 @@ var cctx=null, cw=0, chh=0;
 
 function startSink(){
   if(!vcfg || sink || sinkDead) return;
+  // 明文页面（http）：非安全上下文里没有 WebCodecs，先试 **WebRTC** ——
+  // 拆包、抖动缓冲、解码全在浏览器自己的媒体管线里，不经过我们手写的容器，
+  // 也就没有「丢一帧就花到下一个 IDR」那类问题。手机那边负责编码。
+  if(!window.VideoDecoder && startRtcSink()) return;
   // **只有 WebCodecs**。Chromium 只在安全上下文里给 `VideoDecoder`，所以入口必须是
   // https（http 会被服务端 307 过来）。MSE 那条 V216 删了、JPEG 那条 V222 也删了 ——
   // 都是同一条理由：留着只会让人以为「还有一条能用的退路」，实际上都不可用。
@@ -711,6 +735,74 @@ function noCodec(why){
   cfgPaint();
 }
 
+// ---------------------------------------------------------------- WebRTC（明文页面）
+// 为什么明文要它：非安全上下文里没有 VideoDecoder，MSE 那条 V216 删了，
+// JPEG 那条 V222 也删了 —— WebRTC 是这类浏览器唯一能出 30fps 的路。
+var rtc=null, rtcTries=0;
+
+function rtcStop(){
+  if(!rtc) return;
+  try{ rtc.close(); }catch(e){}
+  rtc=null;
+  try{ if(vv) vv.srcObject=null; }catch(e){}
+}
+
+function startRtcSink(){
+  if(rtc || rtcTries>=2) return false;
+  if(location.protocol!=='http:') return false;      // https 上 WebCodecs 更好
+  if(!window.RTCPeerConnection || !window.Promise) return false;
+  rtcTries++;
+  var pc=null;
+  try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ return false; }
+  rtc=pc;
+  try{ pc.addTransceiver('video',{direction:'recvonly'}); }catch(e){}
+  pc.ontrack=function(ev){
+    if(rtc!==pc) return;
+    try{
+      var st=(ev.streams && ev.streams[0]);
+      if(st && vv.srcObject!==st) vv.srcObject=st;
+      vv.style.display='block'; cv.style.display='none';
+      vv.play().catch(function(){});
+    }catch(e){}
+    markShown();
+  };
+  pc.oniceconnectionstatechange=function(){
+    if(rtc!==pc) return;
+    var st=pc.iceConnectionState;
+    if(st==='failed'||st==='disconnected'||st==='closed'){
+      warn('rtc-'+st);
+      rtcStop();
+      if(sink && sink.kind==='rtc') sink=null;
+      // 没有别的解码路了：说清楚，别黑着屏让人猜
+      tipShow('WebRTC 连不上（同一个 WiFi 下才能直连）。\n'
+          + '如果一直这样，改用手机热点再看。');
+    }
+  };
+  pc.createOffer().then(function(off){ return pc.setLocalDescription(off); })
+    .then(function(){
+      // 局域网候选几十毫秒就齐；等 800ms 兜底，避免某些实现一直不触发 null 候选
+      return new Promise(function(res){
+        var done=0;
+        function fin(){ if(!done){ done=1; res(); } }
+        pc.onicecandidate=function(e){ if(!e.candidate) fin(); };
+        setTimeout(fin,800);
+      });
+    })
+    .then(function(){
+      var sdp=pc.localDescription && pc.localDescription.sdp;
+      if(sdp) send('RTC '+sdp);
+    })
+    .catch(function(e){
+      warn('rtc-offer');
+      rtcStop();
+    });
+  sink={kind:'rtc', dec:null, fr:0, fed:0, err:0, needKey:0,
+        push:function(){}, stop:function(){ rtcStop(); }, lastFed:0, lastOut:0};
+  tipShow('等待画面…（WebRTC）');
+  cfgPaint();
+  return true;
+}
+
 function stopSink(){
   var s=sink;
   sink=null;
@@ -718,6 +810,7 @@ function stopSink(){
   sinkDead=0;
   if(s){ try{ s.stop(); }catch(e){} }
   if(cv) cv.style.display='none';
+  if(vv){ vv.style.display='none'; try{ vv.srcObject=null; }catch(e){} }
   cfgPaint();
 }
 
@@ -1240,8 +1333,8 @@ document.addEventListener('click',function(e){
 
 function cfgPaint(){
   if(cfgCodec){
-    cfgCodec.textContent = sink ? 'H.264 · WebCodecs'
-        : (sinkDead ? '这个浏览器不支持' : '等待参数集');
+    cfgCodec.textContent = !sink ? (sinkDead ? '这个浏览器不支持' : '等待参数集')
+        : (sink.kind === 'rtc' ? 'H.264 · WebRTC' : 'H.264 · WebCodecs');
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';

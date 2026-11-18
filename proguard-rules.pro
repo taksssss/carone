@@ -120,19 +120,15 @@
 -dontwarn kotlin.annotations.jvm.**
 -dontwarn androidx.media3.**
 
-# ------------------------------------------------------------ ⑤ WebRTC —— 已移除
-# V215 把 WebRTC 整条路删掉了（只服务 http 8088，现场从未真正跑起来，却带着
-# 12MB 的 libjingle_peerconnection_so.so）。原来这里有 4 条 org.webrtc / org.jni_zero
-# 的 keep —— 类都不在输入里了，keep 会变成「匹配不到任何东西」的噪音，一并删掉。
-#
-# 哪天要恢复：把 webrtc 的 jar 与 .so 放回 libs/，再把下面这几条加回来：
-#   -keep class org.webrtc.** { *; }
-#   -keep class org.jni_zero.** { *; }        # 少了它一启动就 ClassNotFoundException
-#   -keep class org.webrtc.audio.** { *; }
-#   -dontwarn org.jni_zero.**
-#   -dontwarn org.webrtc.**
-# 理由（原注释）：native 侧按 `Java_org_webrtc_...` 的 JNI 命名回调 Java，
-# 类被改名之后两边对不上 —— 症状是「initialize 成功、一建 PeerConnection 就崩」。
+# ------------------------------------------------------------ ⑤ WebRTC（明文链路）
+# native 侧按 `Java_org_webrtc_...` 的 JNI 命名回调 Java，类被改名之后两边对不上
+# —— 症状是「initialize 成功、一建 PeerConnection 就崩」。`org.jni_zero` 少了更直接：
+# `PeerConnectionFactory.initialize()` 走 JNI 时找不到类，进程 SIGABRT（不可捕获）。
+-keep class org.webrtc.** { *; }
+-keep class org.jni_zero.** { *; }
+-keep class org.webrtc.audio.** { *; }
+-dontwarn org.jni_zero.**
+-dontwarn org.webrtc.**
 # WebRTC 的 jar 里带 androidx.annotation 的注解引用（编译期罢了，运行时不读）。
 # 本工程刻意不引 androidx，所以这里的缺类只告警不报错。
 -dontwarn androidx.annotation.**
