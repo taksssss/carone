@@ -1630,15 +1630,42 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         })
         card.addView(bar)
 
+        // 卡片贴底（离键盘一条 24dp 的缝），键盘一弹就整体上移 —— 这是
+        // 「跟着输入法走」最省事也最准的做法：不用量键盘高度，只吃 ime inset。
         val lp = FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         lp.leftMargin = margin
         lp.rightMargin = margin
-        lp.gravity = android.view.Gravity.CENTER
+        lp.gravity = android.view.Gravity.BOTTOM
+        lp.bottomMargin = Ui.dp(this, 24f)
         scrim.addView(card, lp)
         layer.addView(scrim, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
         // 调试栏、提示胶囊都可能后加进来，弹层要压在最上面
         scrim.bringToFront()
         askScrim = scrim
+
+        // 入场：卡片从下方轻轻升起 + 淡入；遮罩同时淡入。
+        // **不用 translationY 做入场**：那个量要留给 ime 位移，混着用会互相覆盖。
+        card.alpha = 0f
+        card.scaleX = 0.97f
+        card.scaleY = 0.97f
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start()
+        scrim.alpha = 0f
+        scrim.animate().alpha(1f).setDuration(140).start()
+
+        // 跟随输入法：ime 一出现就把整张卡片抬起来（导航栏的 inset 直接留成底部留白）
+        scrim.setOnApplyWindowInsetsListener { _, insets ->
+            val bar = insets.getInsets(android.view.WindowInsets.Type.systemBars()).bottom
+            if (scrim.paddingBottom != bar) {
+                scrim.setPadding(0, 0, 0, bar)
+            }
+            val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+            // 键盘收起时回到 0 —— 动画保持一致，别「弹起是滑的、落下是跳的」
+            if (card.translationY != -ime.toFloat()) {
+                card.animate().translationY(-ime.toFloat()).setDuration(180).start()
+            }
+            insets
+        }
+        scrim.requestApplyInsets()
 
         // 弹键盘：必须等输入框真的挂上去之后
         input.requestFocus()
@@ -5192,7 +5219,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         Ui.divider(addr, this)
         // 端口也可改：5678 只是默认值（避开 CarLife 那七个口）
         val portRow = Ui.row(
-            this, "端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT), true, true
+            this, "端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT), true, false
         ) { askBrowserPort() }
         browserPortRow = portRow
         addr.addView(portRow.view)
@@ -5221,9 +5248,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         tesla.addView(tAddr)
         Ui.divider(tesla, this)
         // 访问地址可改：有的车机认别的地址，或者 6.6.6.6 在自家网络里已被占用
+        // `picker = false`：这一行的动作是「弹一个输入框」，不是「上下挑一个」，
+        // 所以用进入型的 `›`（和运行日志、外链那几行一致），不画上下双箭头
         val addrRow = Ui.row(
             this, "访问地址", null,
-            prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS, true, true
+            prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS, true, false
         ) { askTeslaAddress() }
         teslaAddrRow = addrRow
         tesla.addView(addrRow.view)
