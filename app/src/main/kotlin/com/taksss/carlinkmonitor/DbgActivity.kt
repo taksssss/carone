@@ -323,6 +323,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 正在显示的输入弹层（同一时间只允许一个）。 */
     private var askScrim: View? = null
 
+    /**
+     * 窗口还没拿到焦点时先记下这个输入框，等 [onWindowFocusChanged] 再弹键盘。
+     *
+     * 刚切进浏览器页那一刻窗口焦点还在别处：这时 `showSoftInput` 会让系统先弹一次
+     * 再收回去（现场：键盘闪一下）。**不是靠延时解决的** —— 等的是焦点，不是时间。
+     */
+    private var pendingImeInput: android.widget.EditText? = null
+
     /** 上一轮 tick 时 6.6.6.6 在不在。变一次就重启一次解码（解不解码取决于它）。 */
     private var teslaWasRunning = false
 
@@ -1269,6 +1277,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            pendingImeInput?.let { showIme(it) }
             syncSystemBars()
             // 提示框关掉、从别的窗口回来都会走到这里。窗口重新拿到焦点的那一刻
             // 画面层最容易停在旧几何上，顺手重摆一次。
@@ -1579,7 +1588,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 但只有这一处输入，值得。
      */
     private fun askText(title: String, value: String, hint: String, onOk: (String) -> Unit) {
-        val layer = castLayer as? ViewGroup ?: return
+        // **挂到 android.R.id.content，不挂 castLayer**：浏览器页的入场/返回动画
+        // 会整块替换画面层（截图 + 平移缩放），弹层要是它的子 View，动画一结束就
+        // 跟着被移除 —— 表现就是「刚点进去就点，键盘弹起来又收回去」。
+        val layer = findViewById<ViewGroup>(android.R.id.content) ?: return
         if (askScrim != null) {
             return
         }
@@ -1674,21 +1686,32 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // requestApplyInsets）会被系统先弹后收 —— 现场表现是「键盘闪一下就没了」。
         // 多等 120ms，并确认这个弹层还在、焦点还在输入框上。
         input.requestFocus()
-        input.postDelayed({
+        input.post {
             if (askScrim !== scrim) {
-                return@postDelayed
+                return@post
             }
-            if (!input.isFocused) {
-                input.requestFocus()
+            if (hasWindowFocus()) {
+                showIme(input)
+            } else {
+                // 窗口焦点还没回来（刚切页）——记住它，等回调再弹
+                pendingImeInput = input
             }
-            try {
-                val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-            } catch (t: Throwable) {
-                // 没有输入法（车机/电视盒子）时不该让这一次点击失败
-                val ignored = t
-            }
-        }, 120)
+        }
+    }
+
+    /** 真去弹键盘。调用前已经确认过窗口有焦点，所以不会「弹了又收」。 */
+    private fun showIme(input: android.widget.EditText) {
+        pendingImeInput = null
+        if (!input.isFocused) {
+            input.requestFocus()
+        }
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        } catch (t: Throwable) {
+            // 没有输入法（车机/电视盒子）时不该让这一次点击失败
+            val ignored = t
+        }
     }
 
     private fun dismissAsk() {
@@ -3560,6 +3583,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun showPage(p: Int) {
         val prev = page
+        // 弹层挂在 content 上，不受页面切换影响 —— 切页时必须自己收，否则会一直浮着
+        if (p != prev) {
+            dismissAsk()
+        }
         // 进浏览器页要放"逆过程"动画：首页这一帧之后就 GONE 了，先拍下来
         if (p == PAGE_CAST && prev != PAGE_CAST && prefs?.browserMode() == true) {
             enterHomeBmp?.recycle()
