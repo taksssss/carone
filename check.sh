@@ -26,9 +26,10 @@ JV_FILES="$(cd "$SRC_DIR" && find . -name '*.java' | sort | tr '\n' ' ')"
 # 而且 -nowarn 会把编译器的提醒吞掉。0.3.1 就是这么坏的：V216 留下的
 # 「老页面在问 WebRTC，回 GO 让它重载」挡在真正的 RTC 分支前面 —— 页面收到 GO
 # 就重载、重载又发 offer、又收 GO，现场表现是「画面一直在闪」。
+# 0.3.1 之后 WebRTC 整条删了（明文改走 JPEG 图片流），所以现在是「最多一处」。
 DUP_RTC="$(grep -c 's.startsWith("RTC ")' "$ROOT/app/src/main/kotlin/com/taksss/carlinkmonitor/WebBridge.kt" || true)"
-if [ "${DUP_RTC:-0}" -ne 1 ]; then
-  echo "!! WebBridge 里 s.startsWith(\"RTC \") 出现了 $DUP_RTC 次（必须恰好 1 次）：" >&2
+if [ "${DUP_RTC:-0}" -gt 1 ]; then
+  echo "!! WebBridge 里 s.startsWith(\"RTC \") 出现了 $DUP_RTC 次（最多 1 次）：" >&2
   echo "   条件重复时 when 只走第一个分支，后面的永远不执行。" >&2
   exit 1
 fi

@@ -97,21 +97,8 @@ fetch_kt "org/jetbrains/kotlinx/kotlinx-coroutines-jdk8/1.9.0"     "kotlinx-coro
 fetch_kt "org/jetbrains/annotations/13.0"                      "annotations-13.0.jar"
 fetch_kt "org/jetbrains/intellij/deps/trove4j/1.0.20200330"    "trove4j-1.0.20200330.jar"
 
-WRV="150.7871.04"
-echo "==> WebRTC $WRV（浏览器模式用）"
-# 这是一份 aar：classes.jar 当编译期 classpath，jni/arm64-v8a/*.so 打进 APK 的 lib/。
-# 只取 arm64：用户机是 arm64，全 ABI 会把包撑到 40MB+。
-if [ ! -f "$ROOT/libs/jar/webrtc-150.jar" ] || [ ! -f "$ROOT/libs/jni/lib/arm64-v8a/libjingle_peerconnection_so.so" ]; then
-  curl -sS -f --max-time 600 -o "$ROOT/libs/raw/webrtc-$WRV.aar" \
-    "$MC/io/github/webrtc-sdk/android/$WRV/android-$WRV.aar" \
-    || { echo "!! 拉取失败：webrtc aar" >&2; exit 1; }
-  mkdir -p "$ROOT/libs/jni/lib/arm64-v8a"
-  (cd "$ROOT/libs/raw" && unzip -oq "webrtc-$WRV.aar" \
-     classes.jar jni/arm64-v8a/libjingle_peerconnection_so.so)
-  mv "$ROOT/libs/raw/classes.jar" "$ROOT/libs/jar/webrtc-150.jar"
-  mv "$ROOT/libs/raw/jni/arm64-v8a/libjingle_peerconnection_so.so" \
-     "$ROOT/libs/jni/lib/arm64-v8a/"
-fi
+# WebRTC 已于 0.3.2 整条移除（明文页面改走 JPEG 图片流），这里不再拉它的 aar。
+# libs/jar/webrtc-150.jar 与 libs/jni/ 里如果还留着旧文件可以删掉，构建不再引用。
 
 ls -la "$ROOT/tools/kotlinc/lib" | awk '{printf "%10s  %s\n", $5, $9}'
 echo "==> 完成，现在可以跑 ./build.sh（需要 JDK 21+ 与 Android SDK build-tools 35）"

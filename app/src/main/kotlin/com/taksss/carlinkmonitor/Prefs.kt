@@ -124,12 +124,42 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("browserMode", v).commit()
     }
 
-    /** 浏览器模式的端口。默认 5678，避开 CarLife 自己那七个端口。 */
+    /**
+     * **HTTPS** 端口。默认 5679，避开 CarLife 自己那七个端口。
+     *
+     * 和 [browserHttpPort] 分成两个口是必须的：同一个端口上既要认 TLS 又要认明文，
+     * 只能靠「读首字节再分流」——那条路要自己包 TLS（试过 SSLEngine，真机必挂）。
+     * 分成两个端口之后，**两条链路各说各的语言**，https 那一条可以完全交给平台的
+     * SSLServerSocket。
+     */
     fun browserPort(): Int = sp.getInt("browserPort", WebBridge.DEFAULT_PORT)
 
     fun setBrowserPort(v: Int) {
         sp.edit().putInt("browserPort", v).commit()
     }
+
+    /**
+     * **HTTP（明文）** 端口。默认 5678。不能和 [browserPort] 相同。
+     *
+     * 这条口只服务两种人：车机浏览器进不了 https（Tesla），或者用户自己关掉了
+     * 「HTTP 自动跳转 HTTPS」。其余情况它只回一条 307，跳到 [browserPort]。
+     */
+    fun browserHttpPort(): Int = sp.getInt("browserHttpPort", WebBridge.DEFAULT_HTTP_PORT)
+
+    fun setBrowserHttpPort(v: Int) {
+        sp.edit().putInt("browserHttpPort", v).commit()
+    }
+
+    /**
+     * 明文页面（http）用图片显示画面时的帧率。默认 **15**（wheelplay 的默认值）。
+     *
+     * 图片是没有帧间预测的，15fps 已经够看导航、点按钮；再往上码率和 CPU 都吃紧。
+     * 允许 10 / 15 / 20 / 30 四档（界面上暂时不暴露，先用默认值）。
+     */
+    fun browserImageFps(): Int = sp.getInt("browserImageFps", 15).coerceIn(5, 30)
+
+    /** 图片质量（JPEG 0~100）。默认 70：再高码率翻倍，再低文字发虚。 */
+    fun browserImageQuality(): Int = sp.getInt("browserImageQuality", 70).coerceIn(30, 95)
 
     /**
      * Tesla 兼容：把可配置的固定地址变成本机地址，车机浏览器照常走 https 打开。

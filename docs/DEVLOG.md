@@ -19367,3 +19367,95 @@ onRoundEnd() && !linkWanted   对端收尾做完、且我们本来就不想再�
 真机待验：Tesla 兼容 → 车机 `http://6.6.6.6:5678` → 日志应有
 `First key frame handed to the decoder`、`outbound-rtp ... sent=NNKB`，齿轮里
 `dec=rtc fr>0`；短暂断一下 Wi-Fi 再回来，画面应自己恢复而不是重新协商。
+
+## 第 200 章 0.3.2：两个端口分开 + 明文改走 JPEG 图片流
+
+### 200.1 端口为什么必须分开
+
+以前 http 和 https 挤在同一个 5678 上，靠「读首字节」分流：`0x16` 走 TLS，
+其余当明文。这个方案能跑，但它逼着 https 那条**自己包 TLS**（`TlsPipe` / SSLEngine），
+而真机上的结论是清楚的：一半连接 `SSLHandshakeException: protocol error`。
+
+0.3.2 直接分成两个监听：
+
+```
+0.0.0.0:5679   普通 ServerSocket → 原样转给 127.0.0.1:<随机> 的内部 SSLServerSocket（平台 TLS）
+0.0.0.0:5678   普通 ServerSocket → plainServing ? 明文直服 : 307 到 https://<host>:5679
+```
+
+https 端口上仍然保留「首字节嗅探 + 回环转发」—— 因为车机可能把 `http://ip:5679`
+也打过来，那时回一条 307 就完了。**明文那条不碰任何 TLS**，两个口各说各的语言。
+
+切换规则没变：
+
+| 情况 | 明文口的行为 |
+|---|---|
+| 默认（自动跳转开） | 307 → `https://<host>:5679<path>` |
+| 用户关掉自动跳转 | 明文直服 |
+| Tesla 兼容生效 | 强制明文直服（开关自动关闭） |
+
+界面上多了「HTTPS 端口」「HTTP 端口」两行，**两个值不许相同**（撞上就是后绑的那个
+监听失败，页面会莫名其妙打不开）。
+
+### 200.2 明文画面：从 WebRTC 换成 JPEG 图片流
+
+现场反馈很直接：wheelplay 的 http 比我们的流畅太多，而它的做法是把画面当成
+**一张张独立的 JPEG** 发过去。
+
+所以这条链路整个换掉：
+
+```
+对端 H.264 → 本机 MediaCodec 解码 → ImageReader(YUV_420_888)
+   → NV21 → YuvImage.compressToJpeg → WS 二进制 [3][seq:4][w:2][h:2][jpeg]
+   → 页面 <img src=blob:> 显示 → ACK `A <seq>`
+```
+
+几条设计上的取舍：
+
+- **图片而不是视频**：没有帧间依赖，丢一张就是丢一张，不会像 H.264 那样「丢一帧
+  花到下一个 IDR」。代价是码率高，所以帧率压在 15fps（wheelplay 的默认值）。
+- **ACK 窗口 = 2**：服务端最多两张没被确认的图在路上。车机慢的时候是「跳帧」，
+  不是「越看越晚」——这一点和 WebRTC 的拥塞队列是同一个道理，但图片简单得多。
+- **编码在单独的回调里做，但和抓帧同一条线程**：`ImageReader` 的回调里只做
+  「拷成 NV21」，`compressToJpeg` 也在这条线程上 —— 编码慢的时候天然给解码器
+  背压（3 块缓冲填满就停），比再开一条队列更省内存，也不会越积越多。
+- **两张 `<img>` 轮换**：下一张解码完成再切上去，避免中间闪一下白底。
+  解码交给浏览器自己的图片解码器，不用 `createImageBitmap`（那件事在 190 章
+  花屏过十几轮）。
+- **H.264 一帧都不发给图片页面**：`pushVideo` 里直接跳过 `wantImage` 的客户端，
+  省带宽也省页面主线程。https 页面（WebCodecs）照旧收压缩帧。
+
+### 200.3 WebRTC 整条删除
+
+图片流一上，WebRTC 就没有存在理由了（它当初只是为了「明文页面也要 30fps」）：
+
+```
+Rtc.kt / RtcVideo.kt            删
+libs/jar/webrtc-150.jar         删（6.3MB）
+libs/jni/lib/arm64-v8a/*.so     删（12.2MB 未压缩）
+build.sh 里塞 .so 的那一段      删
+proguard 的 4 条 org.webrtc keep 删（注释里保留了恢复方法）
+fetch-deps.sh 拉 aar 的那一段   删
+Listener.onRtcOffer             删
+页面里 startRtcSink / ANS / ERR / ICE 状态机  删
+```
+
+**APK 从 7.51MB 回到 1.46MB。**
+
+### 200.4 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 55 kt → **149 classes**（删了 Rtc/RtcVideo，加了 ImagePump） |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 10 场景全 0 失败；`PLAIN=1` 从 16 项改成 17 项：断言 `/dec=img/`、发出 `IMG`、不再发 `RTC`、收到图后 `A <seq>`、`<img>` 真的显示出来 |
+| APK | **1.46 MB**（0.3.2 / V234），包内已无 `libjingle` |
+
+真机待验：
+
+1. `https://<ip>:5679` 照常出画（`dec=wc`）。
+2. `http://<ip>:5678` 在「自动跳转」开着时 307 到 https；关掉后直接出画（`dec=img`）。
+3. 日志里应出现 `Plain HTTP listening on 5678 (separate from https 5679)`、
+   `Image pump ready: 1920x1200 @ 15fps, JPEG q70`、`Frames: encoded N, skipped M`。
+4. Tesla 兼容打开 → 车机 `http://6.6.6.6:5678` → 画面应是 15fps 的 JPEG，声音、
+   触摸都正常。

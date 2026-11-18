@@ -317,28 +317,24 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 「访问地址」那一行（改完要立刻反映出来）。 */
     private var teslaAddrRow: Ui.Row? = null
 
-    /** 地址卡里的「端口」那一行。 */
+    /** 地址卡里的「HTTPS 端口」那一行。 */
     private var browserPortRow: Ui.Row? = null
+
+    /** 地址卡里的「HTTP 端口」那一行。 */
+    private var browserHttpPortRow: Ui.Row? = null
 
     /** 地址卡里的「HTTP 自动跳转 HTTPS」那一行（Tesla 兼容时要强制关掉）。 */
     private var httpRedirectRow: Ui.Row? = null
 
-    /** 浏览器模式的视频出口（解码器 → OES 纹理 → 硬件编码 → WebRTC）。 */
-    private var rtcVideo: RtcVideo? = null
-
     /**
-     * 页面（明文 http）要了 WebRTC。
+     * 明文页面（http）的画面出口：本机解码 → ImageReader → JPEG。
      *
-     * 只有它为 true 时才在浏览器模式下重新开本机解码 —— 解到 RTC 的 OES 纹理上，
-     * 编码器直接吃纹理。https 那条路（WebCodecs 直传）仍然不解码。
+     * https 那条路（WebCodecs 直传）不需要它 —— 手机这边连解码都不做。
      */
-    private var rtcWanted = false
+    private var imagePump: ImagePump? = null
 
-    /** 解码器现在是不是正往 RTC 那条纹理上解。 */
-    private var decodeOnRtc = false
-
-    /** 本轮会话里 WebRTC 已经明确失败过：不再尝试，免得每次建解码器都撞同一堵墙。 */
-    private var rtcGaveUp = false
+    /** 解码器现在是不是正往往 imagePump 的输出面上解。 */
+    private var decodeForImages = false
 
     /** 正在显示的输入弹层（同一时间只允许一个）。 */
     private var askScrim: View? = null
@@ -1621,17 +1617,40 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /** 改浏览器端口：校验 → 落盘 → 重启监听（旧端口上的页面会断开，需重新打开）。 */
-    private fun askBrowserPort() {
-        val cur = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
-        askText("端口", "" + cur, "1024 ~ 65535") { v ->
+    /**
+     * 改端口。[https] 决定改哪一个 —— **两个口不许相同**，也不许占用 CarLife 那七个。
+     *
+     * 两个口撞在一起的后果不是「谁能赢」而是「谁的监听先绑上谁活」：明文那条会
+     * bind 失败，于是 http 打不开、307 也不会出现。所以这里必须拦住。
+     */
+    private fun askBrowserPort(https: Boolean) {
+        val cur = if (https) {
+            prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+        } else {
+            prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
+        }
+        val other = if (https) {
+            prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
+        } else {
+            prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+        }
+        askText(if (https) "HTTPS 端口" else "HTTP 端口", "" + cur, "1024 ~ 65535") { v ->
             val n = v.trim().toIntOrNull()
             val reserved = intArrayOf(7240, 8240, 9240, 9241, 9242, 9340, 9440)
             if (n == null || n < 1024 || n > 65535 || reserved.contains(n)) {
                 notifyUser("端口要在 1024 ~ 65535 之间，且不能占用车联自己的端口")
                 false
+            } else if (n == other) {
+                notifyUser("两个端口不能相同（另一个已经是 " + other + "）")
+                false
             } else {
-                prefs?.setBrowserPort(n)
-                browserPortRow?.value?.text = "" + n
+                if (https) {
+                    prefs?.setBrowserPort(n)
+                    browserPortRow?.value?.text = "" + n
+                } else {
+                    prefs?.setBrowserHttpPort(n)
+                    browserHttpPortRow?.value?.text = "" + n
+                }
                 restartBrowserServer()
                 true
             }
@@ -1647,7 +1666,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         browserAddrKey = ""
         refreshBrowserAddresses()
-        notifyUser("端口已改成 " + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT)
+        notifyUser("端口已改成 HTTPS " + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT)
+                + " / HTTP " + (prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT)
                 + "，请用新地址重新打开页面")
     }
 
@@ -1851,14 +1871,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             refreshBrowserAddresses()
         }
         val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+        val plainPort = prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
         val addr = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS
         // **先把两行的值刷掉**，再取说明控件：说明控件可能已经随着页面重建没了，
         // 放在前面会让「改了端口但那一行不动」变成必然。
         teslaAddrRow?.value?.text = addr
         browserPortRow?.value?.text = "" + port
+        browserHttpPortRow?.value?.text = "" + plainPort
         val t = teslaSubText ?: return
-        // Tesla 只认明文（证书错误页没有「继续前往」），所以这里给的一定是 http
-        val url = "http://" + addr + ":" + port
+        // Tesla 只认明文（证书错误页没有「继续前往」），所以这里给的一定是 http，
+        // 端口也一定是**明文那个口**（两个口是分开的）
+        val url = "http://" + addr + ":" + plainPort
         val text = when {
             !on -> "只认固定地址的车机浏览器（Tesla）用它。打开后 " + addr +
                 " 就是这台手机，上面的地址照旧可用。"
@@ -1923,6 +1946,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 link?.notePeerSize(wh[0], wh[1])
                 decoder?.setVideoSize(wh[0], wh[1])
                 m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps(), negFps())
+                // 图片链路的 ImageReader 是固定尺寸的：对端换了分辨率就得重建，
+                // 否则新画面会被裁掉一块（页面那边看到的就是「右下角少了」）
+                if (imagePump != null) {
+                    stopImagePump()
+                    ensureImagePump()
+                }
+                // 图片链路的 ImageReader 是固定尺寸的：对端换了分辨率就得重建，
+                // 否则新画面会被裁掉一块（页面那边看到的就是「右下角少了」）
+                if (imagePump != null) {
+                    stopImagePump()
+                    ensureImagePump()
+                }
                 ui.post {
                     applyLayerSize(force = true)
                     applyOrientation()       // 「自动」方向靠它决定横/竖
@@ -1963,12 +1998,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 0.3.1 恢复 WebRTC 时只接上了 startDecoder 那一半，这里漏了 ——
                 // 现场表现是「有声音、没有图像」，日志里 `outbound-rtp sent=0KB`，
                 // 解码器停在 `waiting for the first AU`。
-                if (decodeOnRtc && rtcVideo?.isRunning() == true) {
+                if (decodeForImages && imagePump?.isRunning() == true) {
                     try {
                         decoder?.setCodecConfig(sps, pps)
                         decoder?.feed(au)
                     } catch (t: Throwable) {
-                        AppLog.e(TAG, "Feeding the local decoder for WebRTC failed", t)
+                        AppLog.e(TAG, "Feeding the local decoder for images failed", t)
                     }
                 }
                 return
@@ -2009,30 +2044,26 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private fun startDecoder(h: SurfaceHolder, allowReplay: Boolean) {
         val a = avc
-        if (browserPass() && !rtcWanted) {
-            // **浏览器模式默认本机不解码。**
-            //
-            // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，页面用
-            // WebCodecs 解 —— 延迟最低、CPU 最省。
-            // 只有明文页面（http）要 WebRTC 时才走到下面那条路：它必须有一份
-            // 解码后的纹理可编。
-            AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
-            decodeOnRtc = false
-            return
-        }
         if (browserPass()) {
-            // 明文链路（Tesla 兼容）：解到 RTC 的 OES 纹理上，编码器直接吃纹理。
-            // media3 的输出面在它自己手里拿不到，浏览器模式一律用本地解码器。
-            val rtc = rtcVideo
-            val target = rtc?.surface() ?: h.surface
-            decodeOnRtc = rtc != null
-            decoder?.setCodecConfig(a?.sps(), a?.pps())
-            // 解到纹理上时，卡死看门狗会把「编码器顶住」误判成「解码器坏了」
-            decoder?.stallWatch = !decodeOnRtc
-            if (rtc != null) {
-                AppLog.i("RTC", "Decoder output -> WebRTC texture")
+            val pump = imagePump
+            if (pump == null || !pump.isRunning()) {
+                // **浏览器模式默认本机不解码。**
+                //
+                // 画面走「压缩帧直传」：手机只管把对端的 H.264 原样转发出去，
+                // 页面用 WebCodecs 解 —— 延迟最低、CPU 最省。
+                // 只有明文页面（http，没有 WebCodecs）才需要下面那条：
+                // 手机解得出来、压成 JPEG 再送过去。
+                AppLog.i("WEB", "Browser mode: forwarding compressed frames, no local decode")
+                decodeForImages = false
+                return
             }
-            decoder?.start(target)
+            // 明文链路：解到 ImagePump 的 ImageReader 面上，那边压成 JPEG 发出去。
+            decoder?.setCodecConfig(a?.sps(), a?.pps())
+            // 解到图片链路上时，卡死看门狗会把「压图顶住」误判成「解码器坏了」
+            decoder?.stallWatch = false
+            decodeForImages = true
+            AppLog.i("IMG", "Decoder output -> image pump")
+            decoder?.start(pump.surface())
             return
         }
         if (useM3) {
@@ -3034,7 +3065,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 surfaceReady = false
                 surfaceGoneAt = System.currentTimeMillis()
-                if (prefs?.browserMode() == true && decodeOnRtc) {
+                if (prefs?.browserMode() == true && decodeForImages) {
                     // 解码器解到 RTC 那条纹理上，跟这块 SurfaceView 没关系 ——
                     // 收掉它等于「浏览器画面停在最后一帧、声音还在走」。
                     AppLog.i(TAG, "Surface destroyed, but the decoder renders into the "
@@ -4783,8 +4814,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.typeface = Typeface.MONOSPACE
         v.setPadding(pad, Ui.dp(this, 12f), pad, Ui.dp(this, 2f))
         // Tesla 兼容那条只能是明文：车机浏览器进不了 https（没有「继续前往」），
-        // 显示 https 等于给了一个打不开的地址。
-        v.text = (if (e.plain) "http://" else "https://") + e.address + ":" + browserPort()
+        // 显示 https 等于给了一个打不开的地址。两个口是分开的，所以端口也要分开取。
+        v.text = if (e.plain) {
+            "http://" + e.address + ":" + browserHttpPort()
+        } else {
+            "https://" + e.address + ":" + browserPort()
+        }
         return v
     }
 
@@ -4901,6 +4936,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      * 走热点那一侧。
      */
     private fun browserPort(): Int = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
+
+    private fun browserHttpPort(): Int =
+        prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
 
     /** 首页「输出方式」：投屏画面 / 浏览器。 */
     private fun pickOutputMode(anchor: View) {
@@ -5092,7 +5130,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         var w = web
         if (w == null) {
             val port = prefs?.browserPort() ?: WebBridge.DEFAULT_PORT
-            w = WebBridge(port, object : WebBridge.Listener {
+            val httpPort = prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
+            w = WebBridge(port, httpPort, object : WebBridge.Listener {
                 override fun onBrowserTouch(action: Int, x: Float, y: Float) {
                     sendBrowserTouch(action, x, y)
                 }
@@ -5111,7 +5150,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     return "{\"connected\":" + (if (up) "true" else "false") +
                             ",\"w\":" + pic[0] + ",\"h\":" + pic[1] +
                             ",\"fps\":0" +
-                            ",\"rtc\":" + (if (rtcVideo?.isRunning() == true) 1 else 0) +
+                            ",\"img\":" + (if (imagePump?.isRunning() == true) 1 else 0) +
                             ",\"clients\":" + (web?.clientCount() ?: 0) + "}"
                 }
 
@@ -5122,22 +5161,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     return intArrayOf(TAP_RATE, 2, 16)
                 }
 
-                override fun onRtcOffer(offer: String): String? {
-                    // 明文页面要 WebRTC：**先让本机解码跑起来**（输出到 RTC 的纹理），
-                    // 再回答 offer。顺序反过来也能连上，但连上的头几百毫秒没有帧。
-                    rtcWanted = true
-                    if (rtcVideo?.isRunning() != true) {
-                        startRtcForBrowser()
+                override fun onBrowserImageMode(images: Boolean) {
+                    ui.post {
+                        if (images) {
+                            ensureImagePump()
+                        } else {
+                            stopImagePump()
+                        }
                     }
-                    val rv = rtcVideo
-                    val ans = rv?.answer(offer)
-                    if (ans == null) {
-                        rtcWanted = false
-                        AppLog.w("WEB", "RTC answer failed ("
-                                + (rv?.lastError ?: "no video path")
-                                + "), the page will fall back to its own hint")
-                    }
-                    return ans
                 }
 
                 override fun onViewport(w: Int, h: Int, full: Boolean) {
@@ -5260,70 +5291,58 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
 
     /**
-     * 明文页面要 WebRTC 时，从零把链路架起来。
+     * 明文页面要图片了：**先把本机解码跑起来**（解到 ImagePump 的 ImageReader 上）。
      *
-     * **必须先从 [onRtcOffer] 这条活路径调进来**：如果只在 `startDecoder()` 的分支里
-     * 用，R8 会顺着调用链把「浏览器模式 + 解码到纹理」判成不可达，连同日志字符串
-     * 一起删掉（179 章的坑）。
+     * 顺序很重要：没有解码器就没有帧，泵再快也压不出东西。反过来先建泵、
+     * 等下一张 IDR 进解码器，页面那边最多等一两秒。
      */
-    private fun startRtcForBrowser(): RtcVideo? {
-        val cur = rtcVideo
+    private fun ensureImagePump(): ImagePump? {
+        val cur = imagePump
         if (cur != null && cur.isRunning()) {
             return cur
         }
-        if (Rtc.ensure(this).not()) {
-            AppLog.w("RTC", "PeerConnectionFactory init failed (" + (Rtc.lastError ?: "?") + ")")
-            return null
-        }
-        if (Rtc.factory() == null) {
-            AppLog.w("RTC", "No PeerConnectionFactory (" + (Rtc.lastError ?: "init failed") + ")")
-            return null
-        }
         val pic = pictureSize()
         if (pic[0] <= 0 || pic[1] <= 0) {
-            AppLog.w("RTC", "Picture size unknown yet, cannot start WebRTC")
+            AppLog.w("IMG", "Picture size unknown yet, cannot start the image pump")
             return null
         }
-        val r = RtcVideo()
-        r.onState = { st ->
-            AppLog.i("RTC", "Browser video: " + st)
-            if (st == "failed") {
-                rtcWanted = false
-                rtcGaveUp = true
-                web?.broadcast("ERR ice-failed")
-            }
-            ui.post { updateBrowserStat() }
-        }
-        if (r.start(pic[0], pic[1]).not()) {
-            AppLog.w("RTC", "Cannot start WebRTC (" + (r.lastError ?: "?") + ")")
-            rtcGaveUp = true
+        val fps = prefs?.browserImageFps() ?: 15
+        val q = prefs?.browserImageQuality() ?: 70
+        val pump = ImagePump(pic[0], pic[1], fps, q) { jpeg, w, h -> web?.pushImage(jpeg, w, h) ?: false }
+        if (!pump.start()) {
+            AppLog.w("IMG", "Cannot start the image pump")
             return null
         }
-        rtcVideo = r
-        // 解码器输出到 RTC 的 OES 纹理：编码器直接吃纹理，不过 CPU
+        imagePump = pump
         decoder?.setCodecConfig(avc?.sps(), avc?.pps())
         decoder?.stallWatch = false
-        val surf = r.surface()
-        if (surf != null) {
-            decoder?.start(surf)
-            decodeOnRtc = true
-            AppLog.i("RTC", "Local decoder -> WebRTC texture (" + pic[0] + "x" + pic[1] + ")")
-        } else {
-            AppLog.w("RTC", "WebRTC started but it gave no surface")
+        val surf = pump.surface()
+        if (surf == null) {
+            AppLog.w("IMG", "The image pump gave no surface")
+            stopImagePump()
+            return null
         }
-        return r
+        decoder?.start(surf)
+        decodeForImages = true
+        AppLog.i("IMG", "Local decoder -> image pump (" + pic[0] + "x" + pic[1]
+                + " @ " + fps + "fps, q" + q + ")")
+        return pump
     }
 
-    private fun stopRtc() {
-        rtcVideo?.stop()
-        rtcVideo = null
-        rtcWanted = false
-        decodeOnRtc = false
+    private fun stopImagePump() {
+        val p = imagePump
+        imagePump = null
+        decodeForImages = false
+        if (p != null) {
+            p.stop()
+            // 解码器还挂在那个已经被关掉的 ImageReader 面上：收掉它，
+            // 否则下一轮 start() 会撞上一个「输出面已释放」的编解码器实例
+            stopDecoders()
+        }
     }
 
     private fun stopBrowser() {
-        stopRtc()
-        rtcGaveUp = false
+        stopImagePump()
         web?.stop()
         web = null
         ui.removeCallbacks(browserTick)
@@ -5480,12 +5499,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     + "或者车机连的是本机热点。")
         addr.addView(cert)
         Ui.divider(addr, this)
-        // 端口也可改：5678 只是默认值（避开 CarLife 那七个口）
+        // 两个端口分开：https 一个、明文一个。
+        // 同一个口上既认 TLS 又认明文只能靠「读首字节再分流」，而那条路要自己包 TLS
+        // （试过 SSLEngine，真机必挂）；分成两个口之后 https 完全交给平台。
         val portRow = Ui.row(
-            this, "端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT), true, false
-        ) { askBrowserPort() }
+            this, "HTTPS 端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT),
+            true, false
+        ) { askBrowserPort(https = true) }
         browserPortRow = portRow
         addr.addView(portRow.view)
+        Ui.divider(addr, this)
+        val plainPortRow = Ui.row(
+            this, "HTTP 端口", null,
+            "" + (prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT), true, false
+        ) { askBrowserPort(https = false) }
+        browserHttpPortRow = plainPortRow
+        addr.addView(plainPortRow.view)
         Ui.divider(addr, this)
         // 明文访问要不要自动跳到 https。
         //
@@ -5799,6 +5828,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private val browserTick = object : Runnable {
         override fun run() {
             updateBrowserStat()
+            // 有页面在要图但泵没起来（比如它先发了 IMG、而那时还没有 SPS）：
+            // 每秒补一次，别让页面一直黑着
+            if (web?.hasImageClients() == true) {
+                val p = imagePump
+                if (p == null || !p.isRunning()) {
+                    ensureImagePump()
+                }
+            }
+            // 有页面在要图但泵没起来（比如它先发了 IMG、而那时还没有 SPS）：
+            // 每秒补一次，别让页面一直黑着
+            if (web?.hasImageClients() == true) {
+                val p = imagePump
+                if (p == null || !p.isRunning()) {
+                    ensureImagePump()
+                }
+            }
             // 每秒兜一次静音状态：切模式、改「本机音频」都可能绕开 syncBrowserMode
             syncLocalAudioMute()
             // 每 5 秒报一次「送去浏览器多少音频字节」「几路在放」：

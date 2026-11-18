@@ -54,7 +54,9 @@ object BrowserPage {
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
   #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
         touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
-  #vv,#cv{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+  /* 画面有两套：WebCodecs 画在 canvas 上，图片模式是两层 <img> 轮换。
+     图片那两层都要在，才能「下一张解码好再换上去」而不闪一下白底。 */
+  #cv,#iv0,#iv1{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
           background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
@@ -105,8 +107,8 @@ object BrowserPage {
 </style></head>
 <body>
 <div id="wrap">
-  <video id="vv" playsinline webkit-playsinline muted autoplay></video>
   <canvas id="cv"></canvas>
+  <img id="iv0" alt=""><img id="iv1" alt="">
   <div id="tip">正在连接…</div>
   <div id="fs">全屏</div>
   <div id="asp"><span id="aspText"></span><br>
@@ -126,7 +128,7 @@ object BrowserPage {
 'use strict';
 
 var wrap=document.getElementById('wrap'),
-    vv=document.getElementById('vv'),
+    ivs=[document.getElementById('iv0'),document.getElementById('iv1')],
     cv=document.getElementById('cv'),
     tip=document.getElementById('tip'),
     fsBtn=document.getElementById('fs'),
@@ -218,7 +220,6 @@ function connect(){
     if(ws!==s) return;
     ws=null;
     dropAudio();
-    rtcStop();
     stopSink();
     shown=0;
     var wait=Math.min(500+wsTries*400,3000);
@@ -237,6 +238,7 @@ function onMessage(d){
   if(b[0]===0){ onPcm(d,b); return; }
   if(b[0]===1){ onConfig(b); return; }
   if(b[0]===2){ onFrame(b); return; }
+  if(b[0]===3){ onImage(b); return; }
 }
 
 function onText(s){
@@ -245,26 +247,11 @@ function onText(s){
   if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
   if(s==='BUSY'){ tipShow('已经有一个页面在放画面了\n请关掉其它标签页再试'); return; }
   if(s==='ARESET'){ dropAudio(); return; }
-  if(has(s,'ANS ')){
-    if(rtc){
-      try{
-        rtc.setRemoteDescription({type:'answer', sdp:s.substring(4)})
-           .catch(function(){ warn('rtc-answer'); rtcStop(); });
-      }catch(e){ warn('rtc-answer'); rtcStop(); }
-    }
-    return;
-  }
   if(has(s,'ERR ')){
-    // 车机那边说这一轮 WebRTC 起不来（没有工厂 / 没有候选）
+    // 服务端明确说这条路走不通（图片模式的建立失败）
     warn('server-err');
-    if(sink && sink.kind==='rtc'){
-      rtcStop();
-      sink=null;
-      sinkDead=1;
-      tipShow('车机侧的 WebRTC 没起来。\n请在手机上确认「Tesla 兼容」已打开，再刷新本页。');
-    } else {
-      recover('server-err');
-    }
+    sinkDead=1;
+    tipShow('车机那边没能开始发画面。\n请在手机上确认浏览器模式已经打开，再刷新本页。');
     return;
   }
   if(s==='VRESET'){ recover('server-reset'); return; }
@@ -282,7 +269,11 @@ function onText(s){
 // ---------------------------------------------------------------- 触摸
 function frameSize(){
   if(sink && sink.kind==='wc' && cv.width) return [cv.width, cv.height];
-  if(vv && vv.videoWidth) return [vv.videoWidth, vv.videoHeight];
+  if(sink && sink.kind==='img' && imgFront>=0 && ivs[imgFront]){
+    // 图片模式下「画面多大」就是这张 <img> 的真实像素 —— 触控按它换算比例
+    var el=ivs[imgFront];
+    if(el.naturalWidth) return [el.naturalWidth, el.naturalHeight];
+  }
   return [picW, picH];
 }
 // ---------------------------------------------------------------- 触摸
@@ -705,10 +696,10 @@ var cctx=null, cw=0, chh=0;
 
 function startSink(){
   if(!vcfg || sink || sinkDead) return;
-  // 明文页面（http）：非安全上下文里没有 WebCodecs，先试 **WebRTC** ——
-  // 拆包、抖动缓冲、解码全在浏览器自己的媒体管线里，不经过我们手写的容器，
-  // 也就没有「丢一帧就花到下一个 IDR」那类问题。手机那边负责编码。
-  if(!window.VideoDecoder && startRtcSink()) return;
+  // 明文页面（http）：非安全上下文里没有 WebCodecs，改要 **JPEG 图片** ——
+  // 手机那边解码 + 压图，这边用浏览器自己的图片解码器显示（<img src=blob:>）。
+  // 这条路不挑浏览器、不挑证书，丢一张就是丢一张，不会花屏。
+  if(!window.VideoDecoder && startImageSink()) return;
   // **只有 WebCodecs**。Chromium 只在安全上下文里给 `VideoDecoder`，所以入口必须是
   // https（http 会被服务端 307 过来）。MSE 那条 V216 删了、JPEG 那条 V222 也删了 ——
   // 都是同一条理由：留着只会让人以为「还有一条能用的退路」，实际上都不可用。
@@ -735,130 +726,81 @@ function noCodec(why){
   cfgPaint();
 }
 
-// ---------------------------------------------------------------- WebRTC（明文页面）
-// 为什么明文要它：非安全上下文里没有 VideoDecoder，MSE 那条 V216 删了，
-// JPEG 那条 V222 也删了 —— WebRTC 是这类浏览器唯一能出 30fps 的路。
+// ---------------------------------------------------------------- 图片模式（明文页面）
+// 非安全上下文里没有 VideoDecoder，MSE 删了（V216）、WebRTC 也删了（0.3.2）——
+// 明文页面现在收的是**一张张独立的 JPEG**：手机解出来、压好，这里用浏览器自己的
+// 图片解码器显示。没有帧间依赖，丢一张就是丢一张，任何车机浏览器都能跑。
 //
-// ## 恢复策略照 wheelplay 的 docs/WEBRTC_RECOVERY.md
-//
-// 那份文档的核心结论只有一句：**`disconnected` 不等于断开**。局域网里丢几个包、
-// 浏览器切一下前后台，ICE 都会进这个状态，而它多半会自己回来。以前我们一看到
-// `disconnected` 就 `rtcStop()`，于是轻微抖一下就把整轮协商扔掉 —— 现场就是
-// 「画面刚出来就断」，日志里 `ICE CONNECTED` 和 `ICE DISCONNECTED` 交替出现。
-//
-//   · `disconnected`  → 保住会话，给 10 秒自己回来；回来就清计时，画面接着走
-//   · `failed`/`closed` → 真没了，拆掉重来（有次数上限）
-//   · 连上 10 秒还没出第一帧 → 同样拆掉重来
-var rtc=null, rtcTries=0, rtcGrace=null, rtcAt=0, rtcFr=0;
-var RTC_GRACE_MS=10000, RTC_FIRST_FRAME_MS=10000;
+// 流控靠 ACK：服务端最多两张没被确认的图在路上，我们每显示（或解码失败）一张
+// 就回一条 `A <seq>`。这样车机慢的时候是「跳帧」，而不是「越看越晚」。
+var imgFrames=0, imgSeq=0, imgTries=0, imgAt=0;
 
-function rtcStop(){
-  if(rtcGrace){ clearTimeout(rtcGrace); rtcGrace=null; }
-  var pc=rtc;
-  if(!pc) return;
-  // **先把 rtc 置空再 close**：close 会触发 `closed` 状态回调，而那里的判据是
-  // `rtc!==pc` —— 不先置空，我们自己关连接会被当成「对端断开」，绕成死循环。
-  rtc=null;
-  rtcAt=0; rtcFr=0;
-  try{ pc.close(); }catch(e){}
-  try{ if(vv) vv.srcObject=null; }catch(e){}
+/** 两张 <img> 轮换：现在显示的 + 正在解码的。 */
+var imgFront=-1;
+
+function ackImage(seq){
+  if(seq>0) send('A '+seq);
 }
 
 /**
- * 这一轮 WebRTC 结束了：拆掉，能重来就重来一次。
+ * 收到一张 JPEG：`[3][seq:4][w:2][h:2][jpeg…]`
  *
- * 上限 2 次：每次重来都是一整套协商（offer/answer/ICE），无限重试只会把
- * 车机主线程和手机编码器一起拖住。
+ * 解码交给 <img>：它内部是浏览器自己的图片解码器，比 createImageBitmap 在
+ * 老车机上稳（那件事花屏过十几轮，见 DEVLOG 第 190 章那批）。
  */
-function rtcDrop(reason){
-  warn(reason);
-  var had=sink && sink.kind==='rtc';
-  rtcStop();
-  sink=null;
-  if(cv) cv.style.display='none';
-  if(vv) vv.style.display='none';
-  cfgPaint();
-  if(rtcTries>=2){
-    sinkDead=1;
-    tipShow('WebRTC 没能连上（车机和手机要在同一个热点下）。\n请刷新本页重试。');
-    return;
+function onImage(b){
+  if(b.length<10) return;
+  var seq=((b[1]&255)<<24)|((b[2]&255)<<16)|((b[3]&255)<<8)|(b[4]&255);
+  var w=((b[5]&255)<<8)|(b[6]&255);
+  var h=((b[7]&255)<<8)|(b[8]&255);
+  imgSeq=seq;
+  // 选一层不是当前显示的那张。两张都在用时挑更旧的那层（它大概率已经解码完了）。
+  var idx=(imgFront===0)?1:0;
+  var el=ivs[idx];
+  if(!el) return;
+  var url;
+  try{ url=URL.createObjectURL(new Blob([b.slice(9)],{type:'image/jpeg'})); }
+  catch(e){ ackImage(seq); return; }
+  var done=0;
+  function finish(ok){
+    if(done) return;
+    done=1;
+    // 不管显示成没成，都要 ACK：服务端按 ACK 放行下一张，不 ACK 就整条停住
+    ackImage(seq);
+    if(!ok){ return; }
+    var prev=imgFront;
+    imgFront=idx;
+    for(var i=0;i<ivs.length;i++){
+      if(ivs[i]) ivs[i].style.display=(i===idx)?'block':'none';
+    }
+    if(prev>=0 && prev!==idx && ivs[prev]){
+      try{ URL.revokeObjectURL(ivs[prev].src); }catch(e){}
+    }
+    if(cv) cv.style.display='none';
+    imgFrames++;
+    if(w>0 && h>0){ picW=w; picH=h; }
+    markShown();
   }
-  tipShow(had?'画面正在重连…':'正在连接画面…');
-  later(function(){ if(!sink && !sinkDead) startSink(); }, 600);
+  el.onload=function(){ finish(true); };
+  el.onerror=function(){ finish(false); };
+  el.src=url;
 }
 
-function startRtcSink(){
-  if(rtc || rtcTries>=2) return false;
-  if(location.protocol!=='http:') return false;      // https 上 WebCodecs 更好
-  if(!window.RTCPeerConnection || !window.Promise) return false;
-  rtcTries++;
-  var pc=null;
-  try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ return false; }
-  rtc=pc;
-  try{ pc.addTransceiver('video',{direction:'recvonly'}); }catch(e){}
-  pc.ontrack=function(ev){
-    if(rtc!==pc) return;
-    try{
-      var st=(ev.streams && ev.streams[0]);
-      if(st && vv.srcObject!==st) vv.srcObject=st;
-      vv.style.display='block'; cv.style.display='none';
-      vv.play().catch(function(){});
-      // 画面帧数：`requestVideoFrameCallback` 是唯一能证明「真的出画了」的信号，
-      // 拿不到就退化成「有轨道就算」，至少不会卡在「永远等第一帧」。
-      if(vv.requestVideoFrameCallback){
-        var step=function(){ rtcFr++; if(rtc===pc) vv.requestVideoFrameCallback(step); };
-        vv.requestVideoFrameCallback(step);
-      }
-    }catch(e){}
-    markShown();
-  };
-  pc.oniceconnectionstatechange=function(){
-    if(rtc!==pc) return;
-    var st=pc.iceConnectionState;
-    if(st==='connected'||st==='completed'){
-      if(rtcGrace){ clearTimeout(rtcGrace); rtcGrace=null; }
-      if(!rtcAt) rtcAt=now();
-      return;
-    }
-    if(st==='disconnected'){
-      // 短暂丢包很常见：**先保会话**，别把这一轮直接扔掉（wheelplay 的默认 10 秒）
-      if(rtcGrace) return;
-      warn('rtc-disconnected');
-      tipShow('画面暂时断开，正在等它自己恢复…');
-      rtcGrace=later(function(){
-        rtcGrace=null;
-        rtcDrop('ice-disconnected');
-      }, RTC_GRACE_MS);
-      return;
-    }
-    if(st==='failed'||st==='closed'){
-      rtcDrop('ice-'+st);
-    }
-  };
-  pc.createOffer().then(function(off){ return pc.setLocalDescription(off); })
-    .then(function(){
-      // 局域网候选几十毫秒就齐；等 800ms 兜底，避免某些实现一直不触发 null 候选
-      return new Promise(function(res){
-        var done=0;
-        function fin(){ if(!done){ done=1; res(); } }
-        pc.onicecandidate=function(e){ if(!e.candidate) fin(); };
-        setTimeout(fin,800);
-      });
-    })
-    .then(function(){
-      var sdp=pc.localDescription && pc.localDescription.sdp;
-      if(sdp) send('RTC '+sdp);
-    })
-    .catch(function(e){
-      rtcDrop('rtc-offer');
-    });
-  sink={kind:'rtc', dec:null, fr:0, fed:0, err:0, needKey:0,
-        push:function(){}, stop:function(){ rtcStop(); }, lastFed:0, lastOut:0};
-  tipShow('等待画面…（WebRTC）');
+function startImageSink(){
+  if(sink || imgTries>=2) return false;
+  if(location.protocol!=='http:') return false;   // https 上 WebCodecs 更好
+  imgTries++;
+  imgAt=now();
+  // 告诉车机「我要图」：此后它不再给这一路发 H.264
+  send('IMG');
+  sink={kind:'img', dec:null, fr:0, fed:0, err:0, needKey:0,
+        push:function(){}, stop:function(){ }, lastFed:0, lastOut:0};
+  tipShow('等待画面…（图片模式）');
   cfgPaint();
   return true;
 }
 
+/** 图片模式下不做 delta 解码，收到 H.264 一律忽略（服务端本来也不会发）。 */
 function stopSink(){
   var s=sink;
   sink=null;
@@ -866,7 +808,13 @@ function stopSink(){
   sinkDead=0;
   if(s){ try{ s.stop(); }catch(e){} }
   if(cv) cv.style.display='none';
-  if(vv){ vv.style.display='none'; try{ vv.srcObject=null; }catch(e){} }
+  for(var i=0;i<ivs.length;i++){
+    if(ivs[i]){
+      ivs[i].style.display='none';
+      try{ if(ivs[i].src){ URL.revokeObjectURL(ivs[i].src); ivs[i].src=''; } }catch(e){}
+    }
+  }
+  imgFront=-1;
   cfgPaint();
 }
 
@@ -1158,14 +1106,11 @@ function tick(){
     }
   }else{ lastFpsFr=-1; }
 
-  // WebRTC：连上却一直没有画面帧 —— 10 秒还等不到就拆了重来一次。
-  // **只判「从来没出过帧」**：静态画面本来就不产生新帧，用「多久没新帧」判会误杀。
-  if(sink && sink.kind==='rtc' && rtc){
-    sink.fr=rtcFr;
-    if(rtcAt && rtcFr===0 && t-rtcAt>RTC_FIRST_FRAME_MS && !sink.dead){
-      sink.dead=1;
-      rtcDrop('no-first-frame');
-    }
+  // 图片模式：10 秒一张图都没来 —— 说明服务端那条链路没起来，说清楚。
+  // **不重建、不重连**：图片是一次性的，来了就是来了；重试只会让车机再压一遍。
+  if(sink && sink.kind==='img' && !sinkDead && imgFrames===0 && imgAt && t-imgAt>10000){
+    sinkDead=1;
+    tipShow('等了 10 秒还没收到画面。\n请确认手机上的浏览器模式仍在运行，然后刷新本页。');
   }
 
   if(sink){
@@ -1190,7 +1135,8 @@ function tick(){
 function statLine(){
   var s=sink;
   var dec=s?s.kind:'none';
-  var fr=s&&s.fr?s.fr:0, fed=s&&s.fed?s.fed:0, err=s&&s.err?s.err:0;
+  var fr=(s && s.kind==='img') ? imgFrames : (s&&s.fr?s.fr:0);
+  var fed=s&&s.fed?s.fed:0, err=s&&s.err?s.err:0;
   var q=0;
   if(s && s.dec && s.dec.decodeQueueSize!=null) q=s.dec.decodeQueueSize;
   var dlast=(s && s.lastOut) ? ((now()-s.lastOut)/1000).toFixed(1) : '-';
@@ -1400,7 +1346,7 @@ document.addEventListener('click',function(e){
 function cfgPaint(){
   if(cfgCodec){
     cfgCodec.textContent = !sink ? (sinkDead ? '这个浏览器不支持' : '等待参数集')
-        : (sink.kind === 'rtc' ? 'H.264 · WebRTC' : 'H.264 · WebCodecs');
+        : (sink.kind === 'img' ? 'JPEG · 图片模式' : 'H.264 · WebCodecs');
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';

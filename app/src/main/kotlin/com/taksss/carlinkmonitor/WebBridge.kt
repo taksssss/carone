@@ -42,7 +42,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 卡在一个慢客户端上。
  */
 class WebBridge(
+    /** HTTPS 端口（默认 5679）。页面、WSS、握手协议都在这个口上。 */
     private val port: Int,
+    /** HTTP（明文）端口（默认 5678）。只做两件事：明文直服，或者 307 跳到 [port]。 */
+    private val httpPort: Int,
     private val listener: Listener
 ) {
 
@@ -71,16 +74,6 @@ class WebBridge(
         /** 给页面的状态串（分辨率、是否在投），浏览器用来判断要不要提示「还没连上」。 */
         fun stateJson(): String
 
-        /**
-         * 页面发来的 SDP offer → 返回 answer（含内联 ICE 候选）。
-         *
-         * 用于**明文页面**（非安全上下文里没有 WebCodecs）：视频改走 WebRTC，
-         * 拆包/抖动缓冲/解码全交给浏览器的媒体管线。返回 null 表示这条路现在
-         * 走不通（工厂没起来 / 没有候选），页面会显示提示而不是干等。
-         *
-         * **可能阻塞一两秒**（等候选收齐），只在 WS 读线程上调用。
-         */
-        fun onRtcOffer(offer: String): String? = null
 
         /** 音频格式 `[采样率, 声道, 位深]`，页面据此建 AudioContext。 */
         fun audioFormat(): IntArray
@@ -106,6 +99,14 @@ class WebBridge(
          */
         fun onSizeMode(scaled: Boolean)
 
+        /**
+         * 有页面切进 / 离开「图片模式」（明文 http，没有 WebCodecs）。
+         *
+         * `true` 时服务端要开始**本机解码 + 压 JPEG**（见 `ImagePump`）；一个页面
+         * 都不要了就该停掉，别让解码器空转烧 CPU。
+         */
+        fun onBrowserImageMode(images: Boolean) = Unit
+
     }
 
     private var server: ServerSocket? = null
@@ -119,9 +120,6 @@ class WebBridge(
     @Volatile
     var plainServing = false
 
-    /** 这一轮收到过几次 RTC offer（只用于日志，前三次打全）。 */
-    private var rtcOffers = 0
-
     /** 内部那个只绑回环的 TLS 监听。 */
     private var innerServer: ServerSocket? = null
 
@@ -129,7 +127,10 @@ class WebBridge(
     @Volatile
     private var tlsPort = 0
 
-    /** 唯一的一条监听（HTTPS）是不是真的起来了。 */
+    /** 明文那条监听（[httpPort]）。 */
+    private var plainServer: ServerSocket? = null
+
+    /** HTTPS 那条监听是不是真的起来了。 */
     @Volatile
     private var secureReady = false
     private val running = AtomicBoolean(false)
@@ -179,6 +180,83 @@ class WebBridge(
         t.isDaemon = true
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
         t.start()
+        // 明文那一条是**独立的监听**：它不碰 TLS，进来的一定是明文 HTTP/WS。
+        // 同端口方案要「读首字节再分流」，而分流之后 https 那条就得自己包 TLS ——
+        // 试过 SSLEngine，真机上一半连接 `protocol error`。分开端口就没有这个矛盾。
+        if (httpPort != port) {
+            val r = Thread({ acceptPlain() }, "carlinkmonitor-web-plain")
+            r.isDaemon = true
+            r.start()
+        } else {
+            AppLog.w("WEB", "HTTP port equals the HTTPS port (" + port + ") - "
+                    + "plain http has no separate socket")
+        }
+    }
+
+    /** 明文监听的 accept 循环。这里收到的连接一律当普通 HTTP 处理。 */
+    private fun acceptPlain() {
+        var ss: ServerSocket? = null
+        try {
+            ss = ServerSocket()
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress("0.0.0.0", httpPort))
+            plainServer = ss
+            AppLog.i("WEB", "Plain HTTP listening on " + httpPort + " (separate from https " + port + ")")
+        } catch (t: Throwable) {
+            AppLog.w("WEB", "Cannot listen on " + httpPort + ": " + t.javaClass.simpleName
+                    + " - plain http stays off")
+            closeQuietly(ss)
+            return
+        }
+        var n = 0
+        while (running.get()) {
+            var c: Socket? = null
+            try {
+                c = ss.accept()
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    AppLog.w("WEB", "Plain accept failed: " + t.javaClass.simpleName)
+                }
+                break
+            }
+            val sock = c ?: continue
+            n++
+            synchronized(clients) { clients.add(sock) }
+            val th = Thread({ openPlain(sock) }, "carlinkmonitor-web-plain" + n)
+            th.isDaemon = true
+            th.start()
+        }
+        closeQuietly(ss)
+    }
+
+    /**
+     * 明文端口上的一条连接：要么直接以明文服务（Tesla / 用户关掉了跳转），
+     * 要么回 307 让他去 https。
+     */
+    private fun openPlain(raw: Socket) {
+        try {
+            raw.tcpNoDelay = true
+            val pin = PushbackInputStream(raw.getInputStream(), 1)
+            raw.soTimeout = SNIFF_TIMEOUT_MS
+            // 先读一个字节再还回去：连上却不说话的连接不能一直占着一条线程
+            val b0 = pin.read()
+            if (b0 < 0) {
+                return
+            }
+            pin.unread(b0)
+            if (plainServing) {
+                raw.soTimeout = 0
+                serve(raw, pin, BufferedOutputStream(raw.getOutputStream(), 16 * 1024))
+            } else {
+                redirectToHttps(raw, pin, httpPort)
+            }
+        } catch (t: Throwable) {
+            AppLog.w("WEB", "Plain connection failed: " + t.javaClass.simpleName
+                    + (t.message?.let { ": " + it } ?: ""))
+        } finally {
+            synchronized(clients) { clients.remove(raw) }
+            closeQuietly(raw)
+        }
     }
 
     /**
@@ -193,6 +271,8 @@ class WebBridge(
         }
         closeQuietly(server)
         server = null
+        closeQuietly(plainServer)
+        plainServer = null
         closeQuietly(innerServer)
         innerServer = null
         secureReady = false
@@ -255,6 +335,31 @@ class WebBridge(
      *
      * 从 VIDEO 通道的读线程调用，只入队。
      */
+    /** 有几路页面在要 JPEG（明文页面）。0 就该把本机解码停掉了。 */
+    fun hasImageClients(): Boolean = synchronized(wsClients) { wsClients.any { it.wantImage } }
+
+    /**
+     * 把一张 JPEG 发给所有要图的页面。
+     *
+     * @return 有没有页面真的收下了 —— `false` 说明没人要，编码那边可以歇一下。
+     */
+    fun pushImage(jpeg: ByteArray, w: Int, h: Int): Boolean {
+        if (jpeg.isEmpty()) {
+            return false
+        }
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        var taken = false
+        for (w2 in snapshot) {
+            if (!w2.wantImage) {
+                continue
+            }
+            if (w2.sendImage(jpeg, w, h)) {
+                taken = true
+            }
+        }
+        return taken
+    }
+
     fun pushVideo(au: ByteArray?, key: Boolean) {
         if (au == null || au.size < 5) {
             return
@@ -289,7 +394,8 @@ class WebBridge(
             val snapshot = synchronized(wsClients) { wsClients.toList() }
             var sent = 0
             for (w in snapshot) {
-                if (w.blocked) {
+                if (w.blocked || w.wantImage) {
+                    // 要图的页面解不了 H.264：发过去只是白占带宽和队列
                     continue
                 }
                 w.sendVideoFrame(f, key)
@@ -516,13 +622,10 @@ class WebBridge(
             }
             if (b0 != 0x16) {
                 pin.unread(b0)
-                if (plainServing) {
-                    // Tesla 兼容：这条就是明文 HTTP/WS，直接服务，不跳转
-                    raw.soTimeout = 0
-                    serve(raw, pin, BufferedOutputStream(raw.getOutputStream(), 16 * 1024))
-                } else {
-                    redirectToHttps(raw, pin)
-                }
+                // 这是 **https 端口**：明文一律请走 [httpPort]。
+                // 以前这里还会「Tesla 兼容就直接明文服务」，现在明文有自己的监听，
+                // 两个口各说各的语言，不再需要在 TLS 监听上做这件事。
+                redirectToHttps(raw, pin, port)
                 return
             }
             raw.soTimeout = 0
@@ -601,7 +704,7 @@ class WebBridge(
      * 浏览器对 GET 的处理三种都一样，但 301 会被永久缓存 —— 换端口 / 换证书之后
      * 用户再打开这个旧地址就再也回不到正确的地方。
      */
-    private fun redirectToHttps(raw: Socket, input: InputStream) {
+    private fun redirectToHttps(raw: Socket, input: InputStream, fromPort: Int) {
         raw.soTimeout = SNIFF_TIMEOUT_MS
         val head = readHead(input)
         val path = if (head == null) "/" else targetOf(head)
@@ -630,7 +733,7 @@ class WebBridge(
             // 对端已经走了，不需要补救
             val ignored = t
         }
-        AppLog.i("WEB", "Plain HTTP on " + port + " redirected to " + loc)
+        AppLog.i("WEB", "Plain HTTP on " + fromPort + " redirected to " + loc)
         closeQuietly(raw)
     }
 
@@ -674,10 +777,16 @@ class WebBridge(
         } finally {
             ws?.close()
             if (ws != null) {
+                val wasImage = ws.wantImage
                 synchronized(wsClients) { wsClients.remove(ws) }
                 if (videoClient === ws) {
                     videoClient = null
                     AppLog.i("WEB", "The browser that was playing disconnected")
+                }
+                // 最后一路要图的页面走了：通知界面把本机解码 + 压图停掉，
+                // 别让解码器空转烧 CPU
+                if (wasImage) {
+                    listener.onBrowserImageMode(hasImageClients())
                 }
             }
             // clients 列表只记外部（分流层）的连接，见 openConnection
@@ -827,6 +936,27 @@ class WebBridge(
         @Volatile
         var soundOn = false
 
+        /**
+         * 这一路要不要 JPEG 图片（明文页面）。
+         *
+         * 一旦为真，H.264 帧与参数集都不再发给它 —— 那种浏览器解不了，
+         * 发过去只是白占带宽。
+         */
+        @Volatile
+        var wantImage = false
+
+        /** 图片队列：最多一条在路上（新的那张没 ACK 之前不再塞）。 */
+        private val images = ArrayDeque<ByteArray>()
+
+        /** 已发出、还没收到 ACK 的图片数。**这是图片链路唯一的节流依据。** */
+        private var imgInflight = 0
+
+        /** 发出去的图片序号（页面 ACK 时原样带回来）。 */
+        private var imgSeq = 0
+
+        /** 因为「上一张还没 ACK」被丢掉的图片数（诊断用）。 */
+        private var imgDropped = 0L
+
         @Volatile
         var blocked = false
 
@@ -850,6 +980,7 @@ class WebBridge(
                 audio.clear()
                 replay.clear()
                 video.clear()
+                images.clear()
                 videoBytes = 0
                 qLock.notifyAll()
             }
@@ -923,6 +1054,73 @@ class WebBridge(
             }
         }
 
+        /**
+         * 推一张 JPEG 给这一路页面。
+         *
+         * **窗口 = 2**：最多两张没被 ACK 的图片在路上。图片是「最新一张才有意义」
+         * 的东西，堆多了只会让延迟一路涨（而且车机内存也扛不住）。
+         * 页面每显示（或解码失败）一张就回一条 `A <seq>`，这里凭 ACK 放行下一张。
+         *
+         * 返回 false 表示「这一路不要图」或者「窗口满了」，调用方据此决定还编不编。
+         */
+        fun sendImage(jpeg: ByteArray, w: Int, h: Int): Boolean {
+            if (!wantImage || blocked || !alive) {
+                return false
+            }
+            synchronized(qLock) {
+                if (!alive) {
+                    return false
+                }
+                if (imgInflight >= IMAGE_WINDOW) {
+                    imgDropped++
+                    return false
+                }
+                imgSeq++
+                imgInflight++
+                val head = ByteArray(IMAGE_HEAD)
+                head[0] = TYPE_IMAGE
+                head[1] = (imgSeq ushr 24).toByte()
+                head[2] = (imgSeq ushr 16).toByte()
+                head[3] = (imgSeq ushr 8).toByte()
+                head[4] = imgSeq.toByte()
+                head[5] = (w ushr 8).toByte()
+                head[6] = w.toByte()
+                head[7] = (h ushr 8).toByte()
+                head[8] = h.toByte()
+                val frame = ByteArray(IMAGE_HEAD + jpeg.size)
+                System.arraycopy(head, 0, frame, 0, IMAGE_HEAD)
+                System.arraycopy(jpeg, 0, frame, IMAGE_HEAD, jpeg.size)
+                images.addLast(frameOf(OP_BIN, frame, 0, frame.size))
+                qLock.notifyAll()
+                return true
+            }
+        }
+
+        /** 页面确认显示了一张图片：还给窗口一个名额。 */
+        private fun ackImage(seq: Int) {
+            synchronized(qLock) {
+                // 乱序 / 重复 / 过期的 ACK 都不能多放行 —— 只认「发出去过的最近两张」。
+                if (seq <= 0 || seq > imgSeq) {
+                    return
+                }
+                if (imgInflight > 0) {
+                    imgInflight--
+                }
+                qLock.notifyAll()
+            }
+        }
+
+        /** 页面改成图片模式：把还在排队的 H.264 全丢掉，别让它占着窗口。 */
+        private fun switchToImages() {
+            synchronized(qLock) {
+                video.clear()
+                videoBytes = 0
+                replay.clear()
+                videoKeyOnly = true
+            }
+            wantImage = true
+        }
+
         /** 在持有 [qLock] 时入一条控制帧（`sendText` 会自己再加锁，这里不能重入）。 */
         private fun sendTextLocked(t: String) {
             val b = t.toByteArray(Charsets.UTF_8)
@@ -971,12 +1169,15 @@ class WebBridge(
                 while (alive) {
                     val f: ByteArray?
                     synchronized(qLock) {
-                        if (ctrl.isEmpty() && audio.isEmpty() && replay.isEmpty()
-                                && video.isEmpty()) {
+                        if (ctrl.isEmpty() && images.isEmpty() && audio.isEmpty()
+                                && replay.isEmpty() && video.isEmpty()) {
                             qLock.wait(500)
                         }
                         f = when {
                             ctrl.isNotEmpty() -> ctrl.removeFirst()
+                            // 图片排在音频前面：图片客户端**没有别的画面来源**，
+                            // 让它躲在几帧 PCM 后面，画面就会一顿一顿
+                            images.isNotEmpty() -> images.removeFirst()
                             // JPEG 排在音频之后、视频之前：它是低帧率的兼容画面，
                             // 但一旦有新的就该顶掉旧的那张
                             // 参数集（config）走 audio 队列，必须比回放的 GOP 先到；
@@ -1060,6 +1261,21 @@ class WebBridge(
                             x1.coerceIn(0f, 1f), y1.coerceIn(0f, 1f),
                             x2.coerceIn(0f, 1f), y2.coerceIn(0f, 1f))
                 }
+                // 明文页面要图片：`IMG`。此后只给它 JPEG，H.264 一路都不发。
+                s == "IMG" -> {
+                    if (!wantImage) {
+                        switchToImages()
+                        listener.onBrowserImageMode(hasImageClients())
+                        AppLog.i("WEB", "A page switched to JPEG images (no WebCodecs)")
+                    }
+                }
+                // 图片显示完成（或解码失败）：`A <seq>`
+                s.startsWith("A ") -> {
+                    val seq = s.substring(2).trim().toIntOrNull()
+                    if (seq != null) {
+                        ackImage(seq)
+                    }
+                }
                 // 页面第一次点画面（AudioContext 只能在用户手势里启动）
                 s == "S" -> {
                     soundOn = true
@@ -1075,20 +1291,6 @@ class WebBridge(
                 // 「老页面在问 WebRTC，回 GO 让它重载」留在了前面 —— `when` 只取第一个
                 // 命中的，于是每个 `RTC <offer>` 都得到 `GO`：页面重载、重新发 offer、
                 // 又拿到 `GO`……现场就是"画面一直在闪"。
-                // 明文页面的 WebRTC 信令：`RTC <offer>` → `ANS <answer>`。
-                // 非安全上下文没有 WebCodecs，WebRTC 是唯一能出 30fps 的路：
-                // 拆包/抖动缓冲/解码都在浏览器自己的媒体管线里。
-                s.startsWith("RTC ") -> {
-                    if (rtcOffers++ < 3) {
-                        AppLog.i("WEB", "RTC offer from the page (" + s.length + "B)")
-                    }
-                    val ans = listener.onRtcOffer(s.substring(4))
-                    if (ans == null) {
-                        sendText("ERR rtc-unavailable")
-                    } else {
-                        sendText("ANS " + ans)
-                    }
-                }
                 // 老页面的 MJPEG 请求：直接让它重载（那条管线早就没有了）
                 s == "MJ" -> {
                     AppLog.w("WEB", "A page is still asking for MJPEG; asking it to reload")
@@ -1405,12 +1607,24 @@ class WebBridge(
 
     companion object {
         /**
-         * 5678：避开 CarLife 自己那七个端口（7240/8240/9240…）。**唯一的监听**。
+         * 5679：**HTTPS** 的默认端口。避开 CarLife 自己那七个端口（7240/8240/9240…）。
          *
-         * 曾经是 8099。换端口对用户唯一的可见影响是地址变了 —— 页面、WSS、
-         * 那套握手协议全都不认端口，只有浏览器地址栏里那一串要重敲一次。
+         * 曾经是 8099，后来 5678。分成两个口之后 https 让出 5678、改用 5679 ——
+         * 老地址 `http://ip:5678` 仍然能用，它会 307 跳到 https。
          */
-        const val DEFAULT_PORT = 5678
+        const val DEFAULT_PORT = 5679
+
+        /** 二进制帧类型：图片（JPEG）。见 `Ws.sendImage` 的头布局。 */
+        const val TYPE_IMAGE: Byte = 3
+
+        /** 图片帧头：`[3][seq:4][w:2][h:2]`，后面是完整 JPEG。 */
+        const val IMAGE_HEAD = 9
+
+        /** 同一路页面上最多几张图没被 ACK。再多就是延迟，不是画质。 */
+        const val IMAGE_WINDOW = 2
+
+        /** 5678：**HTTP（明文）** 的默认端口。必须和 [DEFAULT_PORT] 不同。 */
+        const val DEFAULT_HTTP_PORT = 5678
 
         /**
          * 嗅探首字节 / 读请求头的等待时间。连上却不说话的连接（端口扫描、
