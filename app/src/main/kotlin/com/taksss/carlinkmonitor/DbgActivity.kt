@@ -320,6 +320,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 地址卡里的「端口」那一行。 */
     private var browserPortRow: Ui.Row? = null
 
+    /** 地址卡里的「HTTP 自动跳转 HTTPS」那一行（Tesla 兼容时要强制关掉）。 */
+    private var httpRedirectRow: Ui.Row? = null
+
     /** 浏览器模式的视频出口（解码器 → OES 纹理 → 硬件编码 → WebRTC）。 */
     private var rtcVideo: RtcVideo? = null
 
@@ -1487,6 +1490,30 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun teslaActive(): Boolean =
         (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
 
+    /**
+     * 现在该不该「明文直服」。
+     *
+     * 两个来源：Tesla 兼容生效（那条链路只能明文 —— 车机浏览器没有「继续前往」），
+     * 或者用户自己关掉了「HTTP 自动跳转 HTTPS」。其余情况明文请求一律 307。
+     */
+    private fun plainWanted(): Boolean =
+        teslaActive() || prefs?.httpRedirect() == false
+
+    /**
+     * 把 [plainWanted] 推到正在跑的服务上。
+     *
+     * **不用重建监听**：`plainServing` 是每条连接进来时读的开关，改完下一跳就生效。
+     */
+    private fun applyPlainServing() {
+        val w = web ?: return
+        val want = plainWanted()
+        if (w.plainServing == want) {
+            return
+        }
+        w.plainServing = want
+        AppLog.i("WEB", "Plain HTTP is now " + (if (want) "served as-is" else "redirected to https"))
+    }
+
     /** 打开 / 关闭 Tesla 兼容（含 VPN 授权那一跳）。 */
     private fun applyTeslaCompat() {
         val on = prefs?.teslaCompat() ?: false
@@ -1773,7 +1800,23 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val running = TeslaVpnService.running
         // 开关与真实状态对齐（授权被撤时系统会让 running 变 false）
         teslaRowSwitch?.let { if (it.isChecked() != on) it.setChecked(on, false) }
-        web?.plainServing = on && running
+        applyPlainServing()
+        // 这一行跟着 Tesla 状态变：Tesla 生效时强制关掉、点不动
+        httpRedirectRow?.let { row ->
+            val forced = on && running
+            val show = (prefs?.httpRedirect() ?: true) && !forced
+            row.toggle?.let { if (it.isChecked() != show) it.setChecked(show, false) }
+            row.view?.alpha = if (forced) 0.45f else 1f
+            val want = if (forced) {
+                "Tesla 兼容只跑明文，此项已自动关闭"
+            } else {
+                "关掉后 http 地址直接以明文打开（画面改走 WebRTC）"
+            }
+            val sub = row.sub
+            if (sub != null && sub.text.toString() != want) {
+                sub.text = want
+            }
+        }
         if (running != teslaWasRunning) {
             teslaWasRunning = running
             // 地址刚生效 / 刚失效：地址卡上的那一条要跟着换（热点那行改写成 6.6.6.6）
@@ -5052,8 +5095,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
             })
             w.start()
-            // 明文直服只在 Tesla 兼容生效时打开（其余情况明文请求一律 307 到 https）
-            w.plainServing = teslaActive()
+            // 明文直服有两个来源：Tesla 兼容（那条链路只能明文）、
+            // 或者用户关掉了「HTTP 自动跳转 HTTPS」。其余情况一律 307 到 https。
+            w.plainServing = plainWanted()
             web = w
         }
         // **tick 必须跟着服务一起回来**：`stopBrowser()` 会 removeCallbacks，
@@ -5386,6 +5430,28 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ) { askBrowserPort() }
         browserPortRow = portRow
         addr.addView(portRow.view)
+        Ui.divider(addr, this)
+        // 明文访问要不要自动跳到 https。
+        //
+        // 开着是常态（用户少打一个 s 也不会撞墙）；关掉是给「车机浏览器进不了 https」
+        // 那种情况留的 —— 这时 `http://` 直接以明文服务，画面自己改走 WebRTC。
+        // Tesla 兼容打开时必须关：那条链路只跑明文（Tesla 没有「继续前往」）。
+        val redRow = Ui.switchRow(
+            this, "HTTP 自动跳转 HTTPS",
+            "关掉后 http 地址直接以明文打开（画面改走 WebRTC）",
+            prefs?.httpRedirect() ?: true
+        ) { _, checked ->
+            if (teslaActive()) {
+                // 不可打开：Tesla 那条链路只跑明文，跳转会让车机一个页面都开不了
+                notifyUser("Tesla 兼容要用明文访问，先关掉它再改这一项")
+                httpRedirectRow?.toggle?.setChecked(false, false)
+            } else {
+                prefs?.setHttpRedirect(checked)
+                applyPlainServing()
+            }
+        }
+        httpRedirectRow = redRow
+        addr.addView(redRow.view)
         val addrLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         addrLp.topMargin = Ui.dp(this, 2f)
         body.addView(addr, addrLp)

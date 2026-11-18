@@ -158,6 +158,23 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("teslaCompat", v).commit()
     }
 
+    /**
+     * 明文 `http://` 请求要不要自动跳到 `https://`。**默认开**。
+     *
+     * 开着的时候，同一个端口上收到明文的 `GET` 会回一条 307 —— 用户少打一个 s
+     * 也不会撞墙。关掉是给「车机浏览器进不了 https」那种情况留的：这时明文请求
+     * 直接以明文服务，页面拿不到 WebCodecs，画面自己改走 WebRTC。
+     *
+     * **Tesla 兼容打开时这一项必须关**（见 [com.taksss.carlinkmonitor.TeslaVpnService]
+     * 那条链路只跑明文），所以界面上它会被强制关掉且点不动 —— 但存的仍然是用户
+     * 的选择，关掉 Tesla 之后自动恢复。
+     */
+    fun httpRedirect(): Boolean = sp.getBoolean("httpRedirect", true)
+
+    fun setHttpRedirect(v: Boolean) {
+        sp.edit().putBoolean("httpRedirect", v).commit()
+    }
+
     /** 用户勾过「以后不再提示」。 */
     fun hideResHint(): Boolean = sp.getBoolean("hideResHint", false)
 

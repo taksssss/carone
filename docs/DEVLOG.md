@@ -19185,3 +19185,79 @@ BrowserPage       <video> 元素 + startRtcSink + ANS/ERR 分支 + `ws://` 协�
 页面进入 WebRTC，日志出现 `RTC offer from the page` 与 `Answer ready (…candidate…)`；
 `P dec=rtc`。若 answer 里候选为 0，日志会写 `no ICE candidate`，那是热点隔离/防火墙，
 不是我们的 bug。
+
+## 第 198 章 「画面一直在闪」= 页面在无限重载
+
+### 198.1 日志里那一行就是答案
+
+现场的日志每隔 350ms 一行，整页都是它：
+
+```
+00:05:52.087 W/WEB: A page is still asking for WebRTC; asking it to reload
+00:05:52.416 W/WEB: A page is still asking for WebRTC; asking it to reload
+...（一直持续）
+```
+
+**「页面在问 WebRTC」被当成「老页面在问已经删掉的功能」回了一句 `GO`。**
+
+0.3.1 把 WebRTC 请回来时，恢复的是新写的那个分支：
+
+```kotlin
+s.startsWith("RTC ") -> {          // ← 真正干活的那份
+    sendText("ANS " + ans)
+}
+```
+
+但 V216 删 WebRTC 时留下的那一份**还在它前面**：
+
+```kotlin
+s.startsWith("RTC ") -> {          // ← 先命中的是它
+    AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
+    sendText("GO")
+}
+```
+
+`when` 只取**第一个**命中的分支，于是每个 `RTC <offer>` 都得到 `GO` —— 页面
+`location.reload()` → 重连 → 又发 offer → 又收 `GO`……一直循环。表现就是画面
+不停重建、闪。
+
+修法就是把前面那份删掉，并在 `check.sh` 里加一道闸门：这条链路**必须恰好一处**
+`s.startsWith("RTC ")`，多一处就拒绝编译。
+
+> 为什么编译期没拦住：`check.sh` 用 `-nowarn`。就算 Kotlin 对重复条件有提醒，
+> 也被吞掉了 —— 而「同一条件写两遍」在 `when` 里是**静默走第一个**，不是错误。
+> 所以这类问题只能靠别的手段守：要么不看 `-nowarn`，要么显式检查。
+
+### 198.2 新选项：HTTP 自动跳转 HTTPS
+
+地址卡里新增一行（端口下面）：
+
+| 状态 | 行为 |
+|---|---|
+| 开（默认） | 同端口收到明文 `GET` → 回 307 跳到 `https://` |
+| 关 | 明文请求直接以明文服务；非安全上下文没有 WebCodecs，页面自己改走 WebRTC |
+
+**Tesla 兼容打开时这一项被强制关掉且点不动**（行透明度 0.45，副标题写「Tesla 兼容
+只跑明文，此项已自动关闭」）：Tesla 那条链路只跑明文，一跳转车机就一个页面都开不了。
+存的仍然是用户自己的选择，关掉 Tesla 之后自动恢复。
+
+实现上只改一个判据：
+
+```kotlin
+private fun plainWanted(): Boolean = teslaActive() || prefs?.httpRedirect() == false
+```
+
+`WebBridge.plainServing` 是每条连接进来时读的开关，所以**不用重建监听** ——
+改完下一跳就生效（重建会让车机上开着的页面全断）。日志会写一行
+`Plain HTTP is now served as-is / redirected to https`。
+
+### 198.3 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **154 classes**，新增「重复条件」闸门（反向验证过：注入第二条 `RTC ` 分支 → 拒绝编译） |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 10 种场景全 0 失败（含 `PLAIN=1`） |
+| `.tmp/avcc_test.js` | 12 / 0 |
+| dex | `A page is still asking for WebRTC` 已为 0；`RTC offer from the page`、`HTTP 自动跳转 HTTPS` 都在；`.so` 在包内 |
+| APK | 7.51 MB（0.3.1 / V231） |

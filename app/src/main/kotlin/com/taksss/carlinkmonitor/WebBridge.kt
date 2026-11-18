@@ -1069,12 +1069,12 @@ class WebBridge(
                 s == "S0" -> {
                     soundOn = false
                 }
-                // **WebRTC 那条路 V215 整条移除了**（页面不再发 `RTC <offer>`）。
-                // 老页面（还没重载的标签页）发过来时，让它重载一次即可。
-                s.startsWith("RTC ") -> {
-                    AppLog.w("WEB", "A page is still asking for WebRTC; asking it to reload")
-                    sendText("GO")
-                }
+                // **不能再有「让页面重载一次」那条分支。**
+                //
+                // 0.3.1 把 WebRTC 请回来时，恢复的是**后面**那个分支，却把 V216 留下的
+                // 「老页面在问 WebRTC，回 GO 让它重载」留在了前面 —— `when` 只取第一个
+                // 命中的，于是每个 `RTC <offer>` 都得到 `GO`：页面重载、重新发 offer、
+                // 又拿到 `GO`……现场就是"画面一直在闪"。
                 // 明文页面的 WebRTC 信令：`RTC <offer>` → `ANS <answer>`。
                 // 非安全上下文没有 WebCodecs，WebRTC 是唯一能出 30fps 的路：
                 // 拆包/抖动缓冲/解码都在浏览器自己的媒体管线里。
