@@ -19261,3 +19261,109 @@ private fun plainWanted(): Boolean = teslaActive() || prefs?.httpRedirect() == f
 | `.tmp/avcc_test.js` | 12 / 0 |
 | dex | `A page is still asking for WebRTC` 已为 0；`RTC offer from the page`、`HTTP 自动跳转 HTTPS` 都在；`.so` 在包内 |
 | APK | 7.51 MB（0.3.1 / V231） |
+
+## 第 199 章 「有声音没图像」：解码器一份字节都没收到
+
+### 199.1 日志里三行就能定位
+
+```
+00:44:53.295 I/DEC: No replayable key frame at hand - waiting for the next IDR (all P-frames dropped)
+00:44:58.353 I/RTC: outbound-rtp fps=null target=0kbps limit=none sent=0KB
+00:45:02.441 I/WEB: Page video: dec=rtc fr=0 fed=0 err=0 ...
+```
+
+- `sent=0KB`：**编码器一帧都没发出去**。
+- `dec=rtc` 但 `fr=0`：页面那条轨是通的（`ontrack` 也触发了），只是没东西可解。
+- 解码器停在「等第一个 IDR」，而日志里 00:45:00.285 明明有 `IDR #33`。
+
+三者一对照，唯一可能的解释是：**那帧 IDR 根本没进解码器**。
+
+### 199.2 根因：转发路径 `return` 得太早
+
+`onAccessUnit()` 在浏览器模式下是这样的：
+
+```kotlin
+if (browserPass()) {
+    ...
+    web?.pushVideo(au, key)
+    return          // ← 到这儿就结束了
+}
+decoder?.feed(au)
+```
+
+0.3.1 恢复 WebRTC 时，只在 `startDecoder()` 里接上了「解到 OES 纹理」那一半，
+**喂帧这一半漏了**。于是解码器被建起来、挂在纹理上、然后一帧都收不到 ——
+编码器自然什么也编不出来。声音走的是另一条路（WS 音频），所以「有声音没图像」。
+
+修法就是在那个 `return` 之前补一段：
+
+```kotlin
+if (decodeOnRtc && rtcVideo?.isRunning() == true) {
+    decoder?.setCodecConfig(sps, pps)
+    decoder?.feed(au)
+}
+```
+
+转发那一份照发 —— https 页面（WebCodecs）和 WebRTC 可以同时在看。
+
+### 199.3 ICE `disconnected` 不该立刻拆会话
+
+现场还有一处：`ICE CONNECTED` 之后一秒就是 `ICE DISCONNECTED`，页面随即把整轮
+协商扔掉、重新发 offer。wheelplay 的 `docs/WEBRTC_RECOVERY.md` 把这个说得很清楚：
+
+> 浏览器 / 原生连接进入 `disconnected` —— 保留会话，等待容忍时间；重新连接后请求关键帧。
+
+所以页面的状态机按它的口径重写：
+
+| 状态 | 以前 | 现在 |
+|---|---|---|
+| `disconnected` | 立刻 `rtcStop()`，整轮协商作废 | **保住会话**，给 10 秒自己回来；回来就清计时 |
+| `failed` / `closed` | 同上 | 拆掉重来一次（上限 2 次） |
+| 连上 10 秒没有第一帧 | 无判据，一直等 | 拆掉重来一次 |
+
+两个实现细节：
+
+- **`rtcStop()` 必须先把 `rtc` 置空再 `pc.close()`**。`close()` 会触发 `closed`
+  状态回调，而那里的判据是 `rtc!==pc` —— 不先置空，我们自己关连接会被当成
+  「对端断开」，绕成死循环（`ice-closed → rtcDrop → rtcStop → ice-closed`）。
+- **首帧只判「从来没出过帧」**。静态画面本来就不产生新帧，用「多久没新帧」判会
+  把静止的导航界面误杀 —— 这一点 wheelplay 也专门写了。
+
+### 199.4 断连时把 Tesla 的 VPN 还回去
+
+那个 VPN 只为了让 `6.6.6.6` 成为本机地址，**投屏断了它就没有意义**，留着还占着
+系统里唯一的 VPN 槽位（状态栏一直挂着钥匙图标，别的 VPN 也用不了）。
+
+三个触发点，都是「真的断开了」：
+
+```
+stopConnect()          用户按「断开」
+quit()                 退出应用
+onRoundEnd() && !linkWanted   对端收尾做完、且我们本来就不想再连
+```
+
+**自动重连那条路不关**（`linkWanted` 仍为真）：那时车机上的页面还开着，关掉 VPN
+等于把它一起断掉。关的时候连开关一起拨回去，下次要用再打一次。
+
+### 199.5 Tesla 那条地址显示 http
+
+车机浏览器进不了 https（证书错误页没有「继续前往」），所以：
+
+- 地址卡里 Tesla 那一条渲染成 `http://6.6.6.6:5678`，说明写「Tesla 兼容的地址
+  （明文，不用点证书）」—— 写成 https 等于给了一个打不开的地址。
+- Tesla 卡片的三步说明也跟着改，第 ③ 步不再是「点高级 → 继续前往」。
+- `LanAddresses.Entry` 新增 `plain` 字段（默认 false）；Kotlin 的默认参数不会给
+  Java 生成重载，所以另加了一个四参构造给 `SelfTest` 用。
+
+### 199.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 56 kt → **154 classes** |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 10 种场景全 0 失败；`PLAIN=1` 新增三条：断开不拆会话 / 不立刻重新协商 / 恢复后仍在 WebRTC（13 → 16 项） |
+| APK | 7.51 MB（0.3.1 / V232） |
+
+真机待验：Tesla 兼容 → 车机 `http://6.6.6.6:5678` → 日志应有
+`First key frame handed to the decoder`、`outbound-rtp ... sent=NNKB`，齿轮里
+`dec=rtc fr>0`；短暂断一下 Wi-Fi 再回来，画面应自己恢复而不是重新协商。

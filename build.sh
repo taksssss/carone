@@ -61,8 +61,8 @@ VMINOR=3
 # 0.3.1（2026-11-18 起，用户指定「小修版本」）：**VBASE 停在 228，只涨 VCODE**。
 # VNAME = VMINOR.(VCODE - VBASE)，差 1 就是 0.3.1；之后每次出包两者一起 +1，
 # 差值不变，名字就一直是 0.3.1。
-VBASE=230
-VCODE=231
+VBASE=231
+VCODE=232
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 

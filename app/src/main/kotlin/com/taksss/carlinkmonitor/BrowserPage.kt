@@ -738,13 +738,53 @@ function noCodec(why){
 // ---------------------------------------------------------------- WebRTC（明文页面）
 // 为什么明文要它：非安全上下文里没有 VideoDecoder，MSE 那条 V216 删了，
 // JPEG 那条 V222 也删了 —— WebRTC 是这类浏览器唯一能出 30fps 的路。
-var rtc=null, rtcTries=0;
+//
+// ## 恢复策略照 wheelplay 的 docs/WEBRTC_RECOVERY.md
+//
+// 那份文档的核心结论只有一句：**`disconnected` 不等于断开**。局域网里丢几个包、
+// 浏览器切一下前后台，ICE 都会进这个状态，而它多半会自己回来。以前我们一看到
+// `disconnected` 就 `rtcStop()`，于是轻微抖一下就把整轮协商扔掉 —— 现场就是
+// 「画面刚出来就断」，日志里 `ICE CONNECTED` 和 `ICE DISCONNECTED` 交替出现。
+//
+//   · `disconnected`  → 保住会话，给 10 秒自己回来；回来就清计时，画面接着走
+//   · `failed`/`closed` → 真没了，拆掉重来（有次数上限）
+//   · 连上 10 秒还没出第一帧 → 同样拆掉重来
+var rtc=null, rtcTries=0, rtcGrace=null, rtcAt=0, rtcFr=0;
+var RTC_GRACE_MS=10000, RTC_FIRST_FRAME_MS=10000;
 
 function rtcStop(){
-  if(!rtc) return;
-  try{ rtc.close(); }catch(e){}
+  if(rtcGrace){ clearTimeout(rtcGrace); rtcGrace=null; }
+  var pc=rtc;
+  if(!pc) return;
+  // **先把 rtc 置空再 close**：close 会触发 `closed` 状态回调，而那里的判据是
+  // `rtc!==pc` —— 不先置空，我们自己关连接会被当成「对端断开」，绕成死循环。
   rtc=null;
+  rtcAt=0; rtcFr=0;
+  try{ pc.close(); }catch(e){}
   try{ if(vv) vv.srcObject=null; }catch(e){}
+}
+
+/**
+ * 这一轮 WebRTC 结束了：拆掉，能重来就重来一次。
+ *
+ * 上限 2 次：每次重来都是一整套协商（offer/answer/ICE），无限重试只会把
+ * 车机主线程和手机编码器一起拖住。
+ */
+function rtcDrop(reason){
+  warn(reason);
+  var had=sink && sink.kind==='rtc';
+  rtcStop();
+  sink=null;
+  if(cv) cv.style.display='none';
+  if(vv) vv.style.display='none';
+  cfgPaint();
+  if(rtcTries>=2){
+    sinkDead=1;
+    tipShow('WebRTC 没能连上（车机和手机要在同一个热点下）。\n请刷新本页重试。');
+    return;
+  }
+  tipShow(had?'画面正在重连…':'正在连接画面…');
+  later(function(){ if(!sink && !sinkDead) startSink(); }, 600);
 }
 
 function startRtcSink(){
@@ -763,19 +803,36 @@ function startRtcSink(){
       if(st && vv.srcObject!==st) vv.srcObject=st;
       vv.style.display='block'; cv.style.display='none';
       vv.play().catch(function(){});
+      // 画面帧数：`requestVideoFrameCallback` 是唯一能证明「真的出画了」的信号，
+      // 拿不到就退化成「有轨道就算」，至少不会卡在「永远等第一帧」。
+      if(vv.requestVideoFrameCallback){
+        var step=function(){ rtcFr++; if(rtc===pc) vv.requestVideoFrameCallback(step); };
+        vv.requestVideoFrameCallback(step);
+      }
     }catch(e){}
     markShown();
   };
   pc.oniceconnectionstatechange=function(){
     if(rtc!==pc) return;
     var st=pc.iceConnectionState;
-    if(st==='failed'||st==='disconnected'||st==='closed'){
-      warn('rtc-'+st);
-      rtcStop();
-      if(sink && sink.kind==='rtc') sink=null;
-      // 没有别的解码路了：说清楚，别黑着屏让人猜
-      tipShow('WebRTC 连不上（同一个 WiFi 下才能直连）。\n'
-          + '如果一直这样，改用手机热点再看。');
+    if(st==='connected'||st==='completed'){
+      if(rtcGrace){ clearTimeout(rtcGrace); rtcGrace=null; }
+      if(!rtcAt) rtcAt=now();
+      return;
+    }
+    if(st==='disconnected'){
+      // 短暂丢包很常见：**先保会话**，别把这一轮直接扔掉（wheelplay 的默认 10 秒）
+      if(rtcGrace) return;
+      warn('rtc-disconnected');
+      tipShow('画面暂时断开，正在等它自己恢复…');
+      rtcGrace=later(function(){
+        rtcGrace=null;
+        rtcDrop('ice-disconnected');
+      }, RTC_GRACE_MS);
+      return;
+    }
+    if(st==='failed'||st==='closed'){
+      rtcDrop('ice-'+st);
     }
   };
   pc.createOffer().then(function(off){ return pc.setLocalDescription(off); })
@@ -793,8 +850,7 @@ function startRtcSink(){
       if(sdp) send('RTC '+sdp);
     })
     .catch(function(e){
-      warn('rtc-offer');
-      rtcStop();
+      rtcDrop('rtc-offer');
     });
   sink={kind:'rtc', dec:null, fr:0, fed:0, err:0, needKey:0,
         push:function(){}, stop:function(){ rtcStop(); }, lastFed:0, lastOut:0};
@@ -1101,6 +1157,16 @@ function tick(){
       if(cfgFps) cfgFps.textContent=fpsVal>0?(fpsVal+' fps'):'—';
     }
   }else{ lastFpsFr=-1; }
+
+  // WebRTC：连上却一直没有画面帧 —— 10 秒还等不到就拆了重来一次。
+  // **只判「从来没出过帧」**：静态画面本来就不产生新帧，用「多久没新帧」判会误杀。
+  if(sink && sink.kind==='rtc' && rtc){
+    sink.fr=rtcFr;
+    if(rtcAt && rtcFr===0 && t-rtcAt>RTC_FIRST_FRAME_MS && !sink.dead){
+      sink.dead=1;
+      rtcDrop('no-first-frame');
+    }
+  }
 
   if(sink){
     var d=sink;

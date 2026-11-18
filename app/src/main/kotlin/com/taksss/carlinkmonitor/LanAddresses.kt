@@ -60,8 +60,24 @@ object LanAddresses {
         val iface: String,
         val address: String,
         val kind: Kind,
-        val active: Boolean
+        val active: Boolean,
+        /**
+         * 这条地址是不是只能走明文（Tesla 兼容的那一条）。
+         *
+         * 车机浏览器进不了 https（证书错误页没有「继续前往」），所以那条地址
+         * 必须以 `http://` 显示 —— 写成 https 只会让人打开一个打不开的页面。
+         */
+        val plain: Boolean = false
     ) {
+        /**
+         * 四参构造，给 Java 用（`SelfTest` 里就是四参）。
+         *
+         * Kotlin 的默认参数不会生成重载，Java 那边看不到 `plain` 的默认值 ——
+         * 加一个显式的转发构造，比让测试到处写 `false` 清楚。
+         */
+        constructor(iface: String, address: String, kind: Kind, active: Boolean) :
+            this(iface, address, kind, active, false)
+
         /** 展示用来源：`Wi-Fi · wlan0`。 */
         val source: String get() = kind.label + " · " + iface
     }

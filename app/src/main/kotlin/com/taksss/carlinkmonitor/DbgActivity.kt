@@ -1514,6 +1514,33 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         AppLog.i("WEB", "Plain HTTP is now " + (if (want) "served as-is" else "redirected to https"))
     }
 
+    /**
+     * 断开投屏时把 Tesla 兼容关掉。
+     *
+     * 为什么必须关：那个 VPN 只是为了把 `6.6.6.6` 变成本机地址，**投屏断了它就没有
+     * 意义了**，留着还占着系统里唯一的 VPN 槽位（状态栏一直挂着一个钥匙图标，别的
+     * VPN 也用不了）。用户下次要连，再打一次开关即可。
+     *
+     * **只在「真的断开了」时调**：自动重连（[onRoundEnd] 里 linkWanted 仍为真）不能关，
+     * 那会把车机上正开着的页面一起断掉。
+     */
+    private fun stopTeslaCompatOnDisconnect(reason: String) {
+        val on = prefs?.teslaCompat() ?: false
+        val running = TeslaVpnService.running
+        if (!on && !running) {
+            return
+        }
+        AppLog.i("WEB", "Tesla compat turned off (" + reason + ")")
+        if (on) {
+            prefs?.setTeslaCompat(false)
+        }
+        TeslaVpnService.stop(this)
+        refreshTeslaRow()
+        // 地址卡上那一条要变回局域网地址
+        browserAddrKey = ""
+        refreshBrowserAddresses()
+    }
+
     /** 打开 / 关闭 Tesla 兼容（含 VPN 授权那一跳）。 */
     private fun applyTeslaCompat() {
         val on = prefs?.teslaCompat() ?: false
@@ -1830,13 +1857,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         teslaAddrRow?.value?.text = addr
         browserPortRow?.value?.text = "" + port
         val t = teslaSubText ?: return
-        val url = "https://" + addr + ":" + port
+        // Tesla 只认明文（证书错误页没有「继续前往」），所以这里给的一定是 http
+        val url = "http://" + addr + ":" + port
         val text = when {
             !on -> "只认固定地址的车机浏览器（Tesla）用它。打开后 " + addr +
                 " 就是这台手机，上面的地址照旧可用。"
             running -> "① 打开手机热点，让车机连上这个热点\n" +
                 "② 车机浏览器打开 " + url + "\n" +
-                "③ 首次会提示自签证书：点「高级 → 继续前往」即可"
+                "③ 这条是明文 http，不会弹证书提示；画面走 WebRTC，触摸和声音都正常"
             else -> "正在配置 " + addr +
                 "…没反应就检查系统里的 VPN 授权（部分系统会在锁屏后收回）"
         }
@@ -1928,6 +1956,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     }
                 }
                 web?.pushVideo(au, key)
+                // **明文页面要 WebRTC 时，这一份还得再喂给本机解码器。**
+                //
+                // 转发那一份是给 https 页面（WebCodecs）的；WebRTC 那条链路是
+                // 「本机解码 → OES 纹理 → 硬件编码 → SRTP」，没有这一步就没有画面。
+                // 0.3.1 恢复 WebRTC 时只接上了 startDecoder 那一半，这里漏了 ——
+                // 现场表现是「有声音、没有图像」，日志里 `outbound-rtp sent=0KB`，
+                // 解码器停在 `waiting for the first AU`。
+                if (decodeOnRtc && rtcVideo?.isRunning() == true) {
+                    try {
+                        decoder?.setCodecConfig(sps, pps)
+                        decoder?.feed(au)
+                    } catch (t: Throwable) {
+                        AppLog.e(TAG, "Feeding the local decoder for WebRTC failed", t)
+                    }
+                }
                 return
             }
             if (useM3) {
@@ -2474,6 +2517,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 autoRelearnLeft = 1
             }
             resetStream()
+            if (!linkWanted) {
+                // 用户已经按过「断开」（这一轮只是对端把收尾做完）：VPN 一起还回去
+                stopTeslaCompatOnDisconnect("session ended, not reconnecting")
+            }
             hint("会话结束（$why）—— 正在自动重连，不用管它")
             pushKeepAlive("自动重连中", why, busy = true)
             // 和 onState 同一个理：会话死活变了，返回手势的归宿（画中画 vs 回桌面）
@@ -4518,6 +4565,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 videoW = 0
                 videoH = 0
                 videoKnown = false
+                // 投屏断开 = Tesla 那个 VPN 没用了：关掉，别一直占着 VPN 槽位
+                stopTeslaCompatOnDisconnect("cast stopped")
                 if (page == PAGE_CAST) {
                     showPage(PAGE_HOME)
                 } else {
@@ -4733,7 +4782,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.textSize = 14f
         v.typeface = Typeface.MONOSPACE
         v.setPadding(pad, Ui.dp(this, 12f), pad, Ui.dp(this, 2f))
-        v.text = "https://" + e.address + ":" + browserPort()
+        // Tesla 兼容那条只能是明文：车机浏览器进不了 https（没有「继续前往」），
+        // 显示 https 等于给了一个打不开的地址。
+        v.text = (if (e.plain) "http://" else "https://") + e.address + ":" + browserPort()
         return v
     }
 
@@ -4749,7 +4800,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.setTextColor(Ui.ON_SURFACE_VARIANT)
         v.textSize = 12f
         v.setPadding(pad, 0, pad, Ui.dp(this, 12f))
-        v.text = browserReach(e.kind) + "（" + e.iface + "）"
+        // Tesla 那条要说明白「为什么是 http」：它不是我们偷懒，是车机进不了 https
+        v.text = if (e.plain) {
+            "Tesla 兼容的地址（明文，不用点证书）"
+        } else {
+            browserReach(e.kind) + "（" + e.iface + "）"
+        }
         return v
     }
 
@@ -4772,7 +4828,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         val teslaOn = (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
         val teslaEntry = LanAddresses.Entry(
             "热点", prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS,
-            LanAddresses.Kind.HOTSPOT, true
+            LanAddresses.Kind.HOTSPOT, true, plain = true
         )
         val shown = when {
             !teslaOn -> base
@@ -4781,7 +4837,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         val list = browserAddrList
         if (list != null) {
-            val key = shown.joinToString(" ") { it.address } + "#" + all.size +
+            val key = shown.joinToString(" ") { it.address + (if (it.plain) "p" else "") } + "#" + all.size +
                     (if (browserUrlExpanded) "+" else "")
             if (key != browserAddrKey) {
                 browserAddrKey = key
@@ -5511,8 +5567,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         helpText.setPadding(padH, Ui.dp(this, 14f), padH, Ui.dp(this, 14f))
         helpText.text = "本机不显示画面：触摸、滚轮、双指都在浏览器里操作。\n"
             .plus("声音由浏览器播放，本机保持静音。\n")
-            .plus("页面用 WebCodecs 解码，浏览器版本要够新（Chrome / Edge 94 以上）；"
-                    + "太老的浏览器会提示「放不了画面」。")
+            .plus("https 地址用 WebCodecs 解码，浏览器版本要够新（Chrome / Edge 94 以上）。\n")
+            .plus("Tesla 兼容那条是明文 http：车机浏览器进不了 https，画面改走 WebRTC，"
+                    + "触摸、滚轮、双指和声音都不受影响。")
         help.addView(helpText)
         val helpLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         helpLp.topMargin = Ui.dp(this, 2f)
@@ -7004,8 +7061,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         quitting = true
         linkWanted = false
-        // 退出 = 链路要断、保活通知也要撤
+        // 退出 = 链路要断、保活通知也要撤；Tesla 那个 VPN 也一起还回去
         KeepAliveService.stop(this)
+        stopTeslaCompatOnDisconnect("app quit")
         val upSent = releaseGesture()
         hint("正在断开 CarLife…")
         val t = Thread({
