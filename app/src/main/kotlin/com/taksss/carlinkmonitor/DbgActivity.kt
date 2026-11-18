@@ -5502,19 +5502,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 两个端口分开：https 一个、明文一个。
         // 同一个口上既认 TLS 又认明文只能靠「读首字节再分流」，而那条路要自己包 TLS
         // （试过 SSLEngine，真机必挂）；分成两个口之后 https 完全交给平台。
-        val portRow = Ui.row(
-            this, "HTTPS 端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT),
-            true, false
-        ) { askBrowserPort(https = true) }
-        browserPortRow = portRow
-        addr.addView(portRow.view)
-        Ui.divider(addr, this)
+        // **HTTP 在前、HTTPS 在后**：用户先看的是「明文那个口」（5678），
+        // 车机浏览器/Tesla 用的都是它；https 是「更好但要求证书」的那条。
         val plainPortRow = Ui.row(
             this, "HTTP 端口", null,
             "" + (prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT), true, false
         ) { askBrowserPort(https = false) }
         browserHttpPortRow = plainPortRow
         addr.addView(plainPortRow.view)
+        Ui.divider(addr, this)
+        val portRow = Ui.row(
+            this, "HTTPS 端口", null, "" + (prefs?.browserPort() ?: WebBridge.DEFAULT_PORT),
+            true, false
+        ) { askBrowserPort(https = true) }
+        browserPortRow = portRow
+        addr.addView(portRow.view)
         Ui.divider(addr, this)
         // 明文访问要不要自动跳到 https。
         //

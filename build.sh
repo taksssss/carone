@@ -61,8 +61,8 @@ VMINOR=3
 # 0.3.1（2026-11-18 起，用户指定「小修版本」）：**VBASE 停在 228，只涨 VCODE**。
 # VNAME = VMINOR.(VCODE - VBASE)，差 1 就是 0.3.1；之后每次出包两者一起 +1，
 # 差值不变，名字就一直是 0.3.1。
-VBASE=233
-VCODE=235
+VBASE=234
+VCODE=237
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -235,9 +235,18 @@ if [ ! -f "$KS" ]; then
     -dname "CN=CarLifeDbg, OU=dev, O=ocar, L=NA, ST=NA, C=CN" >/dev/null 2>&1
 fi
 
-# **没有原生库了。** WebRTC 那条链路（libjingle_peerconnection_so.so，12MB）在
-# 0.3.2 整条移除：明文页面现在用 JPEG 图片流（页面用 <img> 解，任何浏览器都行），
-# https 那条仍然是 WebCodecs 直传。两条都不需要 .so，APK 从 7.5MB 回到 1.5MB。
+# 原生库：WebRTC 直通轨道（libwheelplay-rtc.so，由 ./build-rtc.sh 编译）。
+# aapt2 link 只处理 res/manifest，**不认 lib/**，得自己把 .so 塞进 zip。
+# 用 jar 而不是 zip：Windows 上 git-bash 未必带 zip，JDK 一定有。
+# 路径必须是 lib/<abi>/xxx.so，打包器只认这个位置。
+if [ -d "$ROOT/libs/jni/lib" ]; then
+  echo "    + 原生库"
+  "$JDK_WIN/bin/jar.exe" uf "$ROOT_WIN/build/unsigned.apk" -C "$ROOT_WIN/libs/jni" lib || {
+    echo "    !! 塞 .so 失败：浏览器画面那条 WebRTC 轨道会起不来" >&2
+  }
+else
+  echo "    !! libs/jni/lib 不存在：先跑 ./build-rtc.sh，否则没有 WebRTC 轨道" >&2
+fi
 
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" sign \

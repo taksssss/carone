@@ -54,9 +54,9 @@ object BrowserPage {
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
   #wrap{position:absolute;left:0;top:0;width:100%;height:100%;
         touch-action:none;-ms-touch-action:none;-webkit-user-select:none;user-select:none}
-  /* 画面有两套：WebCodecs 画在 canvas 上，图片模式是两层 <img> 轮换。
+  /* 画面有三套：WebRTC 用 <video>、WebCodecs 画在 canvas 上、图片模式两层 <img> 轮换。
      图片那两层都要在，才能「下一张解码好再换上去」而不闪一下白底。 */
-  #cv,#iv0,#iv1{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+  #vv,#cv,#iv0,#iv1{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
           background:#000;display:none;-webkit-user-drag:none}
   #tip{position:absolute;left:0;right:0;top:46%;text-align:center;color:#8a8a8a;
        font:14px sans-serif;pointer-events:none;white-space:pre-line;padding:0 18px}
@@ -107,6 +107,7 @@ object BrowserPage {
 </style></head>
 <body>
 <div id="wrap">
+  <video id="vv" playsinline webkit-playsinline muted autoplay></video>
   <canvas id="cv"></canvas>
   <img id="iv0" alt=""><img id="iv1" alt="">
   <div id="tip">正在连接…</div>
@@ -128,6 +129,7 @@ object BrowserPage {
 'use strict';
 
 var wrap=document.getElementById('wrap'),
+    vv=document.getElementById('vv'),
     ivs=[document.getElementById('iv0'),document.getElementById('iv1')],
     cv=document.getElementById('cv'),
     tip=document.getElementById('tip'),
@@ -247,6 +249,21 @@ function onText(s){
   if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
   if(s==='BUSY'){ tipShow('已经有一个页面在放画面了\n请关掉其它标签页再试'); return; }
   if(s==='ARESET'){ dropAudio(); return; }
+  if(has(s,'RTO ')){ onRtcOffer(s.substring(4)); return; }
+  if(s==='RTN'){
+    // 车机说参数集还没到：过一会儿再要
+    later(function(){ if(sink && sink.kind==='rtc' && rtc===null) send('RTS'); },800);
+    return;
+  }
+  if(s==='RTX'){
+    // **车机先拆的**：它已经不要这条轨道了，回 RTF 只会让它再拆一次。
+    // 同时把重试次数用光 —— 车机说没了就是没了，别再要一遍。
+    if(sink && sink.kind==='rtc'){
+      rtcTries=2;
+      rtcFail('rtc-server-stop', false);
+    }
+    return;
+  }
   if(has(s,'ERR ')){
     // 服务端明确说这条路走不通（图片模式的建立失败）
     warn('server-err');
@@ -696,9 +713,11 @@ var cctx=null, cw=0, chh=0;
 
 function startSink(){
   if(!vcfg || sink || sinkDead) return;
-  // 明文页面（http）：非安全上下文里没有 WebCodecs，改要 **JPEG 图片** ——
-  // 手机那边解码 + 压图，这边用浏览器自己的图片解码器显示（<img src=blob:>）。
-  // 这条路不挑浏览器、不挑证书，丢一张就是丢一张，不会花屏。
+  // **所有链路都先试 WebRTC**（http / https 都一样）。
+  // 手机那边把对端的 H.264 原样打成 RTP 发过来，不重编码 —— 帧率就是源的帧率，
+  // 拆包、抖动缓冲、解码全在浏览器自己的媒体管线里。
+  if(startRtcSink()) return;
+  // 明文页面（http）：没有 WebCodecs，退到 **JPEG 图片**（手机解码 + 压图）。
   if(!window.VideoDecoder && startImageSink()) return;
   // **只有 WebCodecs**。Chromium 只在安全上下文里给 `VideoDecoder`，所以入口必须是
   // https（http 会被服务端 307 过来）。MSE 那条 V216 删了、JPEG 那条 V222 也删了 ——
@@ -725,6 +744,100 @@ function noCodec(why){
       + '请用较新的 Chrome / Edge / 车机自带浏览器打开本页。');
   cfgPaint();
 }
+
+// ---------------------------------------------------------------- WebRTC
+// 手机那边用 libdatachannel 把对端的 H.264 **原样**打成 RTP（不重编码），
+// 浏览器这边只是收一条 recvonly 的轨 —— 解码、抖动缓冲、丢包重传全在浏览器里。
+//
+// 信令是**服务端发 offer、页面回 answer**：
+//
+//   页面 `RTS` → 服务端 `RTO <offer>` → 页面 `RTA <answer>` → 页面首帧后 `RTR`
+//
+// 服务端说这条路不通时发 `RTX`（它已经拆了轨道），页面收到就降级到图片/WebCodecs。
+var rtc=null, rtcTries=0, rtcReady=0;
+
+function rtcClose(){
+  var pc=rtc;
+  rtc=null; rtcReady=0;
+  if(pc){
+    try{ pc.ontrack=null; pc.onconnectionstatechange=null; pc.close(); }catch(e){}
+  }
+  if(vv){ try{ vv.srcObject=null; }catch(e){} }
+}
+
+/**
+ * 这一轮 WebRTC 起不来：告诉车机（让它拆轨道），然后降级。
+ *
+ * `notify` 为 false 表示**是车机先说的**（`RTX`）—— 那边已经拆了，不用再回话。
+ */
+function rtcFail(why, notify){
+  warn(why);
+  rtcClose();
+  if(sink && sink.kind==='rtc'){
+    sink=null;
+  }
+  if(notify) send('RTF');
+  if(cv) cv.style.display='none';
+  if(vv) vv.style.display='none';
+  cfgPaint();
+  // 立刻换下一条路：https → WebCodecs，http → JPEG 图片。
+  // **同步调用**而不是 setTimeout：这里已经不在 startSink 的调用栈里（要么来自
+  // onText，要么来自定时器），同步换路对测试和真机都更可预测。
+  if(!sink) startSink();
+}
+
+function startRtcSink(){
+  if(rtc || rtcTries>=2) return false;
+  if(!window.RTCPeerConnection) return false;
+  rtcTries++;
+  // 先问车机要一条：offer 由它那边生成（它才知道编码参数）
+  send('RTS');
+  sink={kind:'rtc', dec:null, fr:0, fed:0, err:0, needKey:0,
+        push:function(){}, stop:function(){ rtcClose(); }, lastFed:0, lastOut:0};
+  tipShow('等待画面…（WebRTC）');
+  cfgPaint();
+  // 车机没回 offer（参数集还没到、或者 native 起不来）：10 秒后降级
+  later(function(){
+    if(rtc===null && sink && sink.kind==='rtc') rtcFail('rtc-no-offer', true);
+  },10000);
+  return true;
+}
+
+/** 收到服务端的 offer：建 peer、回 answer。 */
+function onRtcOffer(sdp){
+  if(!sink || sink.kind!=='rtc') return;
+  rtcClose();
+  var pc;
+  try{ pc=new RTCPeerConnection({iceServers:[]}); }catch(e){ rtcFail('rtc-create', true); return; }
+  rtc=pc;
+  pc.ontrack=function(ev){
+    if(rtc!==pc) return;
+    try{
+      var st=(ev.streams && ev.streams[0]);
+      if(st) vv.srcObject=st; else vv.srcObject=new MediaStream([ev.track]);
+      vv.style.display='block';
+      if(cv) cv.style.display='none';
+      for(var i=0;i<ivs.length;i++) if(ivs[i]) ivs[i].style.display='none';
+      var p=vv.play();
+      if(p && p.catch) p.catch(function(){});
+      markShown();
+      // 首帧出来才算这条通了：车机靠它判断「要不要继续发」
+      if(!rtcReady){ rtcReady=1; send('RTR'); }
+    }catch(e){ rtcFail('rtc-attach', true); }
+  };
+  pc.onconnectionstatechange=function(){
+    if(rtc!==pc) return;
+    var st=pc.connectionState;
+    if(st==='failed'){ rtcFail('rtc-failed', true); }
+  };
+  pc.setRemoteDescription({type:'offer', sdp:sdp})
+    .then(function(){ return pc.createAnswer(); })
+    .then(function(ans){ return pc.setLocalDescription(ans); })
+    .then(function(){ send('RTA '+(pc.localDescription?sdpOf(pc.localDescription):'')); })
+    .catch(function(){ rtcFail('rtc-answer', true); });
+}
+
+function sdpOf(d){ return d && d.sdp ? d.sdp : ''; }
 
 // ---------------------------------------------------------------- 图片模式（明文页面）
 // 非安全上下文里没有 VideoDecoder，MSE 删了（V216）、WebRTC 也删了（0.3.2）——
@@ -807,7 +920,9 @@ function stopSink(){
   // 参数集变了 / 换连接时会重来一次：上一轮「建不起来」的结论不再算数
   sinkDead=0;
   if(s){ try{ s.stop(); }catch(e){} }
+  rtcClose();
   if(cv) cv.style.display='none';
+  if(vv) vv.style.display='none';
   for(var i=0;i<ivs.length;i++){
     if(ivs[i]){
       ivs[i].style.display='none';
@@ -1346,7 +1461,8 @@ document.addEventListener('click',function(e){
 function cfgPaint(){
   if(cfgCodec){
     cfgCodec.textContent = !sink ? (sinkDead ? '这个浏览器不支持' : '等待参数集')
-        : (sink.kind === 'img' ? 'JPEG · 图片模式' : 'H.264 · WebCodecs');
+        : (sink.kind === 'img' ? 'JPEG · 图片模式'
+           : (sink.kind === 'rtc' ? 'H.264 · WebRTC' : 'H.264 · WebCodecs'));
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';

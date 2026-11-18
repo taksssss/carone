@@ -120,7 +120,13 @@
 -dontwarn kotlin.annotations.jvm.**
 -dontwarn androidx.media3.**
 
-# ------------------------------------------------------------ ⑤ WebRTC —— 已移除
+# ------------------------------------------------------------ ⑤ WebRTC 直通轨道
+# JNI 按「包名 + 类名 + 方法名」找符号（`Java_com_taksss_carlinkmonitor_RtcNative_*`），
+# 类被改名之后 native 侧就找不到它了 —— 症状是 `UnsatisfiedLinkError`，一开画面就崩。
+-keep class com.taksss.carlinkmonitor.RtcNative { *; }
+-keepclasseswithmembernames class com.taksss.carlinkmonitor.RtcNative { native <methods>; }
+
+# ------------------------------------------------------------ ⑥ WebRTC —— 旧实现已移除
 # 0.3.2 把明文链路改成了 JPEG 图片流，WebRTC 整条删除（连同 12MB 的 .so）。
 # 类都不在输入里了，keep 会变成「匹配不到任何东西」的噪音，一并删掉。
 #

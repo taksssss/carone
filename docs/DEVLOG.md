@@ -19485,3 +19485,95 @@ release 的 Surface 上写，线程没人管，会一路抛 `IllegalStateExcepti
 
 > 这一块的做法参考了 wheelplay（GPLv3）的 `OffscreenVideoOutput`，本项目后续也以
 > GPLv3 开源，许可兼容；实现是按我们的接口重写的，没有引入它的其它模块。
+
+## 第 201 章 0.3.3：画面改用 WebRTC 直通（H.264 不重编码）
+
+### 201.1 JPEG 那条路为什么不行
+
+上一版明文页面发的是「手机解出来、压成 JPEG、页面用 `<img>` 显示」。能出画，
+但两个问题绕不过去：
+
+- **花屏**：JPEG 本身不会花，花的是「我们抓帧的那条链」——GL 读回 + 压缩这条
+  流水线一旦有一帧半截（`glReadPixels` 与 `updateTexImage` 抢同一块纹理），
+  画面上就是一片错位。
+- **帧率与带宽**：1920×1200 每帧 150~250KB，15fps 就是 2~3MB/s，而且每一帧都是
+  完整的重新编码。
+
+wheelplay 的 http 之所以顺，是因为它**根本没有解码再编码**：对端的 H.264 被原样
+打成 RTP 发出去，浏览器用自己的媒体管线解 —— 帧率等于源的帧率。
+
+### 201.2 新增原生库：libwheelplay-rtc.so
+
+libwebrtc 的 Java 层不暴露「把 Annex-B 直接送进 RTP」的入口，所以这条路用
+libdatachannel + mbedTLS + libSRTP 自己做：
+
+```
+native/rtc/             ← 来自 wheelplay（GPLv3），JNI 包名改成 com.taksss.carlinkmonitor
+build-rtc.sh            ← cmake + NDK 27 编译，产物进 libs/jni/lib/arm64-v8a/
+build.sh                ← jar uf unsigned.apk -C libs/jni lib（aapt2 不认 lib/）
+proguard                ← keep RtcNative（JNI 按包名+类名找符号，改名就 UnsatisfiedLinkError）
+```
+
+第一次编译要拉 mbedtls 与 libdatachannel 的源码（约 5 分钟），之后是增量。
+剥符号后 4.0MB，打进 APK 后整包 1.46MB → **2.93MB**。
+
+### 201.3 信令：服务端发 offer、页面回 answer
+
+```
+页面  RTS                       → 我这条画面想走 WebRTC
+服务端 RTO <offer>              → （native 生成，profile-level-id 从 SPS 的 1~3 字节来）
+页面  RTA <answer>              → 设置远端、回 answer
+页面  RTR                       → 首帧真的出来了
+服务端 RTX                      → 这条没了（页面降级到图片 / WebCodecs）
+页面  RTF                       → 我这端不行（首帧超时、建不起来），请拆轨道
+```
+
+**参数集没到就不要建轨道**：`profile-level-id` 与 SPS/PPS 都从 SPS 来，缺了 native
+起不来 —— 这时回 `RTN`，页面 800ms 后再要一次。
+
+### 201.4 帧的投喂与「从关键帧起步」
+
+`pushVideo()` 里同一份 AU 现在有两个去处：
+
+```
+web.pushVideo(au, key)  → https 页面（WebCodecs 直传）
+rtcStream.frame(au,key) → WebRTC 直通（原样，不重编码）
+```
+
+`RtcStream` 的队列纪律和其它链路一致：**要么完整送出，要么整段丢掉等 IDR**。
+
+- 刚 `connected` 时闸门是关的（`keyOnly = true`）—— 浏览器收到 P 帧也解不出来，
+  白白占带宽；等第一个 IDR 再开。
+- 队列 6 帧 / 2MiB 上限，超了清空并关闸门；native `send()` 返回 false（拥塞）同样处理。
+- 走 WebRTC 的页面**不再收 H.264**（`wantRtc`），省一份带宽。
+
+### 201.5 三层降级
+
+页面现在按这个顺序选画面通路：
+
+```
+WebRTC  →  WebCodecs（https，有 VideoDecoder 时）  →  JPEG 图片（http）
+```
+
+- WebRTC 起不来（没有 `RTCPeerConnection` / 首帧 10 秒没到 / 车机拆了轨道）→ `rtcFail()`
+  → 立刻换下一条。
+- `RTX` 是**车机先说的**：这时把 `rtcTries` 用光，不再回头重试（否则会和车机来回要）。
+
+### 201.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 57 kt → **156 classes** |
+| `build-test.sh` | **505 / 0** |
+| 页面桩 | 11 场景全 0 失败；新增 `RTC=1`：断言发出 `RTS`、`dec=rtc`、收到 `RTO` 后回 `RTA`、收到 `RTX` 不再重试 |
+| 原生库 | `libwheelplay-rtc.so` 4.03MB（strip 后），JNI 符号 `Java_com_taksss_carlinkmonitor_RtcNative_*` |
+| APK | **2.93MB**（0.3.3 / V237） |
+
+真机待验（这是本轮唯一没验过的部分，重点看日志）：
+
+1. `RTC: Direct stream connected (profile-level-id=…)` 出现 → ICE/DTLS 通了。
+2. `RTC: Direct stream closed (sent N frames, dropped M)` 关闭时 N 应该接近
+   「秒数 × 30」，M 应该很小。
+3. 页面齿轮里 `解码方式 = H.264 · WebRTC`。
+4. 如果一直等不到画面：看有没有 `RTC: Send rejected` 或 `Direct stream lost`，
+   那说明 UDP 被挡（热点客户端隔离）—— 退到图片模式还能看。

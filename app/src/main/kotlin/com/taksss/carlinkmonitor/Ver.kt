@@ -9,8 +9,8 @@ package com.taksss.carlinkmonitor
 object Ver {
 
     /** 版本名，与 APK 文件名一致。 */
-    const val VERSION = "0.3.2"
+    const val VERSION = "0.3.3"
 
     /** 构建时间戳，精确到分钟。 */
-    const val STAMP = "2026-11-19 03:01"
+    const val STAMP = "2026-11-19 03:56"
 }

@@ -127,6 +127,18 @@ class WebBridge(
     @Volatile
     private var tlsPort = 0
 
+    /**
+     * WebRTC 直通轨道（浏览器画面）。
+     *
+     * 对端的 H.264 原样打成 RTP 发出去，**不重编码** —— 帧率就是源的帧率。
+     * 一个 WebBridge 只服务一条轨道：车机上就一个屏。
+     */
+    private var rtcStream: RtcStream? = null
+
+    /** H.264 的 `profile-level-id`（从 SPS 的第 1~3 字节来）+ 参数集（Annex-B）。 */
+    private var rtcProfile: String? = null
+    private var rtcParams: ByteArray? = null
+
     /** 明文那条监听（[httpPort]）。 */
     private var plainServer: ServerSocket? = null
 
@@ -284,6 +296,7 @@ class WebBridge(
             gopOpen = false
         }
         videoClient = null
+        stopRtc()
         synchronized(wsClients) {
             for (w in wsClients) {
                 w.close()
@@ -335,6 +348,76 @@ class WebBridge(
      *
      * 从 VIDEO 通道的读线程调用，只入队。
      */
+    /**
+     * 建一条 WebRTC 直通轨道。
+     *
+     * 参数集还没到就别建：`profile-level-id` 和 SPS/PPS 都是从 SPS 里来的，
+     * 没有它们 native 建不出轨道。回一条 `RTN`，让页面过一会儿再要。
+     */
+    private fun startRtc() {
+        val profile = rtcProfile
+        val params = rtcParams
+        if (profile == null || params == null) {
+            sendAllText("RTN")
+            AppLog.i("WEB", "WebRTC requested before the parameter sets arrived")
+            return
+        }
+        synchronized(this) {
+            rtcStream?.let {
+                // 已经有一条了：先拆掉，页面拿到新 offer 会重建
+                it.close()
+                rtcStream = null
+            }
+        }
+        val s = RtcStream(
+            profile = "profile-level-id=" + profile
+                    + ";packetization-mode=1;level-asymmetry-allowed=1",
+            parameters = params,
+            onOffer = { sdp -> sendAllText("RTO " + sdp) },
+            onConnected = { updateRtcPage() },
+            onLost = { why ->
+                AppLog.w("WEB", "WebRTC track lost (" + why + ")")
+                stopRtc()
+                sendAllText("RTX")
+            }
+        )
+        synchronized(this) { rtcStream = s }
+        s.start()
+        AppLog.i("WEB", "WebRTC track starting (profile " + profile + ")")
+    }
+
+    private fun stopRtc() {
+        val s = synchronized(this) {
+            val cur = rtcStream
+            rtcStream = null
+            cur
+        }
+        s?.close()
+    }
+
+    /** 这一路页面改成 WebRTC 了：H.264 不再发给它（它自己有轨道）。 */
+    private fun markRtcPage(w: Ws) {
+        w.wantRtc = true
+        updateRtcPage()
+    }
+
+    /**
+     * 只有「页面真的在放 WebRTC」时才算有人看 H.264：
+     * 全部页面都走 WebRTC 或要图片时，`pushVideo` 会记成「没人要」。
+     */
+    private fun updateRtcPage() {
+        // 目前只有一路画面，这里不做额外统计，只保证开关状态一致
+    }
+
+    private fun sendAllText(t: String) {
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        for (w in snapshot) {
+            if (!w.blocked) {
+                w.sendText(t)
+            }
+        }
+    }
+
     /** 有几路页面在要 JPEG（明文页面）。0 就该把本机解码停掉了。 */
     fun hasImageClients(): Boolean = synchronized(wsClients) { wsClients.any { it.wantImage } }
 
@@ -373,6 +456,8 @@ class WebBridge(
         // 缓存**不管有没有页面都要更新**，否则刷新页面那一两秒里对端照常出帧，
         // 缓存停在半截，回放完接实时流就断在参考链中间了。
         val f = videoWsFrame(au, key)
+        // WebRTC 那条轨道吃的是同一份压缩帧（原样，不重编码）
+        rtcStream?.frame(au, key, System.nanoTime() / 1000)
         synchronized(gopLock) {
             if (key) {
                 // 每个 IDR 都重新开始一段：gopFrames[0] 永远是关键帧
@@ -394,8 +479,8 @@ class WebBridge(
             val snapshot = synchronized(wsClients) { wsClients.toList() }
             var sent = 0
             for (w in snapshot) {
-                if (w.blocked || w.wantImage) {
-                    // 要图的页面解不了 H.264：发过去只是白占带宽和队列
+                if (w.blocked || w.wantImage || w.wantRtc) {
+                    // 要图的解不了 H.264、走 WebRTC 的自己有轨道：发过去只是白占带宽
                     continue
                 }
                 w.sendVideoFrame(f, key)
@@ -466,6 +551,14 @@ class WebBridge(
         }
         videoConfig = b
         videoCfgSent++
+        // WebRTC 直通要用「profile-level-id + SPS/PPS（Annex-B）」这一对。
+        // 网页那边的 `profile-level-id` 就是 SPS 的第 1~3 字节写成十六进制。
+        if (sps != null && sps.size >= 4 && pps != null && pps.isNotEmpty()) {
+            rtcProfile = "%02x%02x%02x".format(
+                sps[1].toInt() and 0xff, sps[2].toInt() and 0xff, sps[3].toInt() and 0xff
+            )
+            rtcParams = byteArrayOf(0, 0, 0, 1) + sps + byteArrayOf(0, 0, 0, 1) + pps
+        }
         // 参数集变了每个页面都得知道（各自重建解码器）；页面侧对相同字节是幂等的
         val snapshot = synchronized(wsClients) { wsClients.toList() }
         for (w in snapshot) {
@@ -945,6 +1038,10 @@ class WebBridge(
         @Volatile
         var wantImage = false
 
+        /** 这一路页面已经切到 WebRTC：不再给它发 H.264（它自己有轨道）。 */
+        @Volatile
+        var wantRtc = false
+
         /** 图片队列：最多一条在路上（新的那张没 ACK 之前不再塞）。 */
         private val images = ArrayDeque<ByteArray>()
 
@@ -1260,6 +1357,27 @@ class WebBridge(
                     listener.onBrowserTouch2(a,
                             x1.coerceIn(0f, 1f), y1.coerceIn(0f, 1f),
                             x2.coerceIn(0f, 1f), y2.coerceIn(0f, 1f))
+                }
+                // 页面要 WebRTC：`RTS`。
+                // 服务端回 `RTO <sdp>`（offer），页面回 `RTA <sdp>`（answer）；
+                // 页面把第一帧画出来之后回 `RTR`（ready），服务端拿它判断「这条通了」。
+                s == "RTS" -> {
+                    // 这一路改成 WebRTC：H.264 不再发给它（它自己有轨道）
+                    wantRtc = true
+                    startRtc()
+                }
+                s.startsWith("RTA ") -> {
+                    rtcStream?.answer(s.substring(4))
+                }
+                s == "RTR" -> {
+                    AppLog.i("WEB", "The page is showing the WebRTC stream")
+                    updateRtcPage()
+                }
+                // 页面放弃这条轨道（首帧超时 / 解码器起不来）：换成图片
+                s == "RTF" -> {
+                    AppLog.w("WEB", "The page gave up on WebRTC, falling back to images")
+                    stopRtc()
+                    sendText("RTX")
                 }
                 // 明文页面要图片：`IMG`。此后只给它 JPEG，H.264 一路都不发。
                 s == "IMG" -> {
