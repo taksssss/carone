@@ -19459,3 +19459,29 @@ Listener.onRtcOffer             删
    `Image pump ready: 1920x1200 @ 15fps, JPEG q70`、`Frames: encoded N, skipped M`。
 4. Tesla 兼容打开 → 车机 `http://6.6.6.6:5678` → 画面应是 15fps 的 JPEG，声音、
    触摸都正常。
+
+### 200.5 抓帧从 ImageReader 换成 GL 读回
+
+第一版是 `ImageReader(YUV_420_888) → 手工拼 NV21 → YuvImage.compressToJpeg`。
+它的代价藏在「拼 NV21」里：NV21 要求 V 在前 U 在后，而解码器给的半平面是 U 在前，
+只能逐像素交换 —— 1920×1200 一帧 115 万次两字节写，实测把 15fps 的预算吃掉一半。
+
+改成 GL 读回（做法同 wheelplay 的离屏输出）：
+
+```
+解码器 → SurfaceTexture(OES) → GL 画到 pbuffer
+       → glReadPixels 一次整块拷进 Bitmap(ARGB_8888) → compress(JPEG)
+```
+
+- 颜色转换、旋转、上下翻转全在 GPU 里做完（顶点着色器把 y 翻过来，
+  否则 `glReadPixels` 从下往上读，压出来的 JPEG 是倒的）。
+- 读回是一次 native 整块拷贝，比逐像素拼 NV21 便宜一个数量级。
+- `updateTexImage()` 必须在持有 EGL 上下文的线程上调用，所以 GL 操作、节流、
+  压图全在一条 `HandlerThread` 上：它慢下来时纹理不再被消费，解码器的输出缓冲
+  自然被占住 —— 这就是背压，宁可少几帧，也不让延迟越堆越长。
+
+另外把停泵顺序改成「先停解码器，再拆泵」：反过来的话解码器还在往一块已经
+release 的 Surface 上写，线程没人管，会一路抛 `IllegalStateException`。
+
+> 这一块的做法参考了 wheelplay（GPLv3）的 `OffscreenVideoOutput`，本项目后续也以
+> GPLv3 开源，许可兼容；实现是按我们的接口重写的，没有引入它的其它模块。

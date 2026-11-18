@@ -5334,10 +5334,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         imagePump = null
         decodeForImages = false
         if (p != null) {
-            p.stop()
-            // 解码器还挂在那个已经被关掉的 ImageReader 面上：收掉它，
-            // 否则下一轮 start() 会撞上一个「输出面已释放」的编解码器实例
+            // **先停解码器再拆泵**：反过来的话，解码器还在往一块已经 release 的
+            // Surface 上写，会一路抛 IllegalStateException（而且线程已经没人管了）
             stopDecoders()
+            p.stop()
         }
     }
 
