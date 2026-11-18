@@ -82,6 +82,15 @@ internal class M3Icon(
         const val UNFOLD = 7
 
         /**
+         * 右箭头（列表行尾的「后面还有一层」）。
+         *
+         * 以前这一格是文字 `›`：它和旁边的值用不同字号，而 `›` 在字体里的位置
+         * **不在行高正中**（字形偏上），两行摆在一起时箭头看着比数字高一截。
+         * 自己按 24 网格画，几何中心就是视觉中心。
+         */
+        const val CHEVRON = 8
+
+        /**
          * 三枚社交图标的 pathData —— 取自 Arcticons（CC BY-SA 4.0），
          * 48 网格离线转成 24 网格、圆弧拆成三次贝塞尔（转换脚本 build/arcflat.py，
          * 径向偏差 < 0.003）。原路径里的 A/a 圆弧解析器不支持，
@@ -160,6 +169,7 @@ internal class M3Icon(
             INFO -> drawInfo(canvas)
             LOG -> drawLog(canvas)
             UNFOLD -> drawUnfold(canvas)
+            CHEVRON -> drawChevron(canvas)
             DOUYIN -> drawSocial(canvas, douyinPath)
             XIAOHONGSHU -> drawSocial(canvas, xhsPath)
             COOLAPK -> drawSocial(canvas, coolapkPath)
@@ -273,6 +283,16 @@ internal class M3Icon(
         p.moveTo(7.4f, 14.2f)
         p.lineTo(12f, 18.6f)
         p.lineTo(16.6f, 14.2f)
+        canvas.drawPath(p, stroke)
+    }
+
+    /** 右箭头：一笔折线，纵向严格居中（6.5 与 17.5 关于 12 对称）。 */
+    private fun drawChevron(canvas: Canvas) {
+        stroke.strokeWidth = 1.6f
+        p.reset()
+        p.moveTo(9.5f, 6.5f)
+        p.lineTo(15f, 12f)
+        p.lineTo(9.5f, 17.5f)
         canvas.drawPath(p, stroke)
     }
 

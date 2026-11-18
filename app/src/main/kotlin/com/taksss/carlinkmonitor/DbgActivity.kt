@@ -1588,7 +1588,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
         // 遮罩：点空白处关闭（和系统对话框一致）
         val scrim = FrameLayout(this)
-        scrim.setBackgroundColor(0x99000000.toInt())
+        // 40% 黑：这一层只是为了把注意力移到卡片上，压太狠会让人以为页面切走了
+        scrim.setBackgroundColor(0x66000000.toInt())
         scrim.isClickable = true
         scrim.setOnClickListener { dismissAsk() }
 
@@ -1667,9 +1668,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
         scrim.requestApplyInsets()
 
-        // 弹键盘：必须等输入框真的挂上去之后
+        // 弹键盘：**要等挂上去、而且要让出一帧**。
+        //
+        // 直接 post 里弹，刚进浏览器模式时（页面还在做入场动画、overlay 正在
+        // requestApplyInsets）会被系统先弹后收 —— 现场表现是「键盘闪一下就没了」。
+        // 多等 120ms，并确认这个弹层还在、焦点还在输入框上。
         input.requestFocus()
-        input.post {
+        input.postDelayed({
+            if (askScrim !== scrim) {
+                return@postDelayed
+            }
+            if (!input.isFocused) {
+                input.requestFocus()
+            }
             try {
                 val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
                 imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
@@ -1677,7 +1688,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 没有输入法（车机/电视盒子）时不该让这一次点击失败
                 val ignored = t
             }
-        }
+        }, 120)
     }
 
     private fun dismissAsk() {

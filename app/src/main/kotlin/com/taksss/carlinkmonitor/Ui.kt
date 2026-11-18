@@ -777,10 +777,14 @@ internal object Ui {
                 lp.leftMargin = dp(c, 8f)
                 row.addView(a, lp)
             } else {
-                // 进入型（运行日志、外链）：还是右尖括号，表示「后面还有一页」
-                val a = label(c, "›", SP_TITLE_MEDIUM, OUTLINE, false)
-                val lp = LinearLayout.LayoutParams(WRAP, WRAP)
-                lp.leftMargin = dp(c, 8f)
+                // 进入型（运行日志、外链、输入框）：右箭头，表示「后面还有一页」。
+                //
+                // **用图标不用字符 `›`**：字符版本和旁边的值字号不同，而且 `›` 在
+                // 字体里的位置不在行高正中 —— 一行数字配一个偏上的箭头，看着就是没对齐。
+                // 图标在 24 网格里画，纵向几何中心 = 视觉中心。
+                val a = M3Icon(c, M3Icon.CHEVRON, false, OUTLINE)
+                val lp = LinearLayout.LayoutParams(dp(c, 20f), dp(c, 20f))
+                lp.leftMargin = dp(c, 6f)
                 row.addView(a, lp)
             }
         }
