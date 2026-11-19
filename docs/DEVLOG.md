@@ -19657,3 +19657,49 @@ I/RTC: Direct stream closed (sent N frames, dropped M)     ← N 应该 ≈ 秒�
 
 如果还是 `track lost (failed)`，那说明两条修法之外还有一层（比如热点把 UDP 挡了），
 下一轮我会把 native 的 ICE/DTLS 状态也打到日志里 —— 现在它只在 connected/failed 时报一声。
+
+### 201.10 通道优先级反过来：https 用 WebCodecs，http 才用 WebRTC
+
+上一版把「先试 WebRTC」写成了所有链路的统一顺序，于是 https 也走了 WebRTC。
+但这两条路的取舍是相反的：
+
+| 入口 | 更好的那条 | 为什么 |
+|---|---|---|
+| https（安全上下文） | **WebCodecs 直传** | 手机只转发压缩帧，页面自己解：没有 ICE/DTLS、没有抖动缓冲，延迟最低 |
+| http（非安全上下文） | **WebRTC 直通** | 页面拿不到 `VideoDecoder`，只能靠浏览器自己的媒体管线 |
+
+所以 `startSink()` 现在是：
+
+```js
+if (window.VideoDecoder && window.EncodedVideoChunk && startWc()) return;  // https 优先
+if (startRtcSink()) return;                                               // http 走 WebRTC
+if (!window.VideoDecoder && startImageSink()) return;                     // 最后兜底图片
+```
+
+页面桩里补了一条反向断言：**即使浏览器支持 `RTCPeerConnection`，只要它也有
+`VideoDecoder`，就不许去要 `RTS`**（`SECURE=1 RTC=1` 场景）。
+
+### 201.11 齿轮里的「实测帧率」一直是 `—`
+
+`tick()` 是靠 `sink.fr` 的增量算帧率的，而 WebRTC 那条路的 `sink` 没有 `fr`
+（帧在浏览器自己的媒体管线里，我们拿不到回调）—— 于是永远是 `—`。
+
+现在用 `requestVideoFrameCallback` 数帧：它每「真的显示一帧」回调一次，是**唯一**
+能反映实际出画帧率的信号（`decodeVideoFrame` 之类只能说明解出来了，不代表画上去了）。
+回调里顺手把 `RTR` 也发了 —— 首帧才报 ready，和这条是同一个判据。
+
+顺带把日志里的 `dec=rtc fr=0` 也一起修好了：那个数就是页面 `statLine()` 报的 `fr`。
+
+### 201.12 一个还没解释的现象（记下来）
+
+日志里 08:06:13.788 出现 `Direct stream disconnected`（已发 262 帧，约 8.7 秒），
+紧接着 `The browser that was playing disconnected` + `Page joined (now 1 browser(s))`
+—— **页面的 WebSocket 重连了一次**，于是又是新的页面会话、又发了一次 `RTS`。
+
+WS 是被浏览器关的（`readLoop` 正常结束，不是我们 close）。暂时没有定论，可能是：
+
+- 车机浏览器在那一下重载了页面（内存/渲染进程回收）；
+- 热点上的一次链路抖动把 TCP 打断了。
+
+下一轮如果复现，先看页面 `onclose` 里我们记的 `wsTries` 涨到几，以及同一时刻
+有没有别的（音频/触摸）也跟着断。

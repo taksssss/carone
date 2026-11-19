@@ -713,21 +713,17 @@ var cctx=null, cw=0, chh=0;
 
 function startSink(){
   if(!vcfg || sink || sinkDead) return;
-  // **所有链路都先试 WebRTC**（http / https 都一样）。
-  // 手机那边把对端的 H.264 原样打成 RTP 发过来，不重编码 —— 帧率就是源的帧率，
-  // 拆包、抖动缓冲、解码全在浏览器自己的媒体管线里。
+  // **有 WebCodecs 就用它**（只可能是 https —— Chromium 只在安全上下文里给
+  // `VideoDecoder`）。手机把压缩帧原样转发、页面自己解，延迟最低，也不经过
+  // WebRTC 的 ICE/DTLS 和抖动缓冲。
+  if(window.VideoDecoder && window.EncodedVideoChunk && startWc()) return;
+  // 明文页面（http）：没有 WebCodecs，走 **WebRTC** ——
+  // 手机那边把对端的 H.264 原样打成 RTP 发过来，不重编码，帧率就是源的帧率。
   if(startRtcSink()) return;
-  // 明文页面（http）：没有 WebCodecs，退到 **JPEG 图片**（手机解码 + 压图）。
+  // 最后兜底：**JPEG 图片**（手机解码 + 压图，任何浏览器都能显示）
   if(!window.VideoDecoder && startImageSink()) return;
-  // **只有 WebCodecs**。Chromium 只在安全上下文里给 `VideoDecoder`，所以入口必须是
-  // https（http 会被服务端 307 过来）。MSE 那条 V216 删了、JPEG 那条 V222 也删了 ——
-  // 都是同一条理由：留着只会让人以为「还有一条能用的退路」，实际上都不可用。
-  if(!window.VideoDecoder || !window.EncodedVideoChunk){
-    noCodec('no-webcodecs');
-    return;
-  }
-  if(startWc()) return;
-  noCodec('configure-failed');
+  // 三条都不行：说清楚是哪一种不行
+  noCodec(window.VideoDecoder ? 'configure-failed' : 'no-webcodecs');
 }
 
 /**
@@ -754,11 +750,11 @@ function noCodec(why){
 //   页面 `RTS` → 服务端 `RTO <offer>` → 页面 `RTA <answer>` → 页面首帧后 `RTR`
 //
 // 服务端说这条路不通时发 `RTX`（它已经拆了轨道），页面收到就降级到图片/WebCodecs。
-var rtc=null, rtcTries=0, rtcReady=0;
+var rtc=null, rtcTries=0, rtcReady=0, rtcFr=0;
 
 function rtcClose(){
   var pc=rtc;
-  rtc=null; rtcReady=0;
+  rtc=null; rtcReady=0; rtcFr=0;
   if(pc){
     try{ pc.ontrack=null; pc.onconnectionstatechange=null; pc.close(); }catch(e){}
   }
@@ -826,13 +822,20 @@ function onRtcOffer(sdp){
       markShown();
       // **真的画出一帧才算就绪**：`ontrack` 只说明「谈成了」，这时可能一帧都还没解出来。
       // 车机靠 RTR 判断这条通没通，早报会让它以为成功、其实是黑屏。
-      var markReady=function(){
-        if(rtc!==pc || rtcReady) return;
-        rtcReady=1;
-        send('RTR');
-      };
-      if(vv.requestVideoFrameCallback) vv.requestVideoFrameCallback(markReady);
-      else later(markReady,400);
+      //
+      // 同时在这里数帧：`requestVideoFrameCallback` 每「真的显示一帧」回调一次，
+      // 是唯一能反映**实际出画帧率**的信号（齿轮里那个「实测帧率」靠它）。
+      if(vv.requestVideoFrameCallback){
+        var step=function(){
+          if(rtc!==pc) return;
+          rtcFr++;
+          if(!rtcReady){ rtcReady=1; send('RTR'); }
+          if(vv) vv.requestVideoFrameCallback(step);
+        };
+        vv.requestVideoFrameCallback(step);
+      }else{
+        later(function(){ if(rtc===pc && !rtcReady){ rtcReady=1; send('RTR'); } },400);
+      }
     }catch(e){ rtcFail('rtc-attach', true); }
   };
   pc.onconnectionstatechange=function(){
@@ -1259,6 +1262,11 @@ function tick(){
   if(sink && sink.kind==='img' && !sinkDead && imgFrames===0 && imgAt && t-imgAt>10000){
     sinkDead=1;
     tipShow('等了 10 秒还没收到画面。\n请确认手机上的浏览器模式仍在运行，然后刷新本页。');
+  }
+
+  // WebRTC 的帧数由 rVFC 数出来：喂给 sink，下面那段帧率计算才看得见它
+  if(sink && sink.kind==='rtc'){
+    sink.fr=rtcFr;
   }
 
   if(sink){
