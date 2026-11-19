@@ -19577,3 +19577,83 @@ WebRTC  →  WebCodecs（https，有 VideoDecoder 时）  →  JPEG 图片（htt
 3. 页面齿轮里 `解码方式 = H.264 · WebRTC`。
 4. 如果一直等不到画面：看有没有 `RTC: Send rejected` 或 `Direct stream lost`，
    那说明 UDP 被挡（热点客户端隔离）—— 退到图片模式还能看。
+
+### 201.7 现场两个症状，同一个根因：answer 里没有候选
+
+V237 装车的结果：**http 直接退回 JPEG，https 有声音、画面定在一帧**。日志只有四行：
+
+```
+I/WEB: WebRTC track starting (profile 428032)
+I/WEB: The page is showing the WebRTC stream      ← 页面在 ontrack 里就报了 ready
+W/WEB: WebRTC track lost (failed)                 ← 100ms 后 native 说失败
+I/RTC: Direct stream closed (sent 0 frames, dropped 0)
+```
+
+对 wheelplay 的页面一比就看出两处必须照抄的东西：
+
+**① answer 要等 ICE 候选收齐再发。**
+
+车轮那一侧（libdatachannel）**不走 trickle**：它只在 gathering 完成时把 offer 发一次，
+收到 answer 就直接 `setRemoteDescription`。所以浏览器如果 `setLocalDescription`
+之后立刻回 answer，那条 answer 里**一个候选都没有** —— 相当于告诉对端「我们在一个
+不存在的地址上见面」，ICE 立刻 failed，native 报 `failed`。
+
+```js
+if (pc.iceGatheringState === 'complete') reply();
+else pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') reply(); };
+```
+
+**② DTLS 角色要让浏览器当 server。**
+
+wheelplay 的注释写得很直白：
+
+> Use the browser as DTLS server: Mbed TLS 3.6 cannot reassemble a fragmented
+> ClientHello from newer Chrome versions.
+
+也就是把 answer 里的 `a=setup:active` 改成 `a=setup:passive`。不改的话，新版 Chrome
+的 ClientHello 一分片，mbedTLS 拼不起来，握手当场失败 —— 症状同样是「answer 发出去
+100 毫秒后 failed」。
+
+**③ `RTR` 不能在 `ontrack` 里发。**
+
+`ontrack` 只说明「轨道谈成了」，这时可能一帧都没解出来。现在改成
+`requestVideoFrameCallback` 的第一帧回调才发 `RTR`（没有这个 API 就等 400ms）。
+车机靠它判断「这条通没通」，早报等于骗自己。
+
+### 201.8 https 定在一帧：车机把 H.264 停了就再没还回去
+
+第二个症状和 WebRTC 无关，是我自己写的状态机漏了一处：
+
+```
+页面 RTS  → 服务端 wantRtc = true（此后不再给这一路发 H.264）
+RTC 失败  → 页面降级到 WebCodecs（https 有 VideoDecoder）
+          → 但服务端还记着 wantRtc=true，一帧都不发
+          → 画面定在握手时收到的那一帧，声音照常
+```
+
+修法：`resumeCompressed()` —— 失败时把 `wantRtc` 清掉，并且**把缓存的 GOP 整段补给它**，
+否则页面要干等下一个 IDR（3~15 秒）。两个入口都调：页面主动 `RTF`、服务端自己
+`onLost`（先发 `RTX` 再 resume）。
+
+顺带把重试收紧：`rtcFail()` 里直接 `rtcTries = 2`，**一次不成就降级**。每轮 RTC 都是
+一整套 offer/answer/ICE，连试两次只会把黑屏时间拉长一倍；要重试就刷新页面。
+
+### 201.9 这一轮的验收
+
+| 项 | 结果 |
+|---|---|
+| `check.sh` | 156 classes |
+| `build-test.sh` | 505 / 0 |
+| 页面桩 | 11 场景全 0 失败（`RTC=1` 里补了「等候选收齐」的桩：`iceGatheringState='complete'`） |
+| APK | 2.93MB（0.3.3 / V239） |
+
+真机上这次要看到的三行（按顺序）：
+
+```
+I/WEB: WebRTC track starting (profile …)
+I/RTC: Direct stream connected (…)
+I/RTC: Direct stream closed (sent N frames, dropped M)     ← N 应该 ≈ 秒数 × 30
+```
+
+如果还是 `track lost (failed)`，那说明两条修法之外还有一层（比如热点把 UDP 挡了），
+下一轮我会把 native 的 ICE/DTLS 状态也打到日志里 —— 现在它只在 connected/failed 时报一声。

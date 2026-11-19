@@ -379,6 +379,9 @@ class WebBridge(
                 AppLog.w("WEB", "WebRTC track lost (" + why + ")")
                 stopRtc()
                 sendAllText("RTX")
+                // **车机先拆的也要把 H.264 还回去**：页面收到 RTX 会自己降级，
+                // 但如果这边还记着 `wantRtc`，它降级之后一帧都收不到（画面定住）。
+                resumeCompressed()
             }
         )
         synchronized(this) { rtcStream = s }
@@ -395,10 +398,33 @@ class WebBridge(
         s?.close()
     }
 
-    /** 这一路页面改成 WebRTC 了：H.264 不再发给它（它自己有轨道）。 */
-    private fun markRtcPage(w: Ws) {
-        w.wantRtc = true
-        updateRtcPage()
+    /**
+     * WebRTC 那条不通了：把「只发 H.264」的状态还回去，并**补一段缓存 GOP**。
+     *
+     * 不补的话页面要干等下一个 IDR（3~15 秒）—— 现场表现就是「降级之后画面定住」。
+     */
+    private fun resumeCompressed() {
+        val snapshot = synchronized(wsClients) { wsClients.toList() }
+        var any = false
+        for (w in snapshot) {
+            if (w.wantRtc) {
+                w.wantRtc = false
+                any = true
+            }
+        }
+        if (!any) {
+            return
+        }
+        synchronized(gopLock) {
+            if (!gopOpen || gopFrames.isEmpty()) {
+                return
+            }
+            val frames = gopFrames.toList()
+            for (w in snapshot) {
+                w.enqueueReplay(frames)
+            }
+        }
+        AppLog.i("WEB", "Compressed frames are flowing again (replayed " + gopFrames.size + " frames)")
     }
 
     /**
@@ -1373,11 +1399,11 @@ class WebBridge(
                     AppLog.i("WEB", "The page is showing the WebRTC stream")
                     updateRtcPage()
                 }
-                // 页面放弃这条轨道（首帧超时 / 解码器起不来）：换成图片
+                // 页面放弃这条轨道（首帧超时 / 解码器起不来）：**把 H.264 还给它**
                 s == "RTF" -> {
-                    AppLog.w("WEB", "The page gave up on WebRTC, falling back to images")
+                    AppLog.w("WEB", "The page gave up on WebRTC, back to the compressed path")
                     stopRtc()
-                    sendText("RTX")
+                    resumeCompressed()
                 }
                 // 明文页面要图片：`IMG`。此后只给它 JPEG，H.264 一路都不发。
                 s == "IMG" -> {

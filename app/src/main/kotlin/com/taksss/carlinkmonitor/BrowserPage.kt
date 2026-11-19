@@ -772,6 +772,9 @@ function rtcClose(){
  */
 function rtcFail(why, notify){
   warn(why);
+  // **一次失败就到底**：每一轮 RTC 都是一整套 offer/answer/ICE，连着试两次
+  // 只会把画面黑的时间拉长一倍。要重试就刷新页面（那是用户明确要求的动作）。
+  rtcTries=2;
   rtcClose();
   if(sink && sink.kind==='rtc'){
     sink=null;
@@ -821,8 +824,15 @@ function onRtcOffer(sdp){
       var p=vv.play();
       if(p && p.catch) p.catch(function(){});
       markShown();
-      // 首帧出来才算这条通了：车机靠它判断「要不要继续发」
-      if(!rtcReady){ rtcReady=1; send('RTR'); }
+      // **真的画出一帧才算就绪**：`ontrack` 只说明「谈成了」，这时可能一帧都还没解出来。
+      // 车机靠 RTR 判断这条通没通，早报会让它以为成功、其实是黑屏。
+      var markReady=function(){
+        if(rtc!==pc || rtcReady) return;
+        rtcReady=1;
+        send('RTR');
+      };
+      if(vv.requestVideoFrameCallback) vv.requestVideoFrameCallback(markReady);
+      else later(markReady,400);
     }catch(e){ rtcFail('rtc-attach', true); }
   };
   pc.onconnectionstatechange=function(){
@@ -832,8 +842,31 @@ function onRtcOffer(sdp){
   };
   pc.setRemoteDescription({type:'offer', sdp:sdp})
     .then(function(){ return pc.createAnswer(); })
-    .then(function(ans){ return pc.setLocalDescription(ans); })
-    .then(function(){ send('RTA '+(pc.localDescription?sdpOf(pc.localDescription):'')); })
+    .then(function(ans){
+      // **DTLS 角色：让浏览器当 server**。
+      // mbedTLS 3.6 拼不了新版 Chrome 那个**分片**的 ClientHello —— 角色定成
+      // `active`（浏览器当 client）时握手会在几十毫秒内失败，日志里只有
+      // 「track lost (failed)」。`passive` 是标准 answer 角色，两边都能接受。
+      var fixed = String(ans.sdp).replace(/a=setup:active/g,'a=setup:passive');
+      return pc.setLocalDescription({type:ans.type, sdp:fixed});
+    })
+    .then(function(){
+      // **等候选收齐再回 answer**：车机那一侧不走 trickle，answer 里没有候选
+      // 就等于「告诉它一个连不上的地址」，ICE 直接 failed。
+      var sent=0;
+      function reply(){
+        if(sent || rtc!==pc) return;
+        sent=1;
+        pc.onicegatheringstatechange=null;
+        send('RTA '+sdpOf(pc.localDescription));
+      }
+      if(pc.iceGatheringState==='complete'){ reply(); return; }
+      pc.onicegatheringstatechange=function(){
+        if(pc.iceGatheringState==='complete') reply();
+      };
+      // 兜底：个别实现收不齐（比如只有 STUN 超时），3 秒后把手上的候选发出去
+      later(reply,3000);
+    })
     .catch(function(){ rtcFail('rtc-answer', true); });
 }
 
