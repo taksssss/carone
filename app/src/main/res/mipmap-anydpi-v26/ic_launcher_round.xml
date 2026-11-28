@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  启动图标 · round 变体（1.43）。与 ic_launcher 同一份 adaptive 定义 ——
+  Android 8+ 的「圆形图标」只是启动器给 adaptive 套了个圆罩，内容完全相同。
+  老启动器若显式要 roundIcon，指过来也一样。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome"/>
+</adaptive-icon>

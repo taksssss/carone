@@ -1,0 +1,41 @@
+# 构建产物
+build/
+dist/
+*.apk
+*.idsig
+
+# 由 fetch-deps.sh 重建的依赖与工具链（约 70MB，不入库）
+libs/
+tools/kotlinc/
+
+# 签名密钥：换机器就等于换签名，覆盖安装会失败，所以不进版本库
+keystore/
+
+# 本地临时文件
+.tmp/
+.workbuddy/
+node_modules/
+
+# 编辑器 / 系统
+.idea/
+*.iml
+*.swp
+.DS_Store
+Thumbs.db
+
+# Android / 构建环境
+local.properties
+captures/
+.gradle/
+*.hprof
+
+# 合并残留与 Office 临时文件
+*.orig
+*.rej
+~$*
+
+# 面向用户的纯文本更新记录（只随发布包分发，不进版本库）
+更新日志.txt
+
+# 逐轮开发日志：内部资料，不进版本库
+docs/DEVLOG.md

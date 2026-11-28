@@ -1,0 +1,12 @@
+version: 2
+
+# 本仓库没有包管理器（零 Gradle、依赖是 fetch-deps.sh 下载的 jar），
+# 唯一能自动跟进更新的就是 workflow 里那几个 Action。
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci"

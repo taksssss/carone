@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  启动图标（1.43 起应用才有自己的图标 —— 之前 manifest 没声明 android:icon，
+  桌面一直显示系统默认那块）。
+
+  minSdk 33（Android 13）→ adaptive icon 全量支持，不需要给老版本备 PNG 兜底，
+  anydpi-v26 这一个目录就够。round 变体和标准变体同一份内容：
+  Android 8 起圆形罩只是 adaptive 的一种 mask，不需要单独画圆形位图。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome"/>
+</adaptive-icon>

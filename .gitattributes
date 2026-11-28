@@ -1,0 +1,16 @@
+# 统一按 LF 存文本：构建脚本是 bash，CRLF 会让它们直接跑不起来。
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.kt    text
+*.java  text
+*.xml   text
+*.md    text
+*.pro   text
+*.py    text
+
+*.jar   binary
+*.aar   binary
+*.apk   binary
+*.jks   binary
+*.png   binary
