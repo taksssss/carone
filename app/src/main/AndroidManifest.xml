@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    package="com.taksss.carlinkmonitor">
+    package="io.github.taksssss.carone">
 
     <!--
         targetSdk 36（Android 16）/ minSdk 32（Android 12L）。
@@ -23,9 +23,21 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!--
+        「忽略电池优化」弹窗必须声明这个权限（normal 级，安装即授予，不需要运行时申请）。
+        不声明的话 ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 的确认框**根本不会出现** ——
+        这正是 V265 装车后「没弹窗」的原因。侧载自用，不进 Play 商店，没有政策问题。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 车联组件没把上一轮会话收干净时，强杀它的后台进程让它重新监听七通道。
          普通权限，装的时候就有；只能杀后台进程。 -->
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <!--
+        车联「自动接收」：监听车机蓝牙（A2DP / HFP）连上，作为「上车自动连接」的触发点。
+        dangerous 权限，运行时申请；被拒绝时退回手动点「开始连接」，不影响原有流程。
+        CarMode 1.0.5 也用它读已连接蓝牙设备，用来避让车机占用的音频输出。
+    -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!--
         状态栏保活：投屏会话活着时跑一个前台服务，
@@ -40,8 +52,8 @@
 
     <!--
         包可见性（Android 11+）：不声明就 getPackageInfo() 一律抛 NameNotFoundException，
-        于是 com.oplus.ocar 明明装着也被报成「未安装」。QUERY_ALL_PACKAGES 是最稳的兜底
-        （侧载自用），下面 queries 再显式列出两个目标包。
+        于是厂商互联 App 明明装着也被报成「未安装」。QUERY_ALL_PACKAGES 是最稳的兜底
+        （侧载自用），下面 queries 再显式列出各厂商的目标包。
     -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -49,6 +61,13 @@
     <queries>
         <package android:name="com.oplus.ocar" />
         <package android:name="com.baidu.carlife.oppo" />
+        <package android:name="com.miui.carlink" />
+        <package android:name="com.carwith.launcher" />
+        <package android:name="com.vivo.carlauncher" />
+        <package android:name="com.vivo.car.networking" />
+        <package android:name="com.baidu.carlife.vivo" />
+        <package android:name="com.hihonor.auto" />
+        <package android:name="com.baidu.carlife.honor" />
     </queries>
 
     <!--
@@ -66,12 +85,12 @@
         + 自己吃 inset，不再用 FLAG_FULLSCREEN），效果一样但不依赖 windowFullscreen。
     -->
     <application
-        android:name="com.taksss.carlinkmonitor.DbgApp"
+        android:name="io.github.taksssss.carone.DbgApp"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="车联小屏"
+        android:label="CarOne"
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
@@ -99,7 +118,7 @@
             （会和 ColorOS 的任务栈策略产生额外分支），也不需要 singleTop。
         -->
         <activity
-            android:name="com.taksss.carlinkmonitor.DbgActivity"
+            android:name="io.github.taksssss.carone.DbgActivity"
             android:exported="true"
             android:screenOrientation="unspecified"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboardHidden"
@@ -119,7 +138,7 @@
             （Android 14 起不一致直接抛）。
         -->
         <service
-            android:name="com.taksss.carlinkmonitor.KeepAliveService"
+            android:name="io.github.taksssss.carone.KeepAliveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
@@ -130,7 +149,7 @@
             exported=false：授权由本应用的 Activity 发起，没有对外入口。
         -->
         <service
-            android:name="com.taksss.carlinkmonitor.TeslaVpnService"
+            android:name="io.github.taksssss.carone.TeslaVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>

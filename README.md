@@ -1,274 +1,162 @@
-# 车联小屏 · CarLinkMonitor
+<div align="center">
 
-把手机自己变成「车机」：以虚拟 HU（head unit）的身份接在 **百度 CarLife+** 与本机之间，
-把 Car+ 编好送出的 H.264 画面全屏显示出来，并把触摸坐标反向注入回去。
+# CarOne
 
-真车机在手边时用它对照 Car+ 的行为；不在车上时，它就是一块「手机里的车机副屏」。
-不修改 Car+ 的任何代码，全部通信都走 `127.0.0.1` 回环，不联网、不代理外部流量。
+**把一台 Android 设备变成百度 CarLife 车机端：接收手机端的投屏画面，把触摸送回手机。**
 
-- 包名 `com.taksss.carlinkmonitor`，minSdk 33 / targetSdk 36
-- 50 个 Kotlin 文件、约 2.6 万行，零 Gradle、零 androidx 依赖
-- 依赖只有 media3（ExoPlayer）—— 用作第二种解码/渲染路线
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Android%2012%2B-3ddc84.svg)](https://developer.android.com)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7f52ff.svg)](https://kotlinlang.org)
 
-## 功能
+[更新记录](CHANGELOG.md) · [快速开始](#快速开始) · [许可](#许可)
 
-| | |
-|---|---|
-| 七通道接入 | CMD / VIDEO / MEDIA / TTS / VR / TOUCH / DATA，全部在本机回环上按 CarLife 协议收发 |
-| 连接模式 | **OPPO、一加、真我**（拉起这三个品牌自带的 Car+ 车机端后连本机端口）/ **手动连接**（自己点一下，本机和局域网两头都找） |
-| 分辨率协商 | 按屏幕原生尺寸报 `0x18007`，可选「最长边 1920」缩放档；遇到对端自有档位自动跟随（避免车机反复弹「需要确认修改分辨率」） |
-| 双解码路线 | **本地 MediaCodec（默认，最跟手）** / media3 ExoPlayer（更顺但慢半拍），可在设置里切换 |
-| 音频按对端分流 | **局域网连另一台设备**时由本应用解码播放（不在这里放就没声音）；**本机自连**一个字节都不处理，并强制提醒去车机端关掉「互联通道传输音频」 |
-| 触摸注入 | 单指按下/移动/抬起，坐标按视频像素域映射 |
-| 状态栏保活 | 前台服务 + 常驻通知（重连 / 退出），会话在后台继续 |
-| 画中画 | 返回桌面或按 Home 时缩成浮窗接着播 |
-| 调试面板 | 七通道字节计数、帧率遥测、编码参数、日志会话留档与一键导出 zip |
+</div>
 
-界面分四页：首页（连接状态与三项投屏设置）、投屏页（全屏画面 + 调试栏）、设置、关于。
-外观按 ColorOS 17 的 Coui 设计令牌实现（卡片 28dp、页面边距 18dp、行高 56dp、56dp 实时磨砂胶囊底栏）。
+---
 
-## 运行条件
+## 支持范围
 
-- Android 13（API 33）及以上，需要 `INTERNET` 权限（本机回环与局域网监听都用它）
-- **OPPO、一加、真我**：需要系统自带的「Car+ 车联」（`com.oplus.ocar`）与「CarLife+」
-  （`com.baidu.carlife.oppo`）。这三家的系统里都有（realme UI 的底子就是 ColorOS）
-- **手动连接**：**当前手机充当车机端** —— 在当前手机或局域网内其他手机中，打开车联，
-  并选「百度CarLife+」通道的「无线连接」。这一档不碰 `com.oplus.ocar`，其他品牌的手机 / 平板
-  也能当手机侧
-- 不需要 root，不要任何存储/定位/蓝牙权限
+CarOne 是 **CarLife 车机端（HU）**，画面来自手机端的 CarLife 手机端 App。只要对方走百度 CarLife+ 通道，无论哪个品牌都能接：
 
-**有一种「点一下」谁也替不了**：车机端（Car+）的七条端口不是它一起来就开的，要你在它的界面里
-点一次「连接」，7240 才开始监听。本应用能做的是把车机端叫到前台、在旁边等着，
-一旦端口开了就自动连上（日志里 `CMD connected`）。所以「开始连接」之后如果界面停在
-「等待车机端」，去车机端界面点那一下就行 —— 应用会自己接上，回来就是画面。
+| 画面源 | 手机端 App |
+| --- | --- |
+| **OPPO / 一加 / 真我** | Car+ 车联 |
+| **小米 / 红米** | CarWith |
+| **vivo / iQOO** | Jovi InCar |
+| **荣耀** | 荣耀车联 |
 
-界面与提示里一律叫**车机端**（就是 ColorOS 那个 Car+ 车联，`com.oplus.ocar`）：
-「在车机端设置里关掉…」「去车机端界面点一下连接」。
+以上各品牌车联均经百度 CarLife+ 通道传输画面；也可直接用官方百度 CarLife+。
 
-手动连接则是你自己点「开始连接」之后才去找：先看本机 127.0.0.1（自己连自己这一档），
-再看网关和整个局域网里有没有别的设备开着 7240，两边都没有就接着找。
+同一份画面源可以在**同一部手机**上（本机自连），也可以在**局域网内另一部手机**上（桥接）。前者即"手机既是车机端也是画面源"，后者由车机端接收另一部手机的画面。
 
-### 连接模式
+包名 `io.github.taksssss.carone`，minSdk 32 / targetSdk 36。零 Gradle、零 androidx，
+73 个 Kotlin 文件、约 3.6 万行；构建链是手写 shell + JVM 工具，一台机器十秒出包。
 
-CarLife 的两个角色端口是分开的，**手机侧监听、车机侧连接**：
+---
 
-```
-通道     手机侧（MD）  车机侧（HU）
-CMD      7240         7200
-VIDEO    8240         8200
-MEDIA    9240         9200
-TTS      9241         9201
-VR       9242         9202
-TOUCH    9340         9300
+## 主要功能
+
+- **分辨率协商**：按屏幕原生尺寸报 `0x18007`，可选最长边 1920 缩放档，遇对端自有档位自动跟随
+- **双解码路线**：本地 MediaCodec（默认，跟手）/ media3 ExoPlayer（更顺），设置里切换
+- **音频**：输出跟随系统媒体路由，固定 48kHz / 双声道 / 16bit，播报与音乐分开混音
+- **触摸回注**：把车机端的触摸送回手机端
+- **浏览器投屏**：车机浏览器直接打开地址看画面，适合特斯拉等屏蔽私有网络的车机
+- **保活**：前台服务 + 常驻通知，画中画，后台继续播
+- **调试**：七通道字节计数、帧率遥测、编码参数、日志会话留档与一键导出
+
+界面四页：首页、投屏页、设置、关于。外观按 ColorOS 17 的 Coui 令牌实现
+（卡片 28dp、行高 56dp、56dp 实时磨砂胶囊底栏）。
+
+---
+
+## 快速开始
+
+### 1. 准备工具链
+
+需要 JDK 21+、Android SDK（platforms 35/36、build-tools 35）、Python 3、bash。
+工具链路径可用 `JDK_HOME` / `ANDROID_SDK_ROOT` / `PYTHON` 覆盖。
+
+```bash
+./fetch-deps.sh   # 首次：拉 media3 与 Kotlin 编译器（约 70MB，不入库）
 ```
 
-USB 场景里那串 `adb forward tcp:7200 tcp:7240` 就是这个意思：车机连自己的 7200，
-经 adb 落到手机的 7240 上。本应用是**车机侧**，所以两种模式的差别只在「谁来触发」，
-不在于连谁：
+### 2. 编译与自测
 
-```
-OPPO、一加、真我   你点一次「开始连接」（或打开应用即连接）就跑：拉起 CarlifeActivity，
-（默认）           连 127.0.0.1 上 Car+ 开好的端口
-手动连接          你点「开始连接」之后才动：本机回环 + 局域网一起找，找到哪一个连哪一个
+```bash
+./check.sh        # 只编译，几秒出结果
+./build-test.sh   # PC 端纯逻辑自测（约 660 项断言）
+./build.sh        # 出包 → dist/CarOne-<版本>.apk
 ```
 
-**手动连接能连两种东西，但要做的事是同一件**：在当前手机或局域网内其他手机中，打开车联，
-并选「百度CarLife+」通道的「无线连接」。
+出包前把 `build/classes`、`build/dex`、`test-classes` 移到 `build/_old/`（脚本按小批删，
+一次删掉上千个 `.class` 会撞上系统批量删除保护）。
 
-1. **本机自己** —— 车联就在这台设备上，你自己打开它、选无线连接即可。
-   网段里一台别的设备都没有时，会自动连本机回环（日志 `connecting to this device itself`）。
-2. **另一台设备** —— 在那台机器上打开它自带的车联，同样选「百度CarLife+」通道的「无线连接」。
+`build.sh` 首次运行生成 `keystore/carone.jks`（不进版本库）。换签名会导致覆盖
+安装失败，请自行备份该文件。
 
-**第一档为什么按品牌写**：它能不能用只取决于本机有没有 `com.oplus.ocar` —— 叫「自动连接」
-听着像「什么手机都行」，连不上时分不清是机型不对还是别处有问题。以后要原生兼容别的品牌
-（小米 / vivo 等），是**再加一档**，不动已有的两个。
+### 3. 连接手机端
 
-**手动连接不碰 `com.oplus.ocar`**：它可能是别的系统（另一台手机 / 平板根本没有 Car+），
-所以这一档既不拉起 Car+，也不等它。你打开车联，端口起来了，扫描下一遍就会命中。
+在车机端点「开始连接」。手机上的车联 App 需要在它自己的界面点一次「连接」才会开端口——
+这一步替不了。端口一开，车机端会自动接上。详见[连接](#连接)。
 
-连另一台设备的**部署方式**：
+---
 
-1. 另一台设备打开个人热点（频段选 2.4GHz 兼容性更好），本机连上这个热点
-2. 在那台设备上打开车联，选「百度CarLife+」通道的「无线连接」
-3. 本机点「开始连接」
+## 连接
 
-地址不需要手填：连着对方热点时默认网关就是它，本机先探网关，再扫一遍本机所在的
-`/24`（只探 7240，48 路并发，约 1.5 秒）。扫描结果写在日志的 `Scanned N addresses on port 7240`
-那一行。
+**角色先厘清**：CarOne = 车机端（HU），接收画面；手机上的车联 App（Car+ 车联 / CarWith /
+Jovi InCar / 荣耀车联，或百度 CarLife+）= CarLife 手机端，产生画面并开端口。本项目的界面与
+提示里，"车联 App" 一律指后者，不要把两者混为一谈。
 
-扫不到就隔两秒再扫一遍，一直找下去，直到用户自己停 —— 手机侧的 CarLife 只会监听、不会反向
-连车机，所以守着自己的端口等是白等。
+车机端连出去、手机端监听，七条通道端口：
 
-本机没有 `com.oplus.ocar` 时，首次连接会直接问要不要切到「手动连接」（只问一次，之后可在设置里改）。
+| 通道 | 车机端（本应用） | 手机端（车联 App） | 内容 |
+| --- | --- | --- | --- |
+| CMD | 7200 | 7240 | 握手、命令、心跳 |
+| VIDEO | 8200 | 8240 | H.264（AES/ECB 密文） |
+| MEDIA | 9200 | 9240 | 媒体 PCM |
+| TTS | 9201 | 9241 | 播报 PCM |
+| VR | 9202 | 9242 | 语音识别 |
+| TOUCH | 9300 | 9340 | 触摸 / 按键 |
+| DATA | — | 9440 | 辅助数据 |
+
+点「开始连接」后若停在「等待车联 App」，去手机上的车联 App 点一次「连接」即可：
+7240 开始监听后本应用自动接上。本机自连与局域网桥接走的是同一套端口，桥接时把
+"车联 App 所在的那部手机"换成局域网地址即可。
+
+浏览器投屏在「车机适配」里开启 Tesla 兼容：打开手机热点让车机连上，车机浏览器访问
+`http://6.6.6.6:5678`，地址与端口都可在设置里改。
+
+---
+
+## 兼容性说明
+
+- 只实现百度 CarLife+ 协议（各品牌车联经它传输画面），不含 CarPlay / iAP2 / 蓝牙发现
+- 触摸目前为单指；非标准 Android 工程，Android Studio 只能当普通目录看
+- R8 混淆后崩溃栈要用 `build/mapping.txt` retrace
+- 分辨率 / 帧率 / 触摸参数按实测调，换 ROM 或车联版本可能要重调
+
+---
 
 ## 构建
 
-工程**不用 Gradle**，构建链是一串手写的 shell + JVM 工具：
-
-```
-kotlinc 编译 → d8 转 dex → aapt2 打资源与清单 → R8 混淆 → zipalign → apksigner 签名
-```
-
-需要 JDK 21+、Android SDK（platforms 35/36、build-tools 35）、Python 3、bash（Windows 上是 Git Bash）。
-
-```bash
-# 1) 拉依赖：media3 的 jar + Kotlin 编译器本体（约 70MB，只需一次）
-./fetch-deps.sh
-
-# 2) 出包
-./build.sh
-#    → dist/CarLinkMonitor-0.2.0.apk
-```
-
-工具链位置都可以用环境变量覆盖，默认值是开发机的路径：
+| 工具 | 用途 |
+| --- | --- |
+| JDK 21+ | Kotlin / Java 编译 |
+| Android SDK（platforms 35/36、build-tools 35） | aapt2 / apksigner / zipalign |
+| Python 3、bash | 构建与自测脚本 |
+| media3、Kotlin 编译器 | 由 `fetch-deps.sh` 下载，不入库 |
 
 ```bash
-export JDK_HOME="C:/Program Files/Java/jdk-22"
-export ANDROID_SDK_ROOT="D:/Android/Sdk"
-export PYTHON=python
+./fetch-deps.sh && ./check.sh && ./build-test.sh && ./build.sh
 ```
 
-**签名**：`build.sh` 首次运行会在 `keystore/carlinkmonitor.jks` 生成密钥（该目录不进版本库）。
-要沿用已有签名，把原来的 jks 放到这个位置即可 —— Android 不认换过签名的包，
-覆盖安装会失败，只能先卸载旧版（版本号相同也会失败）。**这个文件请自行备份**，
-它不在版本库里，删了就只能换签名。
+产物落在 `dist/`。签名密钥首次构建时生成，务必备份（见[快速开始](#快速开始)）。
 
-**版本号**：改 `build.sh` 里 `VCODE` 一行，末段 +1（`VNAME = <VMAJOR>.<VMINOR>.<VCODE - VBASE>`）。
-`VCODE` 同时是 Android 的 versionCode，覆盖安装只认它，必须单调递增 —— 开新的次版本时
-`VMINOR` +1、`VBASE` 抬到这一版的 `VCODE`，而不是把 `VCODE` 调小。
-构建过程会改写 `Ver.kt`（写入版本名与构建时刻），所以出包后工作区会显示它有改动，属正常。
+---
 
-## 开发
+## 仓库结构与文档
 
-改完代码先跑最快的那个（只编译、不打包，48 kt → 124 classes，几秒出结果）：
+| 路径 | 内容 |
+| --- | --- |
+| `app/src/main/kotlin/io/github/taksssss/carone/` | 全部 Kotlin 源码 |
+| `test/` | PC 端纯逻辑自测；`build-test.sh` 只编 `LOGIC` 数组点名的类，新增可自测类需同步加入 |
+| `native/rtc/` | WebRTC 直通的原生代码 |
+| `build.sh` / `check.sh` / `build-test.sh` / `fetch-deps.sh` | 构建与自测链 |
 
-```bash
-./check.sh
-```
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更
+- [`CLAUDE.md`](CLAUDE.md) — 项目约定与关键不变量（贡献者请先读）
 
-再跑 PC 端纯逻辑自测（不碰 Android 运行时，438 项断言，覆盖帧率判据、尺寸换算、
-重采样、混音、触摸负载这些不出现在真机日志里的逻辑）：
+---
 
-```bash
-./build-test.sh
-```
+## 致谢
 
-出包前把 `build/classes`、`build/dex` 移到 `build/_old/` —— 脚本按小批删除，
-一次删掉上千个 `.class` 会撞上系统的批量删除保护。
+- [WheelPlay](https://github.com/fython/wheelplay) — 浏览器与 WebRTC 直通的主要参考
+- [Coui](https://github.com/suqi8/coui) — 界面设计参考
+- media3 / ExoPlayer — 备用解码路线；libdatachannel / MbedTLS / libSRTP — 构建原生库时拉取
 
-新加一个纯逻辑类想进自测，把它加进 `build-test.sh` 的 `LOGIC` 清单（那里点名的类
-才参与编译，依赖 Android 运行时的类进不去）。
-
-## 代码结构
-
-```
-app/src/main/
-├── AndroidManifest.xml
-├── kotlin/com/taksss/carlinkmonitor/
-│   ├── CarlifePlusLink.kt     握手 + 七通道生命周期 + 分辨率协商（最长的一个文件）
-│   ├── CarlifeChannel.kt      七条通道的端口/头长常量
-│   ├── CarlifeFrame.kt        帧头编解码与分帧
-│   ├── Pb.kt                  手写的 protobuf 读写（协议命令体全靠它）
-│   ├── Aes.kt / RsaKey.kt     部分通道的载荷加密
-│   ├── CarlifeTouch.kt        触摸/按键注入
-│   ├── TouchMap.kt            屏幕坐标 → 视频像素坐标
-│   ├── CarPlusLauncher.kt     拉起 Car+
-│   ├── AvcStream.kt           Annex-B 分帧、SPS/PPS 补全、关键帧判定
-│   ├── H264Sps.kt             SPS 解析（拿真实编码分辨率）
-│   ├── H264Decoder.kt         本地 MediaCodec 路线
-│   ├── M3Decoder.kt           media3 路线（+ M3VideoSource / PtsClock / SpeedTrim）
-│   ├── LiveLoadControl.kt     自定义 LoadControl（m3 起播与追赶参数）
-│   ├── CodecPicker.kt         解码器挑选
-│   ├── EncodeSize.kt          编码分辨率口径（对齐、方向、兜底）
-│   ├── WatchGate.kt           首帧看门狗门禁（纯逻辑）
-│   ├── FpsHint.kt             帧率提示判据（纯逻辑）
-│   ├── DbgActivity.kt         唯一的 Activity：四个页面、解码调度、日志、返回与画中画
-│   ├── HomeScreen.kt / SettingsScreen.kt / AboutScreen.kt
-│   ├── Pager.kt               自绘左右滑动容器
-│   ├── Ui.kt                  Coui 设计令牌与控件工厂
-│   ├── M3Icon.kt              自绘路径图标（含一个迷你 SVG path 解析器）
-│   ├── KeepAliveService.kt    前台服务 + 常驻通知
-│   ├── AppLog.kt / Crash.kt / LogPack.kt   日志与日志导出
-│   └── Prefs.kt / Ver.kt      偏好与构建信息
-└── res/                       启动图标（adaptive icon）与通知小图标
-```
-
-`test/` 下是 PC 端自测：`build-test.sh` 只编 `LOGIC` 数组点名的纯逻辑类，
-所以**新增可自测的类要同时加进那个数组**。
-
-## 协议要点
-
-排障时最常查的几条，都是实机对出来的结论：
-
-**七条通道**（端口、头长写在 `CarlifeChannel.kt`）：
-
-| 通道 | 端口 | 内容 |
-|---|---|---|
-| CMD | 7240 | 握手、命令、心跳。唯一会重试并在失败时中止的通道 |
-| VIDEO | 8240 | H.264（Annex-B，body 是 AES/ECB 密文） |
-| MEDIA | 9240 | 音乐/媒体 PCM（**只计数，不处理**） |
-| TTS | 9241 | 播报 PCM（**只计数，不处理**） |
-| VR | 9242 | 语音识别 |
-| TOUCH | 9340 | 8 字节头 + 触摸/按键事件 |
-| DATA | 9440 | 辅助数据。失败只记 warn，不中止 |
-
-**分辨率**：`0x18007` 是 HU 声明尺寸的唯一出口，只影响下一次握手。真正的闸门在
-`0x18052` 的特征配置里 —— `DISABLE_RESOLUTION_OPTION=1` 会让引擎改用「车机分辨率」，
-把宽压回 1920。对齐只需要偶数（YUV 4:2:0 的色度要求），8 对齐会白丢最多 6 个像素。
-
-首页「投屏画面」那一行点开选尺寸档：
-
-| 档位 | 报出去的尺寸 | 什么时候用 |
-|---|---|---|
-| 缩放分辨率 | 同一比例，最长边压到 1920（1920×880） | **默认**（没选过就是它），排第一 |
-| 屏幕分辨率 | 屏幕原生（如 2772×1272），不限制长宽 | 要全分辨率就选它，选过一直沿用 |
-| 随车联设置 | 车机端自己的档位（学到的那一对） | 它不接受我们报的尺寸时自动切 |
-
-**`0x18007` 只发前三个字段**（8 字节）。第 9 位 `needAdapterScreen` 一开就废触控：
-引擎按自己那一档渲染再适配，输入坐标系跟着变，表现是「画面在动、点什么都没反应」。
-
-**分帧**靠 `first_mb_in_slice == 0` 判「新的一张图」，不看块边界 —— 一个块里可以塞两张图，
-一张图也可以跨块。
-
-**触摸坐标是视频像素域**，不是屏幕坐标；尺寸取 SPS > `0x10008` > 请求值三级回退。
-缺 UP 事件会让引擎的事件闩卡住，所以 DOWN 之前若上一笔手势还没结束，要先补一个 UP。
-
-**`0x10008` / `0x10026` 的 body 是密文**，必须先解密再解析。
-
-## 已知限制
-
-- 只实现 CarLife+ 这一套协议，不含 CarPlay / iAP2 / 蓝牙发现。
-- 非标准 Android 工程：没有 Gradle 与 `build.gradle`，Android Studio 打开只能当普通目录看，
-  没有资源索引与自动补全。
-- 开了 R8 混淆，崩溃栈要拿 `build/mapping.txt` 做 retrace 才能读。
-- ColorOS 的模糊/凝光走 `com.oplus.view` 下的 boot classpath 私有 API，第三方拿不到；
-  底栏的磨砂是用公开的 `RenderNode` + `RenderEffect` 自己搭的（GPU 实时模糊，见
-  `Frosted.kt` / `Backdrop.kt`）。
-- 分辨率、帧率、触摸这几处的参数都是按实测行为调的，换 ROM 或换 Car+ 版本可能要重调。
-- 单指触摸；协议本身也只带单触点。
-- 手动连接模式连的是普通 CarLife 手机端（非 Car+），握手时序可能与 Car+ 有细微差别，
-  真机没覆盖到的机型要留日志。
-- **音频按「连的是谁」分流**：判据是实际连上的对端地址（`peerIsLocal()`），不看设置里的模式。
-  局域网连另一台设备时，声音从对端过来、这台机器不发声，所以由本应用解码播放；
-  本机自连（127.0.0.1）时音频本来就在同一台机器里，再解一遍纯属多余，所以一个字节都不处理，
-  并**强制提醒**（没有「不再提醒」）去车机端关掉「互联通道传输音频」。
-  调试模式下投屏页有一颗「本机音频」开关，可以让本机自连也出声（验证音频链路用）。
-- 音频的抖动缓冲比「低延迟」取向更深一点：队列 3 秒、声卡缓冲 2×min（真观测到欠载才升到 3×）、
-  视频 staging 30 帧。**丢一帧 P 帧就会花到下一张关键帧（最长 4 秒）**，所以宁可多缓一点。
-  队列堆起来不是靠丢弃压延迟，而是让主轨轻微加速（1.03~1.10x，不变调）把多余的量播掉，
-  目标深度 200ms；播报期间主轨一律不变速，免得把实时送来的语音吃掉。
-- 通话 / 切后台回来之后的输出恢复走「固定 400ms 静默 + 立刻重建一条新轨」，
-  **不做递增退避**：等待本身会被播放头看门狗当成故障证据，越等越判越慢。
-
-## 开发日志
-
-`docs/DEVLOG.md` 是逐轮开发记录（136 章），保留了每一次改动的原因、现场日志片段
-和被推翻的推断。上面的「协议要点」都是从那里提炼出来的结论。
-
-面向使用者的版本变更写在 [`CHANGELOG.md`](CHANGELOG.md)（一行一条，按新增 / 优化 / 修复排列）：
-0.1.0 是首个对外版本（全功能），0.2.0 只写相对 0.1.0 的**净变化**（最终状态，
-不列中间的逐轮修补）。
+---
 
 ## 许可
 
-MIT，见 `LICENSE`。协议实现参考公开资料与实机抓包，与百度、OPPO 无关，非官方组件。
+[GPL-3.0](./LICENSE)。CarLife 协议实现参考公开资料与实机抓包，与百度、各车联厂商无关，
+非官方组件。

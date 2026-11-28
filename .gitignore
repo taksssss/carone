@@ -14,6 +14,7 @@ keystore/
 # 本地临时文件
 .tmp/
 .workbuddy/
+node_modules/
 
 # 编辑器 / 系统
 .idea/
@@ -35,3 +36,6 @@ captures/
 
 # 面向用户的纯文本更新记录（只随发布包分发，不进版本库）
 更新日志.txt
+
+# 逐轮开发日志：内部资料，不进版本库
+docs/DEVLOG.md

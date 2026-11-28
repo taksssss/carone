@@ -44,7 +44,7 @@ Peer* peer(jlong handle) { return reinterpret_cast<Peer*>(handle); }
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_create(JNIEnv* env, jobject owner, jstring profile, jboolean hevc) {
+Java_io_github_taksssss_carone_RtcNative_create(JNIEnv* env, jobject owner, jstring profile, jboolean hevc) {
     auto p = std::make_unique<Peer>();
     try {
         static std::once_flag logging;
@@ -97,18 +97,18 @@ Java_com_taksss_carlinkmonitor_RtcNative_create(JNIEnv* env, jobject owner, jstr
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_begin(JNIEnv* env, jobject, jlong handle) {
+Java_io_github_taksssss_carone_RtcNative_begin(JNIEnv* env, jobject, jlong handle) {
     try { check(rtcSetLocalDescription(peer(handle)->pc, "offer")); } catch (const std::exception& e) { fail(env, e); }
 }
 extern "C" JNIEXPORT void JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_answer(JNIEnv* env, jobject, jlong handle, jstring sdp) {
+Java_io_github_taksssss_carone_RtcNative_answer(JNIEnv* env, jobject, jlong handle, jstring sdp) {
     const char* text = env->GetStringUTFChars(sdp, nullptr);
     int result = rtcSetRemoteDescription(peer(handle)->pc, text, "answer");
     env->ReleaseStringUTFChars(sdp, text);
     try { check(result); } catch (const std::exception& e) { fail(env, e); }
 }
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_send(JNIEnv* env, jobject, jlong handle, jbyteArray frame, jbyteArray parameters, jlong timestamp) {
+Java_io_github_taksssss_carone_RtcNative_send(JNIEnv* env, jobject, jlong handle, jbyteArray frame, jbyteArray parameters, jlong timestamp) {
     auto p = peer(handle);
     if (!rtcIsOpen(p->track)) return false;
     auto data = env->GetByteArrayElements(frame, nullptr);
@@ -123,13 +123,13 @@ Java_com_taksss_carlinkmonitor_RtcNative_send(JNIEnv* env, jobject, jlong handle
     return result >= 0;
 }
 extern "C" JNIEXPORT void JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_destroy(JNIEnv* env, jobject, jlong handle) {
+Java_io_github_taksssss_carone_RtcNative_destroy(JNIEnv* env, jobject, jlong handle) {
     std::unique_ptr<Peer> p(peer(handle));
     if (p) p->dispose(env);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_sendNative(JNIEnv* env, jobject, jlong handle, jlong frameHandle, jbyteArray parameters, jlong timestamp) {
+Java_io_github_taksssss_carone_RtcNative_sendNative(JNIEnv* env, jobject, jlong handle, jlong frameHandle, jbyteArray parameters, jlong timestamp) {
     auto p = peer(handle);
     if (!rtcIsOpen(p->track)) return false;
     auto frame = reinterpret_cast<wheelplay::VideoBuffer*>(frameHandle);
@@ -150,7 +150,7 @@ Java_com_taksss_carlinkmonitor_RtcNative_sendNative(JNIEnv* env, jobject, jlong 
 
 extern "C" int wheelplaySrtpStats(int, int64_t*);
 extern "C" JNIEXPORT jlongArray JNICALL
-Java_com_taksss_carlinkmonitor_RtcNative_srtpStats(JNIEnv* env, jobject, jlong handle) {
+Java_io_github_taksssss_carone_RtcNative_srtpStats(JNIEnv* env, jobject, jlong handle) {
     int64_t counters[6]{};
     if (wheelplaySrtpStats(peer(handle)->track, counters) < 0) return nullptr;
     auto result = env->NewLongArray(6);

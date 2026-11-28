@@ -1,4 +1,4 @@
-# R8 混淆规则（车联小屏）。0.1 之后第五轮起，build.sh 的 dex 步骤从 D8 换成 R8：
+# R8 混淆规则（CarOne）。0.1 之后第五轮起，build.sh 的 dex 步骤从 D8 换成 R8：
 # 压缩 + 混淆 + 优化一步到位，映射表输出到 build/mapping.txt（崩溃报告 retrace 用）。
 #
 # standalone R8 **不解析 manifest**（AGP 才会自动生成四大件的 keep），
@@ -12,13 +12,13 @@
 
 # ------------------------------------------------------------ ① manifest 组件
 # manifest 里写的是全类名，系统按名字实例化 —— 重命名 = 开机即崩。
--keep class com.taksss.carlinkmonitor.DbgApp
--keep class com.taksss.carlinkmonitor.DbgActivity
+-keep class io.github.taksssss.carone.DbgApp
+-keep class io.github.taksssss.carone.DbgActivity
 # KeepAliveService 同上：通知按钮的 PendingIntent 里写的是它的全类名
 # （Intent(ctx, KeepAliveService::class.java)），改名 = 点按钮就
 # ActivityNotFoundException。下面的 * extends android.app.Service 通配
 # 本来也能兜住，显式写一条是防止以后有人收窄那条通配。
--keep class com.taksss.carlinkmonitor.KeepAliveService
+-keep class io.github.taksssss.carone.KeepAliveService
 
 # 兜底：以后再加 Activity/Service/Receiver/Provider 不用回来改这里。
 # View 那条是给将来可能出现的自定义 View（XML  inflate 走两参构造）留的。
@@ -44,7 +44,7 @@
 # LiveLoadControl：M3Deps.loadControlHoles 按类名反射拿到它，再按
 # LoadControl 接口的方法名逐个 getMethod 解析。类名或方法名被改，
 # 每个方法都报 "not implemented"，一样是静默退回本地解码。
--keep class com.taksss.carlinkmonitor.LiveLoadControl { *; }
+-keep class io.github.taksssss.carone.LiveLoadControl { *; }
 
 # guava 的 AbstractFuture 静态初始化里按字段名反射
 # （getDeclaredField("value"/"listeners"/"waiters") 拿 Unsafe 偏移）。
@@ -121,10 +121,10 @@
 -dontwarn androidx.media3.**
 
 # ------------------------------------------------------------ ⑤ WebRTC 直通轨道
-# JNI 按「包名 + 类名 + 方法名」找符号（`Java_com_taksss_carlinkmonitor_RtcNative_*`），
+# JNI 按「包名 + 类名 + 方法名」找符号（`Java_io_github_taksssss_carone_RtcNative_*`），
 # 类被改名之后 native 侧就找不到它了 —— 症状是 `UnsatisfiedLinkError`，一开画面就崩。
--keep class com.taksss.carlinkmonitor.RtcNative { *; }
--keepclasseswithmembernames class com.taksss.carlinkmonitor.RtcNative { native <methods>; }
+-keep class io.github.taksssss.carone.RtcNative { *; }
+-keepclasseswithmembernames class io.github.taksssss.carone.RtcNative { native <methods>; }
 
 # ------------------------------------------------------------ ⑥ WebRTC —— 旧实现已移除
 # 0.3.2 把明文链路改成了 JPEG 图片流，WebRTC 整条删除（连同 12MB 的 .so）。

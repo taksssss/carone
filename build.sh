@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 车联小屏（独立应用）构建：Kotlin + 手写 Android UI，零 Gradle、零第三方 UI 库。
-# 产物：dist/CarLinkMonitor-<版本>.apk
+# CarOne（独立应用）构建：Kotlin + 手写 Android UI，零 Gradle、零第三方 UI 库。
+# 产物：dist/CarOne-<版本>.apk
 #
 # 步骤：kotlinc 编译 → d8 转 dex → aapt2 打资源与清单 → R8 混淆 → 对齐 → 签名。
 # 不依赖 Gradle：所有输入（kotlinc、media3 的 jar、android.jar）都在固定位置。
 #   · 只带 CarLife 那套逻辑，不带 iAP2 / CarPlay / 蓝牙
 #
-# targetSdk 36（Android 16）/ minSdk 32（Android 12L），包名 com.taksss.carlinkmonitor。
+# targetSdk 36（Android 16）/ minSdk 32（Android 12L），包名 io.github.taksssss.carone。
 # 32 没有 OnBackInvokedDispatcher —— 返回走 onBackPressed()（见 DbgActivity 里那条）
 #
 # 构建前先跑一次 fetch-deps.sh（拉 media3 的 jar 与 kotlinc 到 libs/、tools/）。
@@ -27,42 +27,27 @@ ANDROID_JAR="$SDK_WIN/platforms/android-36/android.jar"
 # 签名密钥放在 keystore/ 而不是 build/：build/ 会被清掉，密钥跟着丢就等于换了签名，
 # 升级安装会失败（要先卸载旧版本）。这个目录不进版本库。
 #
-# 文件名 / 别名 / 口令都跟着应用名走（carlinkmonitor）。这三样只是「怎么找到那把钥匙」，
-# **不影响证书本身** —— 证书 DN 才是签名的一部分，所以 DN 仍写 CN=CarLifeDbg：
-# 改它等于换一把新证书，已装的包就再也覆盖不上去（只能先卸载）。
+# 文件名 / 别名 / 口令沿用改名前的 carlinkmonitor，避免换签名；这三样只是
+# 「怎么找到那把钥匙」，不影响证书本身。证书 DN 仍是 CN=CarLifeDbg：
+# 改 DN 等于换一把新证书，已装的包就再也覆盖不上去（只能先卸载）。
 KS="$ROOT_WIN/keystore/carlinkmonitor.jks"
 # 改名前的文件名。别的机器上还留着旧名字时自动搬过来，免得重新生成一把新钥匙。
 KS_LEGACY="$ROOT_WIN/keystore/cldbg.jks"
 KS_ALIAS="carlinkmonitor"
 KS_PASS="carlinkmonitor"
-OUT="$ROOT_WIN/build/CarLinkMonitor.apk"
+OUT="$ROOT_WIN/build/CarOne.apk"
 PY="${PYTHON:-python}"
 
 # 版本号
-#   VCODE   构建号，同时是 Android 的 versionCode：覆盖安装只认它，必须单调递增。
-#   VMAJOR / VMINOR  显示版本的前两段，功能层面换档时才动。
-#   VBASE   「当前 MAJOR.MINOR.0 那一版的 VCODE」。
+#   VCODE   构建号，即 Android versionCode；覆盖安装只认它，必须单调递增。
+#   VMAJOR / VMINOR  显示版本的前两段。
 #   VNAME = <VMAJOR>.<VMINOR>.<VCODE - VBASE>
-#
-#   日常只改 VCODE 一行 → 末段 +1。开了新的次版本（例如 0.2.0）就把 VMINOR +1、
-#   把 VBASE 抬到这一版的 VCODE、VCODE 本身继续往上加（versionCode 不能倒退）。
-#   构建时刻由 Ver.STAMP（精确到分钟）记录，出问题时看启动日志第一行（关于页不再显示）。
-VMAJOR=0
-VMINOR=3
-# 0.2.0 定稿（第 91 章）：把基准点抬到当前 VCODE，显示版本回到 0.2.0。
-# VCODE 不倒退 —— 覆盖安装只认它。
-# 0.2.0 定稿后的若干轮修补：**显示版本仍写 0.2.0，但每次出包都要 +1 VCODE**
-# （用户 2026-11-07 明确要求：说 0.3.0 之前名字不动，versionCode 可以变）。
-# 做法是把基准点一起抬 —— VNAME 只由 VCODE - VBASE 决定，两者同进同退。
-#
-# 0.3.0（2026-11-11 起）：VMINOR +1，基准点抬到 144 —— 显示版本正式变成 0.3.0。
-# 0.3.0 期间的日常出包仍是「VCODE / VBASE 一起 +1」，名字保持 0.3.0。
-#
-# 0.3.1（2026-11-18 起，用户指定「小修版本」）：**VBASE 停在 228，只涨 VCODE**。
-# VNAME = VMINOR.(VCODE - VBASE)，差 1 就是 0.3.1；之后每次出包两者一起 +1，
-# 差值不变，名字就一直是 0.3.1。
-VBASE=237
-VCODE=240
+# 日常出包 VCODE 与 VBASE 同步 +1，末段保持不变；版本换档时调整前两段并把
+# VBASE 抬到当前 VCODE。构建时刻写入 Ver.STAMP，启动日志第一行可见。
+VMAJOR=1
+VMINOR=0
+VBASE=322
+VCODE=322
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -81,7 +66,7 @@ fi
 "$PY" - "$ROOT" "$VNAME" "$STAMP" <<'PY'
 import io, os, re, sys
 root, vname, stamp = sys.argv[1], sys.argv[2], sys.argv[3]
-base = root + "/app/src/main/kotlin/com/taksss/carlinkmonitor/Ver."
+base = root + "/app/src/main/kotlin/io/github/taksssss/carone/Ver."
 p = base + ("kt" if os.path.exists(base + "kt") else "java")
 s = io.open(p, encoding="utf-8").read()
 s = re.sub(r'VERSION = "[^"]*"', 'VERSION = "%s"' % vname, s)
@@ -90,19 +75,19 @@ io.open(p, "w", encoding="utf-8", newline="\n").write(s)
 print("    Ver.VERSION = %s / STAMP = %s" % (vname, stamp))
 PY
 
-# 2) 应用名归一化：**只留「车联小屏」**，版本号不再写进桌面图标名。
+# 2) 应用名归一化：**只留「CarOne」**，版本号不再写进桌面图标名。
 #    版本号在关于页由 Ver.VERSION 显示、启动日志第一行也有 STAMP，图标名里再写一遍
 #    是冗余的；而 ColorOS 大图标（2×2）会把名字显示得更大、更容易截断。
-#    这一步做成"幂等归一化"：无论上一个包留下什么后缀，都压回「车联小屏」。
+#    这一步做成"幂等归一化"：无论上一个包留下什么后缀，都压回「CarOne」。
 "$PY" - "$ROOT" <<'PY'
 import io, re, sys
 root = sys.argv[1]
 p = root + "/app/src/main/AndroidManifest.xml"
 s = io.open(p, encoding="utf-8").read()
-s2 = re.sub(r'android:label="车联小屏[^"]*"', 'android:label="车联小屏"', s)
+s2 = re.sub(r'android:label="CarOne[^"]*"', 'android:label="CarOne"', s)
 if s2 != s:
     io.open(p, "w", encoding="utf-8", newline="\n").write(s2)
-print("    应用名 → 车联小屏（版本号不进图标名，见关于页 / 启动日志）")
+print("    应用名 → CarOne（版本号不进图标名，见关于页 / 启动日志）")
 PY
 
 echo "==> [1/6] 清理"
@@ -258,6 +243,6 @@ fi
   | grep -E "^package|launchable-activity|application-label:" | head -4
 ls -la "$OUT"
 
-DIST="$ROOT_WIN/dist/CarLinkMonitor-$VNAME.apk"
+DIST="$ROOT_WIN/dist/CarOne-$VNAME.apk"
 mkdir -p "$ROOT/dist"
 cp -f "$OUT" "$DIST" && echo "==> 已复制：$DIST"

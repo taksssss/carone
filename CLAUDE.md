@@ -1,15 +1,20 @@
 # CLAUDE.md
 
-给 AI 助手（以及未来的自己）的项目上下文。**改代码前先把这一页读完**，它能省掉
-一整天重复踩坑的时间。逐轮的原因、现场日志与被推翻的推断在
-[`docs/DEVLOG.md`](docs/DEVLOG.md)（136 章），这里只留结论。
+给贡献者（含 AI 助手）的项目上下文：动手前先读这一页，了解本仓库刻意维持的取舍与结论。
 
 ## 项目是什么
 
-**车联小屏（CarLinkMonitor）**：把一台 Android 手机当成「车机（HU）」，
-以 HU 身份接在百度 CarLife+ 与本机之间，显示 Car+ 编好的 H.264 画面、把触摸反向注入。
+**CarOne**：把一台 Android 设备当成百度 CarLife 的**车机端（HU）**，
+接收手机端送来的 CarLife 画面（H.264）并显示、把触摸反向注入手机端。
+手机端的画面源可能是官方百度 CarLife+，也可能是各品牌自带车联经 CarLife+ 通道送出的画面：
+OPPO / 一加 / 真我 → Car+ 车联，小米 / 红米 → CarWith，vivo / iQOO → Jovi InCar，
+荣耀 → 荣耀车联。画面源可以在同一部手机（本机自连），也可以在局域网内另一部手机（桥接）。
 
-- 包名 `com.taksss.carlinkmonitor`，minSdk 33 / targetSdk 36，Kotlin 48 个文件约 2.4 万行
+角色术语（全项目统一）：**本应用 = 车机端**；手机上运行、产生画面的车联 App
+（Car+ 车联 / CarWith / Jovi InCar / 荣耀车联 / 百度 CarLife+）= **手机端**。界面文案里
+"车联 App" 一律指后者，不要与车机端混淆。
+
+- 包名 `io.github.taksssss.carone`，minSdk 32 / targetSdk 36，Kotlin 73 个文件约 3.6 万行
 - **零 Gradle、零 androidx** → 没有 R 类，取资源一律 `resources.getIdentifier`
 - 唯一第三方依赖 media3（备用解码路线），jar 由 `fetch-deps.sh` 下载，不入库
 
@@ -17,16 +22,16 @@
 
 ```bash
 ./fetch-deps.sh     # 首次：拉 media3 jar + kotlinc 本体（约 70MB，不入库）
-./check.sh          # 只编译：48 kt → 124 classes，最快的反馈
-./build-test.sh     # PC 端纯逻辑自测：438 项断言（不碰 Android 运行时）
+./check.sh          # 只编译：73 kt → 179 classes，最快的反馈
+./build-test.sh     # PC 端纯逻辑自测：约 660 项断言（不碰 Android 运行时）
 ./build.sh          # 出包：aapt2 → R8 → zipalign → apksigner，产物落 dist/
 ```
 
 出包前先把 `build/classes`、`build/dex` `mv` 到 `build/_old/`（脚本按小批删，
 一次删掉上千个 .class 会撞上系统保护）。
 
-**版本号**：`build.sh` 里的 `VCODE` / `VBASE` 必须**同时** +1，`VNAME = 0.2.(VCODE-VBASE)`。
-0.2.0 期间每次出包都是 0.2.0，靠 versionCode 覆盖安装（当前 141）。
+**版本号**：`build.sh` 里的 `VCODE` 是 Android versionCode，出包必须单调递增；
+`VNAME` 由 `VMAJOR.VMINOR.(VCODE-VBASE)` 算出。当前发布版本 1.0.0。
 `Ver.kt` 由 `build.sh` 覆盖生成，不要手改。
 
 ## 代码地图
@@ -66,14 +71,15 @@
   这是本项目唯一的强制风格项，`grep '!!'` 应当只在注释里出现。
 - 后台线程与长生命周期回调里**必须兜住 `Throwable`**：未捕获异常会杀掉整个进程。
   空 catch 必须写一行注释说明「为什么可以忽略」，`catch (ignored: Throwable)` 的命名就是这个意思。
-- 线程必须命名（`carlinkmonitor-*`），调线程优先级进 `setThreadPriority`。看日志时靠名字定位。
+- 线程必须命名（`carone-*`），调线程优先级进 `setThreadPriority`。看日志时靠名字定位。
 - 公开函数与类写 KDoc，但**写「为什么」不写「是什么」** —— 代码已经说了它做什么，
   注释要留下的是「为什么不是另一种做法」，这一仓库的注释密度就是这么来的。
 - 字符串拼接的 `+` 留在行尾（见下）。
 
-## 硬约束（每一条都对应一次事故）
-- **本应用永远是车机侧**，连出去；不要再写「bind 7240 等对端连入」（两边互等、60 秒零帧）。
-- **Car+ 不会自己开端口**，界面上一律叫「车机端」，日志里可以留 `Car+`。
+## 关键不变量（改动前务必确认）
+- **本应用永远是车机端（HU）**，连出去；不要再写「bind 7240 等对端连入」（两边互等、60 秒零帧）。
+- **手机端的车联 App 不会自己开端口**：要点「开始连接」后等它监听 7240，本应用才接得上。
+  该 App 在界面上一律叫「车联 App」（它是手机端），本应用自己才是「车机端」；日志里可留 `Car+`。
 - 触摸：整笔从 `ACTION_DOWN` 起就走复合通道；多指是**一条消息带两个坐标**（字段 4/5）；
   收尾必须先 `POINTER_UP` 再 `ACTION_UP`；MOVE 带索引会被整条丢弃。
 - 越界效果**只用系统 Stretch Overscroll**，自定义回弹试过七轮全失败（`OverScroller` 到边速度已归零）。

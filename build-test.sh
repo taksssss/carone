@@ -19,8 +19,8 @@ if [ -z "$PY_BIN" ]; then
   exit 1
 fi
 PYW="$(cygpath -m "$PY_BIN")"
-SRC_DIR="$ROOT/app/src/main/kotlin/com/taksss/carlinkmonitor"
-TEST_DIR="$ROOT/test/kotlin/com/taksss/carlinkmonitor"
+SRC_DIR="$ROOT/app/src/main/kotlin/io/github/taksssss/carone"
+TEST_DIR="$ROOT/test/kotlin/io/github/taksssss/carone"
 OUT="$ROOT/build/test-classes"
 
 ROOT_WIN="$(cygpath -m "$ROOT")"
@@ -61,8 +61,8 @@ PY
 # 纯逻辑类：不碰 UI / Activity / media3 渲染器的一批
 LOGIC=(
   CarlifeChannel CarlifeFrame Pb Aes RsaKey CarlifePlusLink CarPlusLauncher CarlifeTouch TouchMap
-  LanPeers LanAddresses
-  EncodeSize FpsHint
+  LanPeers LanAddresses VendorDetect
+  EncodeSize FpsHint AudioRouteHint AudioOutFormat ResDisplay RtcRelink Stun StunCandidate IceFallback TeslaVpnGate CastGate CapturePolicyGate AudioUsageGate AudioRouteGate
   LogPack
   AvcStream H264Sps CodecPicker CarlifeAudio LiveLoadControl PtsClock SpeedTrim
   PcmProbe Resample NavMix TtsStat WatchGate WebFrames
@@ -94,4 +94,4 @@ echo "--- javac (SelfTest) ---"
 
 echo "--- run ---"
 STDLIB="$(cygpath -m "$ROOT/libs/jar/kotlin-stdlib-2.1.20.jar")"
-"$JDK_WIN/bin/java.exe" -cp "$OUT_WIN;$ANDROID_JAR;$M3_CP;$STDLIB" com.taksss.carlinkmonitor.SelfTest
+"$JDK_WIN/bin/java.exe" -cp "$OUT_WIN;$ANDROID_JAR;$M3_CP;$STDLIB" io.github.taksssss.carone.SelfTest

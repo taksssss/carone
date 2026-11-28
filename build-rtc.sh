@@ -4,7 +4,7 @@
 # 为什么是原生的：浏览器要的是 WebRTC，而我们要**把对端的 H.264 原样塞进去**
 # （不重编码）。libwebrtc 的 Java 层不暴露这个入口，所以用 libdatachannel +
 # mbedTLS + libSRTP 自己做一条直通轨道 —— 这部分来自 wheelplay（GPLv3），
-# 见 native/rtc/NOTICE.md。
+# 出处与依赖许可见 README.md 的「致谢」。
 #
 # 用法：./build-rtc.sh
 #   产物：libs/jni/lib/arm64-v8a/libwheelplay-rtc.so（会被 build.sh 打进 APK）
