@@ -8,7 +8,7 @@
 
 角色术语（全项目统一）：**本应用 = 车机端**；手机上运行、产生画面的车联 App（Car+ 车联 / CarWith / Jovi InCar / 荣耀车联 / 百度 CarLife+）= **手机端**。界面文案里"车联 App"一律指后者，不要与车机端混淆。
 
-- 包名 `com.taksssss.carone`，minSdk 32 / targetSdk 36，Kotlin 73 个文件约 3.6 万行
+- 包名 `com.taksssss.carone`，minSdk 32 / targetSdk 36，Kotlin 109 个文件约 4.3 万行
 - **零 Gradle、零 androidx** → 没有 R 类，取资源一律 `resources.getIdentifier`
 - 唯一第三方依赖 media3（备用解码路线），jar 由 `fetch-deps.sh` 下载，不入库
 
@@ -16,14 +16,14 @@
 
 ```bash
 ./fetch-deps.sh     # 首次：拉 media3 jar + kotlinc 本体（约 70MB，不入库）
-./check.sh          # 只编译：73 kt → 179 classes，最快的反馈
-./build-test.sh     # PC 端纯逻辑自测：661 项断言（不碰 Android 运行时）
+./check.sh          # 只编译：109 kt → 322 classes，最快的反馈
+./build-test.sh     # PC 端纯逻辑自测：1018 项断言（不碰 Android 运行时）
 ./build.sh          # 出包：aapt2 → R8 → zipalign → apksigner，产物落 dist/
 ```
 
 出包前先把 `build/classes`、`build/dex` `mv` 到 `build/_old/`（脚本按小批删，一次删掉上千个 .class 会撞上系统保护）。
 
-**版本号**：`build.sh` 里的 `VCODE` 是 Android versionCode，出包必须单调递增；`VNAME` 由 `VMAJOR.VMINOR.(VCODE-VBASE)` 算出。当前发布版本 1.0.0。`Ver.kt` 由 `build.sh` 覆盖生成，不要手改。
+**版本号**：`build.sh` 里的 `VCODE` 是 Android versionCode，出包必须单调递增；`VNAME` 由 `VMAJOR.VMINOR.(VCODE-VBASE)` 算出。当前版本 1.5.0。`Ver.kt` 由 `build.sh` 覆盖生成，不要手改。
 
 ## 代码地图
 

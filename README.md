@@ -138,6 +138,8 @@ CarOne 是 **CarLife 车机端（HU）**，画面来自手机端的 CarLife 手�
 ## 致谢
 
 - [WheelPlay](https://github.com/fython/wheelplay) — 浏览器与 WebRTC 直通的主要参考
+- [CarWithin](https://github.com/xmz28/CarWithin) — 仪表投屏（车型档位、云摩/首驱/凯越/EasyConn 协议）移植自其 android-v1.0.10 分支，协议源码为 AGPL-3.0-only，版权归原作者及贡献者所有（详见相关源文件 SPDX 注释）；Yunmo 协议上游为 MOTO-HUB（Copyright 2026 Vincenzo Buonomano and contributors）
+- [OpenXPlay-Relay](https://github.com/OpenXPlay/OpenXPlay-Relay) — 可信 HTTPS 与 ACME DNS-01 的实现参考，AGPL-3.0
 - [Coui](https://github.com/suqi8/coui) — 界面设计参考
 - media3 / ExoPlayer — 备用解码路线；libdatachannel / MbedTLS / libSRTP — 构建原生库时拉取
 
