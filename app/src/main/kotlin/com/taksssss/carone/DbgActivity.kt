@@ -1,20 +1,23 @@
 package com.taksssss.carone
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PictureInPictureParams
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.Typeface
 import android.net.Uri
+import android.graphics.Outline
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -30,9 +33,11 @@ import android.text.style.UnderlineSpan
 import android.util.Rational
 import android.view.Gravity
 import android.view.MotionEvent
+import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -81,6 +86,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     @Volatile
     private var exporting = false
 
+    // 最近一次导出的日志包 Uri：日志面板「分享」按钮直接复用它，不需要再打一次包。
+    @Volatile
+    private var lastExportUri: Uri? = null
+    private var lastExportName = ""
+
     // 正在换 SurfaceView，期间会连锁触发两次 surface 回调。
     @Volatile
     private var rebuilding = false
@@ -103,6 +113,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     // ------------------------------------------------------------ 界面层
 
     private var prefs: Prefs? = null
+
+    /** 可信 HTTPS：私有存储、后台申请服务、界面状态。 */
+    private var publicNameStore: PublicNameStore? = null
+    private var publicNameService: PublicNameService? = null
+    @Volatile
+    private var publicNameStatus: PublicNameStatus = PublicNameStatus("off", "未开启")
+    /** 域名状态详情弹窗：打开时正文跟随状态变化实时刷新，不再是一张静态快照。 */
+    private var publicNameDetailDialog: android.app.Dialog? = null
+    private var publicNameDetailBody: TextView? = null
+    /** 自有域名导入：第一步选到的证书链 PEM，等第二步选私钥时一起落盘。 */
+    private var pendingCertPem: String? = null
+
     private var home: HomeScreen? = null
     private var settings: SettingsScreen? = null
     private var about: AboutScreen? = null
@@ -178,8 +200,31 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private var root: FrameLayout? = null
     private var surfaceView: SurfaceView? = null
 
+    // ---------------------------------------------------------- 仪表投屏
+    private var clusterP2p: ClusterP2p? = null
+    private var clusterSession: ClusterSession? = null
+    private var clusterScreen: ClusterScreen? = null
+    private var clusterOverlay: View? = null
+    private var clusterPeers: List<android.net.wifi.p2p.WifiP2pDevice> = emptyList()
+
+    /** 车联触控画面：同一路 AU 解到第二块 Surface，给车机本地看；触控发到手机端。 */
+    private var clusterPreviewDecoder: H264Decoder? = null
+    private var clusterPassthrough = false
+    private var clusterPreviewFullscreen = false
+    private var clusterPreviewLandscape = false
+    /** 手指正按住小屏预览：这一刻外层的滚动/侧滑返回都得让路，别把触控误判成翻页。 */
+    private var clusterPreviewTouching = false
+    /** 点击扫描后的状态保持窗口：这段时间内 P2P 状态文案不被回落成引导。 */
+    private var clusterScanHoldUntil = 0L
+    /** 扫到型号匹配的仪表时弹一次选择框；每轮扫描只弹一次。 */
+    private var clusterPickDialog: android.app.Dialog? = null
+    private var clusterPickShown = false
+
     // ---------------------------------------------------------- 浏览器模式
     private var web: WebBridge? = null
+
+    /** 0x10035 日志节流：歌词滚动只改 song，按歌手/专辑/封面大小认换曲。 */
+    private var lastMediaPageLogKey = ""
 
     private var browserOverlay: View? = null
 
@@ -241,6 +286,25 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 地址卡里的「HTTPS 端口」那一行。 */
     private var browserPortRow: Ui.Row? = null
+
+    /** 更多设置里的可信 HTTPS 行（状态变化时就地刷新）。 */
+    private var httpsModeRow: Ui.Row? = null
+    /** 证书来源提醒开关：仅内置自签模式下显示。 */
+    private var certSourceRemindRow: Ui.Row? = null
+    private var httpsProviderRow: Ui.Row? = null
+    private var httpsProviderSiteRow: Ui.Row? = null
+    private var httpsIpRow: Ui.Row? = null
+    private var httpsDomainRow: Ui.Row? = null
+    private var httpsTokenRow: Ui.Row? = null
+    private var httpsTermsRow: Ui.Row? = null
+    private var httpsImportRow: Ui.Row? = null
+    private var httpsStatusRow: Ui.Row? = null
+    private var httpsGuideRow: Ui.Row? = null
+    private var httpsApplyRow: Ui.Row? = null
+    /** 申请中才显示的「终止申请」行（DNS 等待最长 75 秒，不能让用户干等）。 */
+    private var httpsCancelRow: Ui.Row? = null
+    /** HTTPS 区块里「证书来源」以下各行前面的分隔线，按模式显隐时一起收起。 */
+    private val httpsRowsAfterMode = ArrayList<android.view.View>()
 
     /** 地址卡里的「HTTP 端口」那一行。 */
     private var browserHttpPortRow: Ui.Row? = null
@@ -332,6 +396,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     @Volatile
     private var videoKnown = false
+
+    /**
+     * Car+ 里手动改分辨率后，它会先按新尺寸编码但弹「确认修改分辨率」。
+     * 探测到 SPS 换成同方向新尺寸时，直接按新尺寸重连一次。
+     * 只做 3 秒节流、不做 key 去重：两个分辨率来回切都能各自触发。
+     */
+    private var spsSwitchAt = 0L
+    /** 已决定按新分辨率重连：旧会话余下的帧一律不喂解码器，避免先出一次画面（两次动画）。 */
+    @Volatile
+    private var awaitingResolutionReconnect = false
 
     /** 画面适配：[TouchMap.MODE_FIT] 适应 / [TouchMap.MODE_STRETCH] 拉伸。 */
     @Volatile
@@ -481,12 +555,66 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
+    /** 可信 HTTPS 的私有目录：不进备份，Token / ACME 密钥只落这里。 */
+    private fun noBackupDir(): java.io.File = try {
+        noBackupFilesDir
+    } catch (_: Throwable) {
+        filesDir
+    }
+
     private fun boot() {
         Crash.stage(this, "DbgActivity.onCreate: log-sink")
         attachLogSink()
         // 设置先于任何界面/方向决定。
         val p = Prefs(this)
         prefs = p
+        // 可信 HTTPS：私有 store 注入 Https，建后台申请服务并开机自动续期。
+        val store = PublicNameStore(noBackupDir())
+        publicNameStore = store
+        Https.attachStore(store, { p.httpsMode() })
+        // 域名/Token 以 Prefs 里两家各自独立的槽位为准（默认空），
+        // 把旧 store 里可能残留的值对齐掉，避免升级后还读着上一家的域名。
+        syncStoreConfig()
+        publicNameService = PublicNameService(
+            store = store,
+            http = UrlConnectionHttp(UrlConnectionHttp.userAgent("1.1")),
+            txt = CascadingTxtLookup(
+                UdpTxtLookup(),
+                DohTxtLookup(UrlConnectionHttp(UrlConnectionHttp.userAgent("1.1")))
+            ),
+            onStatus = { st ->
+                publicNameStatus = st
+                ui.post {
+                    // 每个阶段都刷状态行，让「卡在哪一步」实时可见。
+                    refreshPublicNameRow()
+                    // 详情弹窗开着时正文跟随状态刷新（点开后不再是静态快照）。
+                    if (publicNameDetailDialog?.isShowing == true) {
+                        publicNameDetailBody?.text = publicNameDetailText(st)
+                    }
+                    // 只有终态才重建地址卡：acquiring 阶段每推进一步都 removeAllViews
+                    // 重建一次没必要，也避免列表闪动。
+                    if (st.state == "ready" || st.state == "error" || st.state == "off") {
+                        browserAddrKey = ""
+                        refreshBrowserAddresses()
+                    }
+                    // 证书刚就绪：重启 HTTPS 服务让新证书生效（页面不会断，刷新即可）。
+                    if (st.state == "ready" && web != null) restartBrowserForCert()
+                }
+            },
+            addressOverride = {
+                // 自动模式：Tesla 兼容开着就用 Tesla 地址；显式选「跟随 Tesla」时无条件用它。
+                if (p.publicNameIpMode() == 1 || p.teslaCompat()) p.teslaAddress() else null
+            },
+            // 登记地址跟地址卡共用发现结果：VPN/P2P/移动网络不给域名登记，
+            // 否则域名指向只有手机自己能到的地址，车机打开就是别人的证书。
+            addressSource = { LanAddresses.discover(this) },
+            // 配置在申请途中被改：旧申请停掉后由这里再起一轮，避免「切域名没反应」。
+            scheduleRefresh = { Thread { publicNameService?.refresh() }.start() }
+        )
+        // 开机静默检查一次：免费域名模式下地址/证书可能已过期，后台补齐。
+        if (p.httpsMode() == 2 && store.config()?.complete == true) {
+            Thread { publicNameService?.refresh() }.start()
+        }
         // 日志默认一直记，调试开关只决定界面显示量。
         AppLog.setRecord(true)
         fitMode = if (p.fit() == Prefs.FIT_STRETCH) TouchMap.MODE_STRETCH else TouchMap.MODE_FIT
@@ -866,7 +994,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         old.delete()
     }
 
-    /** 首页/设置恒竖屏；投屏页按设置档位，自动档拿到 SPS 后按画面宽高比决定。Android 16+ 大屏会忽略锁定请求。 */
+    /**
+     * 浏览器页和仪表投屏页都是「车机上的那一页」：本机不出画面，
+     * 整页按首页 Coui 版式展示。竖屏、透明状态栏、进出动画都跟浏览器一致。
+     */
+    private fun castPageLikeBrowser(): Boolean {
+        val p = prefs ?: return false
+        return p.browserMode() || p.outputMode() == Prefs.OUTPUT_CLUSTER
+    }
+
+    /** 首页/设置恒竖屏；页面型输出（浏览器/仪表投屏）也恒竖屏。Android 16+ 大屏会忽略锁定请求。 */
     private fun applyOrientation() {
         val p = prefs
         // 画中画里不改方向：比例由 enterPip 的 aspectRatio 定。
@@ -874,8 +1011,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         val want: Int
-        if (page != PAGE_CAST || p == null || p.browserMode()) {
-            // 首页/设置竖屏；浏览器模式下投屏页只剩状态卡，也用竖屏。
+        if (clusterPreviewFullscreen) {
+            // 车联触控画面全屏：跟着用户选的横/竖走，不受页面型输出恒竖屏限制。
+            want = if (clusterPreviewLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            }
+        } else if (page != PAGE_CAST || p == null || castPageLikeBrowser()) {
+            // 首页/设置竖屏；浏览器/仪表投屏是页面型输出，投屏页也用竖屏。
             want = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {
             // 投屏页按设置的方向档；「自动」要等画面宽高，先横过去再竖回来。
@@ -1009,6 +1153,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 return
             }
             REQ_TESLA_VPN -> Unit
+            REQ_HTTPS_IMPORT -> {
+                handleHttpsCertPicked(resultCode, data)
+                return
+            }
+            REQ_HTTPS_KEY_IMPORT -> {
+                handleHttpsKeyPicked(resultCode, data)
+                return
+            }
             else -> return
         }
         if (resultCode == android.app.Activity.RESULT_OK) {
@@ -1109,8 +1261,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             applyLayerSize(force = true)
             ui.postDelayed({ applyLayerSize(force = true) }, 200)
         }
+        // 仪表档预览按画面比例内接：从 App 外切回来时容器尺寸可能先按旧值排了一帧，
+        // 画面会从中间闪一下再归位。收到前台立刻重排，并在下一帧补一次。
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            clusterScreen?.relayoutPreview()
+            ui.postDelayed({ clusterScreen?.relayoutPreview() }, 120)
+        }
         // 只压未握手的连接：0x18009 只发一次，握手后再压无意义。
-        link?.let { if (!surfaceReady && !it.videoStarted()) it.setHoldVideoAck(true) }
+        link?.let { if (!castSurfaceCanRender() && !it.videoStarted()) it.setHoldVideoAck(true) }
         if (pendingResWarn) {
             pendingResWarn = false
             ui.postDelayed({ maybeWarnResolution() }, 600)
@@ -1184,6 +1342,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (requestCode == 2) {
             maybeRegisterAutoLink()
         }
+        if (requestCode == 8102 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            ensureClusterP2p()
+            requestClusterScan()
+        }
     }
 
     override fun onPause() {
@@ -1193,7 +1357,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         leavingByUs = false
         // 不停止会话：CarLife+ 只允许一条会话，断了再连会被拒（第 3 轮只活 2 秒就是证据）。
         // 只把「编码器点火」压住，等 Surface 回来再放 —— 而且只在还没点火时才有意义。
-        link?.let { if (!it.videoStarted()) it.setHoldVideoAck(true) }
+        // 仪表档预览面还在就别压：它自己会放行，压一次就多等一轮 6 秒兜底。
+        link?.let { if (!it.videoStarted() && !castSurfaceCanRender()) it.setHoldVideoAck(true) }
         super.onPause()
     }
 
@@ -1276,7 +1441,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 // 不是主动退出（系统收走 / ROM 顺手 finish）—— 链路留给
                 // 下一个 Activity，只摘监听防泄漏。decoder / audio 停掉不影响
                 // 会话本身，新 Activity 会把它们重建并接回这条 link。
-                it.setListener(null)
+                // 覆盖安装 / task 重建时本实例 onDestroy 可能晚于新实例 onCreate，
+                // 按身份清：只摘自己挂的，别把新实例刚设的 listener 误清掉（否则
+                // 链路连上了 onState 却不回调，界面卡在首页）。
+                it.clearListenerIf(this)
                 AppLog.i(TAG, "Activity gone without quit: link kept alive (channels "
                         + it.connectedCount() + "/" + CHANNEL_COUNT + ")")
             }
@@ -1420,9 +1588,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun teslaActive(): Boolean =
         (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
 
-    /** 是否明文直服：Tesla 兼容生效（无「继续前往」）或已关 HTTP 自动跳转；其余明文请求 307。 */
+    /**
+     * 是否明文直服：域名就绪时按用户选的 HTTP 自动跳转来（选了就 307 跳 https）；
+     * 没域名时 Tesla 兼容生效强制明文（车机进不了 https）或用户关了跳转。
+     */
     private fun plainWanted(): Boolean =
-        teslaActive() || prefs?.httpRedirect() == false
+        (teslaActive() && activeHttpsDomain().isEmpty()) || prefs?.httpRedirect() == false
 
     /** 把 [plainWanted] 推到运行中的服务；plainServing 每条连接读入，下一跳生效，无需重建监听。 */
     private fun applyPlainServing() {
@@ -1572,6 +1743,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     }
 
     /** 换端口后必须重建监听：WebBridge 的端口是构造参数。 */
+    /** 证书更新后重启浏览器服务：只在浏览器模式开着时做，不弹端口提示。 */
+    private fun restartBrowserForCert() {
+        if (prefs?.browserMode() != true) return
+        stopBrowser()
+        startBrowser()
+        browserAddrKey = ""
+        refreshBrowserAddresses()
+        AppLog.i("HTTPS", "Browser HTTPS server restarted with the new certificate")
+    }
+
     private fun restartBrowserServer() {
         val wasOn = prefs?.browserMode() == true
         stopBrowser()
@@ -1752,14 +1933,16 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 开关与真实状态对齐（授权被撤时系统会让 running 变 false）
         teslaRowSwitch?.let { if (it.isChecked() != on) it.setChecked(on, false) }
         applyPlainServing()
-        // 这一行跟着 Tesla 状态变：Tesla 生效时强制关掉、点不动
+        // 这一行跟着 Tesla 状态变：Tesla 生效但没配域名时强制关掉、点不动；
+        // 域名就绪后放开，让用户自己选要不要跳 https。
+        val domainReady = activeHttpsDomain().isNotEmpty()
         httpRedirectRow?.let { row ->
-            val forced = on && running
+            val forced = on && running && !domainReady
             val show = (prefs?.httpRedirect() ?: false) && !forced
             row.toggle?.let { if (it.isChecked() != show) it.setChecked(show, false) }
             row.view?.alpha = if (forced) 0.45f else 1f
             val want = if (forced) {
-                "Tesla 兼容只跑明文，此项已自动关闭"
+                "Tesla 兼容未配域名，只跑明文，此项已自动关闭"
             } else if (show) {
                 "HTTPS 更流畅，首次需点「高级 → 继续前往」"
             } else {
@@ -1784,8 +1967,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         browserPortRow?.value?.text = "" + port
         browserHttpPortRow?.value?.text = "" + plainPort
         val t = teslaSubText ?: return
-        // Tesla 只认明文，地址一定是 http + 明文口。
-        val url = "http://" + addr + ":" + plainPort
+        // 域名就绪后，第 2 步就给车机打开可信 https 域名（跟地址卡首位一致）；
+        // 没域名时 Tesla 只认明文，给 http + Tesla 地址 + 明文口。
+        val domain = activeHttpsDomain()
+        val url = if (domain.isNotEmpty()) {
+            "https://" + domain + ":" + port
+        } else {
+            "http://" + addr + ":" + plainPort
+        }
         val text = when {
             !on -> "特斯拉、极氪等车机屏蔽私有网络，可尝试打开该模式。"
             running -> "① 打开手机热点，让车机连上这个热点\n" +
@@ -1825,6 +2014,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (au.size < 5) {
             return
         }
+        // 已决定按新分辨率重连：旧会话的帧绝不能先渲染出来，否则会先播一次
+        // 错画面的入场动画、重连后再播第二次。幕布保持盖着，等新会话第一帧。
+        if (awaitingResolutionReconnect) {
+            return
+        }
         try {
             // IDR 间隔是我们「切引擎/回前台后多久能出画」的唯一决定因素：
             // 解码器只认关键帧起步，P 帧再多也解不出东西。这一行把它变成可读的数字。
@@ -1841,16 +2035,46 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             val wh = H264Sps.findInAnnexB(au)
             if (wh != null && (wh[0] != videoW || wh[1] != videoH)) {
+                // 必须在 notePeerSize 之前取：它会把 encodeSize 改成新档位，之后再比就永远相等。
+                val asked = link?.encodeSize()
+                val sameDirection = asked != null && asked[0] > 0 && asked[1] > 0 &&
+                    EncodeSize.isLandscape(asked[0], asked[1]) ==
+                        EncodeSize.isLandscape(wh[0], wh[1])
+                val resolutionChanged = sameDirection && asked != null &&
+                    (asked[0] != wh[0] || asked[1] != wh[1])
                 videoW = wh[0]
                 videoH = wh[1]
                 videoKnown = true
                 prefs?.setLastCast(wh[0], wh[1])
-                AppLog.i(TAG, "SPS reports " + wh[0] + "x" + wh[1]
-                        + " (touch coordinates are mapped onto it)")
-                // SPS 是最可靠的「对端实际编了多大」：与我们请求的不一样，说明 Car+ 那边
-                // 有自己的分辨率档位（手动档位），记下来下轮跟随，别再跟它对着来。
+                AppLog.i(TAG, "SPS reports " + wh[0] + "x" + wh[1])
+                // SPS 是对端实际编码尺寸：与请求不同的同方向新尺寸 = 车联内改了分辨率。
                 link?.notePeerSize(wh[0], wh[1])
+                if (resolutionChanged) {
+                    val key = wh[0].toString() + "x" + wh[1].toString()
+                    val now = System.currentTimeMillis()
+                    // 只做 3 秒节流、不做 key 去重：两个分辨率来回切都能各自重连。
+                    if (now - spsSwitchAt >= 3000L) {
+                        spsSwitchAt = now
+                        AppLog.i(TAG, "Car+ switched resolution to " + key
+                                + " - reconnecting before rendering to skip the "
+                                + "unclickable confirm dialog and the second entry animation")
+                        // 先挡住旧会话的帧，再立刻重连；不等首帧播出来。
+                        awaitingResolutionReconnect = true
+                        ui.post {
+                            showCurtain()
+                            toast("正在切换分辨率到 " + key + "…")
+                            if (!quitting && linkWanted) {
+                                reconnectImpl(false)   // 保留刚学到的 peerOwnFormat
+                            } else {
+                                awaitingResolutionReconnect = false
+                            }
+                        }
+                        return   // 这一帧（带新 SPS）不喂解码器，错画面根本不出现
+                    }
+                }
                 decoder?.setVideoSize(wh[0], wh[1])
+                clusterPreviewDecoder?.setVideoSize(wh[0], wh[1])
+                clusterScreen?.relayoutPreview()
                 m3?.setVideoFormat(wh[0], wh[1], avc?.sps(), avc?.pps(), negFps())
                 // 新 SPS 到达当场认定改分辨率成功并清窗口：decoder 上报 crop 尺寸不再触发判重，必须在这里清。
                 if (sizePendingUntil > 0) {
@@ -1870,6 +2094,32 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     applyOrientation()       // 「自动」方向靠它决定横/竖
                     updateHomeRes()
                 }
+            }
+            // 车联触控画面：只要处于仪表投屏档，就把同一路 AU 解一份给车机本地看。
+            // 预览解码器独立于 clusterPass()，仪表未连接时也能收到第二路解码帧。
+            if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+                try {
+                    clusterPreviewDecoder?.setCodecConfig(avc?.sps(), avc?.pps())
+                    clusterPreviewDecoder?.feed(au)
+                } catch (t: Throwable) {
+                    AppLog.e(TAG, "Feeding the preview decoder failed", t)
+                }
+            }
+            if (clusterPass()) {
+                val key = AvcStream.startsWithIdr(au)
+                if (clusterPassthrough && clusterSession?.isPassthrough() == true) {
+                    // 直通：手机原始 Annex-B 直接封包送仪表，不经取帧面/重编码。
+                    clusterSession?.feedRaw(au, ts, key)
+                } else {
+                    // 重编码：解码到取帧面，交给仪表编码器或 JPEG 取帧器。
+                    try {
+                        decoder?.setCodecConfig(avc?.sps(), avc?.pps())
+                        decoder?.feed(au)
+                    } catch (t: Throwable) {
+                        AppLog.e(TAG, "Feeding the instrument decoder failed", t)
+                    }
+                }
+                return
             }
             if (browserPass()) {
                 // 参数集每张关键帧都补发一次：页面晚连或 MSE 重试才不会拿不到参数集；页面侧幂等。
@@ -2353,10 +2603,6 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             AppLog.i(TAG, "Round $round ended ($why"
                     + "): resetting decoders, waiting for the next round")
-            // 对端收掉会话算一次新协商机会，补充自动重握名额。
-            if (autoRelearnLeft < 1) {
-                autoRelearnLeft = 1
-            }
             resetStream()
             if (!linkWanted) {
                 // 已主动断开（这一轮只是对端把收尾做完）：VPN 一起还回去
@@ -2455,25 +2701,39 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                         + " (next start asks for it right away)"
             else "Stopped following the saved peer resolution profile "
                     + "(the size itself is kept so the menu can offer it back)")
-            if (ww > 0 && hh > 0 && autoRelearnLeft > 0 && linkWanted && !quitting) {
-                // 学到新对端档位时自动重握一次，带新尺寸避开「需要确认修改分辨率」的点不动确认框。
-                autoRelearnLeft--
-                AppLog.i(TAG, "The peer has its own profile: re-handshaking once with "
-                        + ww + "x" + hh + " so the car stops asking to confirm the resolution")
-                hint("车联用的是手动档位，按它的 " + ww + "x" + hh + " 重新握手一次")
-                // 700ms 是「等着别太急」和「别让那个歪画面挂在屏幕上太久」的折中：
-                // 0x10008 之后对端已经把这一轮的编码器建好了，隔太久只换来更长的闪。
-                ui.postDelayed({
-                    if (!quitting && linkWanted) {
-                        reconnectImpl(false)
-                    }
-                }, 700)
-            }
         }
     }
 
-    /** 还允许几次自动重握：连接/重连各 1 次、对端收会话补到 1；有上限避免档位抖动导致不停重连。 */
-    private var autoRelearnLeft = 1
+    override fun onMediaInfo(info: CarlifeMediaInfo) {
+        fun b64(s: String): String = android.util.Base64.encodeToString(
+                s.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+        val art = info.art?.takeIf { it.isNotEmpty() }?.let {
+            android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+        } ?: "-"
+        val cmd = "MI ${b64(info.song)} ${b64(info.artist)} ${b64(info.album)} $art ${info.durationSec} ${info.mode}"
+        // 浏览器档的媒体信息只推给网页，由网页的 navigator.mediaSession 显示在系统层；
+        // 原生不再注册浏览器档的媒体会话，避免和网页抢系统媒体面板。
+        web?.broadcast(cmd)
+        // 歌词滚动时 0x10035 每帧都来，只改 song；按歌手/专辑/封面大小判断换曲，
+        // 只有换曲才记一条，避免日志刷屏。广播照常每帧发。
+        val logKey = info.artist + "|" + info.album + "|" + (info.art?.size ?: 0)
+        if (logKey != lastMediaPageLogKey) {
+            lastMediaPageLogKey = logKey
+            AppLog.i(TAG, "CarLife media info -> page: " + info.song
+                    + " / " + info.artist + " / " + info.album)
+        }
+    }
+
+    override fun onMediaProgress(ms: Int) {
+        // 0x10036 每秒一条，顺带把音乐模块状态带上：车联侧暂停/恢复时 0x10026
+        // 不一定及时到（或晚于页面），网页靠这条每秒校准一次播放图标，不用干等。
+        val st = if (link?.mdMusicRunning() == true) 1 else 0
+        web?.broadcast("MP " + ms + " " + st)
+    }
+
+    override fun onMediaPlaybackState(playing: Boolean) {
+        web?.broadcast("MS " + (if (playing) 1 else 0))
+    }
 
     /** 两次催 Car+ 的最小间隔：太频繁会把前台刷成一团。 */
     private val CAR_PLUS_NUDGE_MS = 6000L
@@ -3093,6 +3353,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 pickOutputMode(anchor)
             }
 
+            override fun onPickInstrument(anchor: View) {
+                pickInstrument(anchor)
+            }
+
             override fun onAutoConnect(v: Boolean) {
                 setAutoConnect(v, "home")
             }
@@ -3156,6 +3420,14 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 prefs?.setShowCastExit(v)
                 armCastExitFade()
                 AppLog.i(TAG, "Cast exit button -> " + (if (v) "on" else "off"))
+            }
+
+            override fun onCastKeepAwake(v: Boolean) {
+                prefs?.setCastKeepAwake(v)
+                // 正在投屏时立刻生效，不用退出重进；CPU/WiFi 锁不受这个开关影响。
+                if (page == PAGE_CAST) keepScreenOn(v)
+                AppLog.i(TAG, "Cast keep-awake -> " + (if (v) "on" else "off"))
+                hint(if (v) "投屏时屏幕保持常亮" else "投屏时允许系统按超时息屏")
             }
         })
         settings = st
@@ -3267,7 +3539,19 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         showPage(PAGE_HOME)
         // 上次退出时是浏览器模式：启动就把它接上，不必先进一次投屏页。
         // 放在 showPage 之后 —— 帧泵要绑的 SurfaceView 是在建界面时创建的。
-        ui.post { syncBrowserMode() }
+        ui.post {
+            syncBrowserMode()
+            // 上次退出时是仪表投屏：首页那两行设置也要跟着收起。
+            home?.setScreenRowsVisible(
+                prefs?.outputMode() != Prefs.OUTPUT_CLUSTER,
+                prefs?.outputMode() == Prefs.OUTPUT_CLUSTER
+            )
+            home?.setInstrument(ClusterModel.at(prefs?.clusterModel() ?: 0).title)
+            // 上次退出时是仪表投屏：把仪表页与 P2P 一起接回来。
+            if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+                syncClusterMode()
+            }
+        }
     }
 
     /** 让一层避开系统栏（只用于竖屏的首页与设置页）。 */
@@ -3340,6 +3624,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         head.addView(rec, smallLp())
         head.addView(panelButton("复制") { copyLog() }, smallLp())
         head.addView(panelButton("导出") { exportLogs() }, smallLp())
+        head.addView(panelButton("分享") { shareLastExport() }, smallLp())
         head.addView(panelButton("清空") { clearLogs() }, smallLp())
         head.addView(panelButton("关闭") { hideLog() }, smallLp())
         panel.addView(head)
@@ -3390,7 +3675,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 协商帧率（`0x10008` 的 field 3）；还没协商到时是 0 = 不知道。 */
     private fun negFps(): Int = link?.videoFormat()?.getOrNull(2) ?: 0
 
-    /** 屏幕常亮只跟投屏页走；画中画也保持常亮。 */
+    /** 屏幕常亮只跟投屏页走；画中画也保持常亮。投屏页是否常亮由「投屏保持常亮」开关决定。 */
     private fun keepScreenOn(on: Boolean) {
         try {
             if (on) {
@@ -3408,22 +3693,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (p != prev) {
             dismissAsk()
         }
-        // 进浏览器页要放"逆过程"动画：首页这一帧之后就 GONE 了，先拍下来
-        if (p == PAGE_CAST && prev != PAGE_CAST && prefs?.browserMode() == true) {
-            enterHomeBmp?.recycle()
-            enterHomeBmp = snapshotOf(pager)
-        }
         page = p
         if (p == PAGE_CAST) {
-            // 投屏页：这块屏不能黑 —— 它现在就是车机的中控屏
-            keepScreenOn(true)
+            // 投屏页：默认这块屏不能黑（它现在就是车机的中控屏）；用户关掉「投屏保持常亮」时放开。
+            keepScreenOn(prefs?.castKeepAwake() ?: true)
+            // 本地投屏要一直推画面：申请 CPU/WiFi 锁，别让手机按超时自动息屏把投屏掐了。
+            // 浏览器/仪表投屏是页面型输出，锁由 WebBridge 那条路管，这里只管本地投屏。
+            if (!castPageLikeBrowser()) {
+                PlaybackWakeLock.acquire()
+            }
             // 投屏页：三页与底栏整块收起来，画面吃满整屏
             pager?.visibility = View.GONE
             navBar?.view?.visibility = View.GONE
             castLayer?.visibility = View.VISIBLE
             // 投屏页底色黑，其余跟随主题；浏览器模式用页面底色。
             root?.setBackgroundColor(
-                if (prefs?.browserMode() == true) Ui.SURFACE else Color.BLACK
+                if (castPageLikeBrowser()) Ui.SURFACE else Color.BLACK
             )
             // 本地投屏右上角退出按钮：每次进投屏页重置半透明、3 秒后变清晰
             armCastExitFade()
@@ -3432,6 +3717,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             ui.removeCallbacks(castExitFade)
             // 首页 / 设置 / 关于：放开常亮，让系统照常息屏
             keepScreenOn(false)
+            // 从本地投屏离开才释放（浏览器模式的锁由 WebBridge 自己管，别在这里抢先释放）。
+            if (prev == PAGE_CAST && !castPageLikeBrowser()) {
+                PlaybackWakeLock.releaseSoon()
+            }
             castLayer?.visibility = View.GONE
             pager?.visibility = View.VISIBLE
             navBar?.view?.visibility = View.VISIBLE
@@ -3473,9 +3762,20 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 浏览器模式：进来就把服务和帧泵对齐 —— Surface 可能在别处被换过
             // （换分辨率、切后台回来），旧引用抓不到帧，必须按当前这块重挂。
             syncBrowserMode()
-            // 从别页进来时播反向动画；旋转/换主题不播。
-            if (prev != PAGE_CAST && prefs?.browserMode() == true) {
-                enterBrowserPageAnimated()
+            // 进场动画（与返回相反）：新页从右推入，首页在底下左退变暗、动画结束收起。
+            // 旋转/换主题重建（prev==PAGE_CAST）不播，避免整页重建时闪一下。
+            if (prev != PAGE_CAST && castPageLikeBrowser()) {
+                val slide = castLayer
+                val reveal = pager
+                if (slide != null && reveal != null) {
+                    reveal.visibility = View.VISIBLE
+                    navBar?.view?.visibility = View.VISIBLE
+                    // 必须同步设起点：castLayer 上面已 VISIBLE，若等 post 到下一帧才把
+                    // translationX 推到 w，中间那帧会看到它停在屏幕中间 —— 返回后第二次
+                    // 进投屏页尤其明显（首次 Surface 无内容看不出）。playEnterAnim 第一行
+                    // 就同步设好起点，所以这里直接调用，不再 post。
+                    playEnterAnim(slide, reveal, hideRevealOnEnd = true)
+                }
             }
         }
         if (p == PAGE_HOME) {
@@ -3538,9 +3838,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         }
     }
 
-    /** 该页是否显示系统栏：只有真正的投屏页（非浏览器模式）隐藏。 */
+    /** 该页是否显示系统栏：只有本机真正出画面的投屏页隐藏；浏览器/仪表投屏都是页面。 */
     private fun systemBarsWanted(): Boolean =
-        !(page == PAGE_CAST && prefs?.browserMode() != true)
+        !clusterPreviewFullscreen && (page != PAGE_CAST || castPageLikeBrowser())
 
     /** 首页按「链路真实状态」重画 —— 运行与否看 [linkWanted]，不看建链线程此刻在哪一步。 */
     private fun refreshHome() {
@@ -3703,6 +4003,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     private fun maybeWarnFps() {
         val p = prefs ?: return
+        // 仪表投屏不弹帧率提醒：帧率由仪表协议/车联侧决定，这里测到的低帧不代表手机推流有问题。
+        if (p.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            AppLog.i(TAG, "Frame-rate hint skipped: cluster output")
+            return
+        }
         if (saidFpsWarn) {
             return
         }
@@ -3950,14 +4255,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                       else "User pressed CONNECT")
         linkWanted = true
         carPlusOpened = false
-        // 主动连接 = 新一轮协商：允许（最多一次）「学到对端档位后自动重握」，
-        // 见 onPeerProfile 里那段注释。
-        autoRelearnLeft = 1
         // 先全量复位：stopConnect 只断链，旧 AvcStream/关键帧/时间轴会让重连后黑屏；resetStream 换新并把计数清零。
         resetStream()
         // 上一轮已经把 0x18009 发出去了，holdVideoAck 变成 false。新一轮的握手与 Surface
         // 是两回事，必须重新压住，否则第一个 IDR 会落在「还没有 Surface」的时刻。
-        lk.setHoldVideoAck(!surfaceReady)
+        lk.setHoldVideoAck(!castSurfaceCanRender())
         // 按当前方向重算尺寸；不清学到的对端档位（清了会撞手动档位弹确认框）。换方向/长按需重新谈。
         syncEncodeSize()
         showCurtain()               // 盖掉上一轮留在屏幕上的那一帧
@@ -4000,16 +4302,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 停止/断开在后台线程做：半关+等对端收尾放主线程会卡几百毫秒。
      *  @param andThen 断开收尾完成后在主线程执行（切换输出方式用它接重连）。 */
-    private fun stopConnect(andThen: (() -> Unit)? = null) {
+    private fun stopConnect(stayOnPage: Boolean = false, andThen: (() -> Unit)? = null) {
         val lk = link ?: return
         linkWanted = false
         // 主动断开收掉一切后台；按 Home 回桌面不断链也不撤通知。
         KeepAliveService.stop(this)
         // 停浏览器服务与唤醒锁，否则断开后页面还能连、CPU/WiFi 锁一直拿着。
         stopBrowser()
+        stopClusterSession("user stop")
         stopAllBackground("user stop")
         carPlusOpened = false
         showCurtain()
+        // 首页状态直接切换（不再有高度动画）：动画在部分车机偶发卡顿，已整体取消。
         home?.setState("正在断开", "等待对端完成连接收尾", 1, "请稍候", false)
         val t = Thread({
             lk.disconnect("user stop")
@@ -4026,7 +4330,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 videoKnown = false
                 // 投屏断开 = Tesla 那个 VPN 没用了：关掉，别一直占着 VPN 槽位
                 stopTeslaCompatOnDisconnect("cast stopped")
-                if (page == PAGE_CAST) {
+                // 静默重连（换型号/通路）：页面不回首页，截图和会话原地重来。
+                if (page == PAGE_CAST && !stayOnPage) {
                     showPage(PAGE_HOME)
                 } else {
                     refreshHome()
@@ -4061,6 +4366,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ui.postDelayed({ ensureCastVideo() }, 1200)
         ui.postDelayed({ maybeWarnResolution() }, 1400)
         ui.postDelayed({ maybeWarnFps() }, 1800)
+        // 仪表投屏：路由已核对就直接起投屏会话。
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            val route = clusterP2p?.lastRoute()
+            if (route != null) {
+                startClusterSession(route)
+            } else {
+                ui.post { clusterScreen?.setStatus("点击扫描仪表") }
+                // 扫描可能发生在进页之前（首页就建了 P2P）：进页时把已发现的设备补弹出来。
+                ui.post { maybeOfferClusterDevices() }
+            }
+        }
     }
 
     /** 投屏页画面巡检（最多 10 秒）：Surface 未就绪换新 SurfaceView，就绪但解码器没跑则起解码器。 */
@@ -4196,7 +4512,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun cardTextPadH(): Int = Ui.dp(this, (Ui.PAGE_MARGIN + 4).toFloat())
 
     /** 一条地址：等宽、主色。 */
-    private fun addrUrlView(e: LanAddresses.Entry): TextView {
+    private fun addrUrlView(e: LanAddresses.Entry, picked: BrowserAddrPick.Pick?): TextView {
         val pad = cardTextPadH()
         val v = TextView(this)
         v.setTextColor(Ui.PRIMARY)
@@ -4205,23 +4521,22 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         v.textSize = 14f
         v.typeface = Typeface.MONOSPACE
         v.setPadding(pad, Ui.dp(this, 12f), pad, Ui.dp(this, 2f))
-        // 一律显示 http 入口（默认关自动跳转即明文直服）；显示 https 则没有这个余地。
-        v.text = "http://" + e.address + ":" + browserHttpPort()
+        // 入口第一条走优先级选择，其余地址仍是 http://IP。
+        v.text = picked?.url ?: ("http://" + e.address + ":" + browserHttpPort())
         return v
     }
 
     /** 地址说明顶格独立成行，不加缩进。 */
-    private fun addrHintView(e: LanAddresses.Entry): TextView {
+    private fun addrHintView(e: LanAddresses.Entry, picked: BrowserAddrPick.Pick?): TextView {
         val pad = cardTextPadH()
         val v = TextView(this)
         v.setTextColor(Ui.ON_SURFACE_VARIANT)
         v.textSize = 12f
         v.setPadding(pad, 0, pad, Ui.dp(this, 12f))
-        // Tesla 那条要说明白「为什么是 http」：它不是我们偷懒，是车机进不了 https
-        v.text = if (e.plain) {
-            "Tesla 兼容地址（明文，无需点击证书）"
-        } else {
-            browserReach(e.kind) + "（" + e.iface + "）"
+        v.text = when {
+            picked?.hint?.isNotEmpty() == true -> picked.hint
+            e.plain -> "Tesla 兼容地址（明文，无需点击证书）"
+            else -> browserReach(e.kind) + "（" + e.iface + "）"
         }
         return v
     }
@@ -4231,50 +4546,98 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         browserEntries().ifEmpty { listOf(LanAddresses.loopbackOnly()) }
 
     /** 地址行与免证书入口用同一次地址发现结果刷新，保证同一台机器同一个 IP。 */
+    /**
+     * 当前生效的可信 HTTPS 域名（空串表示没有）：
+     * 免费域名=ACME 状态里的域名（仅 ready），自有域名=用户填的，自签=空。
+     * 地址卡、Tesla 第 2 步地址、明文直服判据都用它，避免各处判据漂移。
+     */
+    private fun activeHttpsDomain(): String = when (prefs?.httpsMode() ?: 0) {
+        2 -> if (publicNameStatus.state == "ready") publicNameStatus.domain else ""
+        1 -> prefs?.ownDomain().orEmpty()
+        else -> ""
+    }
+
     private fun refreshBrowserAddresses() {
         val all = browserEntriesNow()
         // 默认只给排第一的那条（与 wheelplay 的取法一致：排好序取第一个），
         // 点一下才展开其余 —— 多行会把卡片撑得很高，而多数时候第一条就通
         val base = if (browserUrlExpanded) all else all.take(1)
-        // Tesla 生效时只显示固定地址，点「查看全部」才铺开局域网地址。
-        val teslaOn = (prefs?.teslaCompat() ?: false) && TeslaVpnService.running
+        // Tesla 开关一开就以 Tesla 地址为入口（不管 VPN 是否真生效）；域名就绪时把
+        // https 证书就绪时，无论 Tesla 兼容开没开，首位都显示 https 域名；
+        // 其余地址（Tesla 兼容地址 / 局域网地址）照常排在下面，不再被域名盖掉。
+        val teslaOn = prefs?.teslaCompat() ?: false
         val teslaEntry = LanAddresses.Entry(
             "热点", prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS,
             LanAddresses.Kind.HOTSPOT, true, plain = true
         )
-        val shown = when {
-            !teslaOn -> base
-            browserUrlExpanded -> listOf(teslaEntry) + all
-            else -> listOf(teslaEntry)
+        val activeDomain = activeHttpsDomain()
+        val domainReady = activeDomain.isNotEmpty()
+        // shown 的每条：first=是否显示为 https 域名入口，second=对应的地址条目。
+        // 默认只显示一条：域名就绪就只显示 https 域名（不再同时摆 IP），
+        // 点「查看全部」展开后才把 Tesla 地址 / 局域网 IP 列出来。
+        val shown = ArrayList<Pair<Boolean, LanAddresses.Entry>>()
+        if (domainReady) {
+            shown.add(true to (base.firstOrNull() ?: LanAddresses.loopbackOnly()))
+            if (browserUrlExpanded) {
+                if (teslaOn) shown.add(false to teslaEntry)
+                all.forEach { shown.add(false to it) }
+            }
+        } else if (teslaOn) {
+            shown.add(false to teslaEntry)
+            if (browserUrlExpanded) all.forEach { shown.add(false to it) }
+        } else {
+            base.forEach { shown.add(false to it) }
         }
         val list = browserAddrList
         if (list != null) {
-            val key = shown.joinToString(" ") { it.address + (if (it.plain) "p" else "") } + "#" + all.size +
+            val key = shown.joinToString(" ") { (if (it.first) "https" else "") + it.second.address +
+                    (if (it.second.plain) "p" else "") } + "#" + all.size +
                     (if (browserUrlExpanded) "+" else "")
             if (key != browserAddrKey) {
                 browserAddrKey = key
                 list.removeAllViews()
-                for ((i, e) in shown.withIndex()) {
+                for ((i, item) in shown.withIndex()) {
                     if (i > 0) {
                         // 条目之间一条灰线：两三条地址挨在一起时，光换行分不清
                         // 哪句说明属于哪个 IP
                         Ui.divider(list, this)
                     }
-                    list.addView(addrUrlView(e))
-                    list.addView(addrHintView(e))
+                    val picked = if (item.first) {
+                        BrowserAddrPick.pick(
+                            teslaOn = false, teslaAddress = "",
+                            httpsReady = true, domain = activeDomain,
+                            lanAddress = item.second.address,
+                            httpPort = browserHttpPort(), httpsPort = browserPort()
+                        )
+                    } else if (i == 0 && teslaOn) {
+                        BrowserAddrPick.pick(
+                            teslaOn = true,
+                            teslaAddress = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS,
+                            httpsReady = false, domain = "",
+                            lanAddress = item.second.address,
+                            httpPort = browserHttpPort(), httpsPort = browserPort()
+                        )
+                    } else {
+                        null
+                    }
+                    list.addView(addrUrlView(item.second, picked))
+                    list.addView(addrHintView(item.second, picked))
                 }
             }
         }
         val more = browserAddrToggle
         if (more != null) {
-            if (all.size > 1) {
+            // N 要数展开后真正列出的条目：局域网候选 + 域名入口 + Tesla 地址。
+            val count = BrowserAddrPick.addressCount(all.size, domainReady, teslaOn)
+            if (count > 1) {
                 more.visibility = View.VISIBLE
-                more.text = if (browserUrlExpanded) "收起"
-                else "查看全部 " + all.size + " 个地址"
+                more.text = if (browserUrlExpanded) "收起" else "查看全部 $count 个地址"
             } else {
                 more.visibility = View.GONE
             }
         }
+        // 登记 IP 选「自动」时，副标题要跟着当前网络地址自动变化。
+        httpsIpRow?.value?.text = publicNameIpName(prefs?.publicNameIpMode() ?: 0)
     }
 
     /** 网络类型能否连上：车机浏览器与本机须在同一可用局域网；Wi-Fi/网线/热点可，VPN/移动/P2P 基本不行。 */
@@ -4295,40 +4658,101 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun browserHttpPort(): Int =
         prefs?.browserHttpPort() ?: WebBridge.DEFAULT_HTTP_PORT
 
-    /** 首页「输出方式」：投屏画面 / 浏览器。 */
+    /** 首页「输出方式」：投屏画面 / 浏览器 / 仪表投屏。 */
     private fun pickOutputMode(anchor: View) {
-        // 选项只留名字；首页标题两种模式都叫「投屏画面」，输出方式名字故意不同。
-        val items = arrayOf("本地投屏", "浏览器")
-        val cur = if (prefs?.browserMode() == true) 1 else 0
+        val items = arrayOf("本地投屏", "浏览器", "仪表投屏")
+        val cur = prefs?.outputMode() ?: Prefs.OUTPUT_CAST
         Ui.dropdown(this, anchor, items, cur) { idx ->
-            val browser = idx == 1
-            if (prefs?.browserMode() == browser) {
-                // 选的还是当前那个：不重启服务、也不弹框。
-                // 地址在「浏览器」那一页上写着（点主页面的输出方式就能看到），
-                // 这里再弹一个「已开启 + 地址」纯属重复。
+            if (cur == idx) {
                 return@dropdown
             }
-            // 连着时先完整断开再切再连：半断开（reconnect）不重置 linkWanted/后台/解码器，
-            // 对端没回 FIN 被强杀后端口不重绑，新一轮会连不上。手动「断开→切换→重连」无此问题。
-            if (castingLive()) {
+            if (idx == Prefs.OUTPUT_CLUSTER && prefs?.clusterDisclaimerSeen() != true) {
+                showClusterDisclaimer()
+            }
+            // 三种输出方式统一「先完整断开再进入」：linkWanted 覆盖已发起但还没连上的半开会话，
+            // 那种状态下手机侧可能还留着上一次的会话，直接切模式会连上却不来数据。
+            if (link != null && (linkWanted || castingLive())) {
                 stopConnect {
-                    applyOutputMode(browser)
+                    applyOutputMode(idx)
                     startConnect()
                 }
             } else {
-                applyOutputMode(browser)
+                applyOutputMode(idx)
             }
         }
     }
 
-    /** 应用输出方式：落盘、刷首页标签、起停浏览器服务。重连由调用方决定。 */
-    private fun applyOutputMode(browser: Boolean) {
-        prefs?.setBrowserMode(browser)
-        AppLog.i(TAG, "Output mode -> " + (if (browser) "browser (compressed frames over WSS)"
-                                           else "cast screen"))
-        home?.setOutput(if (browser) "浏览器" else "本地投屏")
+    /** 首次选仪表投屏时的实验性说明：两个选项，只有「不再提醒」才记住。 */
+    private fun showClusterDisclaimer() {
+        val url = "https://github.com/xmz28/CarWithin"
+        val body = SpannableString(
+            "仪表投屏协议主要参考开源项目 CarWithin 实现，尚未进行真车测试，" +
+                "可能出现无法出画、连接失败或显示异常。请选择与仪表实际型号相符的档位试用。\n\n" +
+                "项目地址：github.com/xmz28/CarWithin"
+        )
+        linkifyGuide(body, "github.com/xmz28/CarWithin", url)
+        try {
+            Ui.alert(this, "仪表投屏说明", body,
+                arrayOf("不再提醒", "继续试用"),
+                arrayOf(Runnable { prefs?.setClusterDisclaimerSeen(true) }, null), 1,
+                maxDp = 560, fillCardWidth = true)
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Cluster disclaimer failed: " + t.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * 首页「仪表型号」：先选好再连，避免连上后才发现分辨率不对。
+     * 切换时重连一次让手机按新型号的分辨率重新协商。
+     */
+    private fun pickInstrument(anchor: View) {
+        val cur = prefs?.clusterModel() ?: 0
+        // 品牌-车型二级目录，与仪表页型号选择器一致（顺序对齐 CarWithin instrumentBrands）。
+        Ui.dropdownBrands(this, anchor, ClusterBrands.brands, ClusterModel.at(cur)) { idx ->
+            if (idx == cur) {
+                return@dropdownBrands
+            }
+            prefs?.setClusterModel(idx)
+            val model = ClusterModel.at(idx)
+            home?.setInstrument(model.title)
+            clusterScreen?.setModel(model)
+            syncEncodeSize()
+            // 只有会话确实发起过才重连换分辨率；没连就只把尺寸备好，别顺手拉起 Car+。
+            if (linkWanted || castingLive()) {
+                reconnect(relearn = true)
+                hint("已选 " + model.title + "，正在按新分辨率重连…")
+            } else {
+                hint("已选 " + model.title + "，下次连接按此分辨率握手")
+            }
+        }
+    }
+
+    /** 输出方式显示名；首页那行和提示都用它，别再散落字符串字面量。 */
+    private fun outputName(mode: Int): String = when (mode) {
+        Prefs.OUTPUT_BROWSER -> "浏览器"
+        Prefs.OUTPUT_CLUSTER -> "仪表投屏"
+        else -> "本地投屏"
+    }
+
+    /** 应用输出方式：落盘、刷首页标签、起停对应服务。重连由调用方决定。 */
+    private fun applyOutputMode(mode: Int) {
+        val p = prefs ?: return
+        p.setOutputMode(mode)
+        // 本地投屏/仪表投屏不能占着媒体会话，否则 CarWith / JoviInCar 的媒体卡片会异常。
+        KeepAliveService.syncMediaSession()
+        AppLog.i(TAG, "Output mode -> " + outputName(mode))
+        home?.setOutput(outputName(mode))
+        home?.setScreenRowsVisible(mode != Prefs.OUTPUT_CLUSTER, mode == Prefs.OUTPUT_CLUSTER)
+        home?.setInstrument(ClusterModel.at(prefs?.clusterModel() ?: 0).title)
         syncBrowserMode()
-        hint(if (browser) "已切到浏览器模式，正在重新连接…" else "已改回投屏画面，正在重新连接…")
+        syncClusterMode()
+        // 页面型输出与本地投屏的状态栏/方向不同：模式一换就重算，不等下次进页。
+        syncSystemBars()
+        applyOrientation()
+        if (mode == Prefs.OUTPUT_CLUSTER) {
+            ui.post { clusterScreen?.relayoutPreview() }
+        }
+        hint("已切到" + outputName(mode) + "，正在重新连接…")
     }
 
     /** 起停浏览器服务与帧泵。幂等 —— 页面切换、重连、改设置都会调它。 */
@@ -4348,7 +4772,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             // 浏览器模式下本机压根没起解码器（画面是压缩帧直传给页面的），
             // 退回投屏画面时得把它挂回来，否则本机是一块黑
             val sv = surfaceView
-            if (sv != null && sv.holder.surface.isValid) {
+            // 仪表模式本机不入主画面：这里的 SurfaceView 是全屏的，挂回解码器会
+            // 直接盖住仪表页，导致整个屏幕被画面占满、无法操作。
+            // 仪表档只喂车联触控画面的第二路解码器，主屏一直留给仪表页 UI。
+            if (sv != null && sv.holder.surface.isValid
+                && prefs?.outputMode() != Prefs.OUTPUT_CLUSTER
+            ) {
                 startDecoder(sv.holder, false)
             }
             // 退回投屏画面：尺寸档换回投屏那一套（两套分开存，见 [sizeModePref]），
@@ -4397,6 +4826,464 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             bgPermAskedThisProcess = true
             askBackgroundRunPermission()
         }
+    }
+
+    // ------------------------------------------------------------ 仪表投屏
+
+    /** 仪表投屏模式：本机不解码到屏幕，帧交给仪表编码器。 */
+    private fun clusterPass(): Boolean = prefs?.outputMode() == Prefs.OUTPUT_CLUSTER && clusterSession != null
+
+    /** 输出方式切到仪表投屏时进场，离开时收掉 P2P 与会话。幂等。 */
+    private fun syncClusterMode() {
+        val want = prefs?.outputMode() == Prefs.OUTPUT_CLUSTER
+        if (!want) {
+            stopClusterSession("output mode changed")
+            clusterPickDialog?.dismiss()
+            clusterPickDialog = null
+            clusterPickShown = false
+            clusterP2p?.close()
+            clusterP2p = null
+            clusterOverlay?.visibility = View.GONE
+            // 预览解码器随模式收掉；全屏状态也归零，免得下次进仪表还横着。
+            clusterPreviewDecoder?.stop()
+            clusterPreviewDecoder = null
+            clusterScreen?.resetFullscreen()
+            clusterPreviewFullscreen = false
+            // 切到浏览器时它自己会 raise(true)，别在这里又压回去。
+            if (prefs?.browserMode() != true) {
+                raiseHintForBrowserPage(false)
+            }
+            return
+        }
+        ensureClusterP2p()
+        showClusterOverlay()
+        refreshClusterModel()
+    }
+
+    private fun hasP2pPermission(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureClusterP2p() {
+        if (clusterP2p != null) {
+            return
+        }
+        if (!hasP2pPermission()) {
+            val permission = if (Build.VERSION.SDK_INT >= 33) {
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            } else {
+                Manifest.permission.ACCESS_FINE_LOCATION
+            }
+            requestPermissions(arrayOf(permission), 8102)
+            hint("需要「附近设备 / 位置」权限才能发现仪表")
+            return
+        }
+        val p = try {
+            ClusterP2p(this, object : ClusterP2p.Listener {
+                override fun log(message: String) {
+                    AppLog.i("CLUSTER", message)
+                }
+
+                override fun peers(list: List<android.net.wifi.p2p.WifiP2pDevice>) {
+                    clusterPeers = list
+                    ui.post {
+                        refreshClusterDevices()
+                        maybeOfferClusterDevices()
+                    }
+                }
+
+                override fun route(route: ClusterP2p.Route?) {
+                    ui.post {
+                        if (route == null) {
+                            clusterScreen?.setRoute("—")
+                        } else {
+                            clusterScreen?.setRoute(route.local.hostAddress + " → " + route.remote.hostAddress)
+                            autoStartClusterIfConnected(route)
+                        }
+                    }
+                }
+
+                override fun status(message: String, connecting: Boolean) {
+                    ui.post {
+                        // 「仪表连接」行只显示三个阶段：扫描中（有进度）、扫完（有结果）、空闲引导。
+                        // 关键：ClusterP2p 的「正在查找设备」只是扫描中间态，绝不能在这里
+                        // 改写成「未搜到」——那样一点扫描就瞬间闪成失败，用户根本看不到扫描过程。
+                        val failed = !connecting && message.contains("失败")
+                        val scanning = !connecting &&
+                            (message.contains("正在扫描") || clusterP2p?.isScanning() == true)
+                        val doneScanning = !connecting &&
+                            (message.contains("请选择要连接的仪表") || message.contains("扫描完成"))
+                        var text = message
+                        if (doneScanning) {
+                            val pattern = ClusterModel.at(prefs?.clusterModel() ?: 0).namePattern
+                            val matched = try {
+                                val re = Regex(pattern)
+                                clusterPeers.any { re.matches(it.deviceName.orEmpty()) }
+                            } catch (ignored: Throwable) {
+                                false
+                            }
+                            text = if (matched) "请选择要连接的仪表" else "未搜到仪表，点击重新扫描"
+                            clusterScanHoldUntil = 0L
+                            if (matched) {
+                                ui.post { maybeOfferClusterDevices() }
+                            }
+                        } else if (!connecting && clusterScanHoldUntil > 0L
+                            && message.contains("正在查找")) {
+                            // 连接时 Peer 列表查询还没回来：这仍是扫描/查找中，不是未搜到。
+                            text = "正在扫描仪表…（请确认仪表已开启投屏）"
+                        } else if (!connecting && message.contains("未搜到")) {
+                            clusterScanHoldUntil = 0L
+                        } else if (!connecting && !scanning && !failed
+                            && clusterScanHoldUntil <= 0L) {
+                            text = "点击扫描仪表"
+                        }
+                        clusterScreen?.setStatus(text)
+                        clusterScreen?.setBusy(connecting)
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            // P2P 初始化失败不能把权限回调所在的主线程带崩；退回未连接态并给用户可见提示。
+            AppLog.i("CLUSTER", "P2P 初始化失败：" + (t.message ?: t.javaClass.simpleName))
+            hint("仪表 P2P 初始化失败，请检查 Wi-Fi 后重试")
+            return
+        }
+        clusterP2p = p
+        // 扫描不再靠按钮：P2P 一建好就自动发现设备，进度写进「仪表连接」状态行。
+        requestClusterScan()
+    }
+
+    /** 统一发起扫描：状态行锁住“扫描中”，直到 ClusterP2p 报出真实结果。 */
+    private fun requestClusterScan() {
+        val p = clusterP2p ?: return
+        clusterScanHoldUntil = System.currentTimeMillis() + 13000L
+        clusterPickShown = false
+        clusterPickDialog?.dismiss()
+        clusterPickDialog = null
+        p.scan()
+    }
+
+    private fun showClusterOverlay() {
+        val layer = castLayer as? ViewGroup ?: return
+        var ov = clusterOverlay
+        if (ov == null) {
+            val p = prefs ?: return
+            val screen = ClusterScreen(this, p)
+            screen.onDeviceClick { device -> connectClusterDevice(device) }
+            screen.onApConnect { connectClusterAp() }
+            screen.onScan {
+                clusterScreen?.setStatus("正在扫描 P2P 设备…")
+                requestClusterScan()
+            }
+            screen.onModelChanged {
+                syncEncodeSize()
+                home?.setInstrument(ClusterModel.at(prefs?.clusterModel() ?: 0).title)
+                // 仪表页里换型号同样要重连，但没发起过连接就别拉起 Car+。
+                if (linkWanted || castingLive()) {
+                    reconnect(relearn = true)
+                }
+            }
+            screen.onFullscreen { enter, landscape ->
+                clusterPreviewFullscreen = enter
+                clusterPreviewLandscape = landscape
+                applyOrientation()
+                syncSystemBars()
+            }
+            screen.onPassthroughChanged {
+                if (linkWanted || castingLive()) {
+                    reconnect(relearn = false)
+                }
+            }
+            screen.onPreviewTouch { e -> onClusterPreviewTouch(e) }
+            screen.previewSize {
+                // 仪表档一律按仪表型号 profile 的比例摆预览。浏览器切回来时 videoKnown
+                // 还是 true、pictureSize() 会是浏览器的 1920x880 残留，用它摆框必然错位。
+                // 等新会话真正的 SPS 到了，Wh 分支会把 videoW/H 更新成 848x480（同一档）。
+                if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+                    val p = ClusterModel.at(prefs?.clusterModel() ?: 0).profile
+                    intArrayOf(p.width, p.height)
+                } else {
+                    pictureSize()
+                }
+            }
+            val views = screen.views()
+            // TextureView 是普通 View，滚动/裁剪时与框同步，不会像 SurfaceView 那样溢出框外。
+            views.preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    // 新 Surface 一上来先按画面比例瞬时定尺寸，再起解码器：
+                    // 首帧必须画在最终尺寸的 Surface 上，否则会错位/底部异常。
+                    clusterScreen?.relayoutPreview(instant = true)
+                    val surface = try { Surface(st) } catch (ignored: Throwable) { null }
+                    if (surface != null) {
+                        startClusterPreviewDecoder(surface)
+                    }
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                    clusterScreen?.relayoutPreview(instant = true)
+                }
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    clusterPreviewDecoder?.stop()
+                    clusterPreviewDecoder = null
+                    // Surface 没了，正在跑的高度过渡动画没有意义；取消它，回来时重新瞬时定尺寸。
+                    clusterScreen?.cancelHeightAnimator()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                }
+            }
+            clusterScreen = screen
+            ov = views.root
+            clusterOverlay = ov
+            layer.addView(ov, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+            // 全屏按钮在 ClusterScreen 页头里创建（随页面滑动），这里只接点击。
+            screen.fsButton()?.setOnClickListener {
+                AppLog.i("CLUSTER", "Fullscreen button clicked")
+                screen.toggleFullscreen()
+                AppLog.i("CLUSTER", "Fullscreen state now = " + screen.isFullscreen())
+            }
+        }
+        ov.visibility = View.VISIBLE
+        // 和浏览器页一样：新挂的子树主动 requestApplyInsets，并做一次窗口 inset 兜底。
+        ov.requestApplyInsets()
+        ov.post {
+            if (ov.paddingTop == 0) {
+                applyBrowserPageInsets(ov)
+            }
+        }
+        topArea?.bringToFront()
+        // 仪表页不需要投屏 HUD 压在上面：整层置顶，保证浮在全屏按钮上方没有透明拦截层。
+        ov.bringToFront()
+        raiseHintForBrowserPage(true)
+        refreshClusterModel()
+        refreshClusterDevices()
+        requestClusterScan()
+        // 从浏览器/别的输出模式切回来：浮层是复用的，SurfaceView 没重建，surfaceCreated
+        // 不会再触发。若此时预览解码器是空的（离开仪表时被 stop 过），必须在这里补起，
+        // 否则这块预览永远黑。切走时若停在全屏，也先复位布局再回来。
+        clusterScreen?.resetFullscreen()
+        clusterScreen?.resetScroll()
+        clusterPreviewFullscreen = false
+        ov.post {
+            // 先按画面比例瞬时定死 Surface 尺寸（无动画），再起解码器，
+            // 避免首帧画在高度过渡动画中间态的 Surface 上。
+            clusterScreen?.relayoutPreview(instant = true)
+            val surface = clusterScreen?.previewSurface()
+            if (surface != null) {
+                startClusterPreviewDecoder(surface)
+            }
+        }
+    }
+
+    /**
+     * 起车机本地那块「车联触控画面」的第二路解码器。幂等：已经在跑就不重建。
+     * SurfaceView 首次创建和从浏览器切回仪表（浮层复用、surfaceCreated 不再触发）都走这里。
+     */
+    private fun startClusterPreviewDecoder(surface: Surface) {
+        if (clusterPreviewDecoder != null) {
+            return
+        }
+        // 确认要新建解码器：先盖黑幕挡住 BufferQueue 里残留的旧帧。
+        // 切回来时 Surface 一挂上，合成器里可能还是上一会话的画面（错位/倒影），
+        // 首帧真正上屏后由下面的 listener 揭开。幂等返回时不盖，避免盖了没人揭。
+        clusterScreen?.showPreviewCurtain()
+        // 兜底：万一这一路始终不出首帧（断开/对端停流），2 秒后无论如何揭开，
+        // 免得黑幕永久盖着一片空白。首帧先到的话 listener 会提前揭开，这个 post 只是保险。
+        ui.postDelayed({ clusterScreen?.hidePreviewCurtain() }, 2000)
+        // 第二路解码：和仪表那一路吃完全一样的 AU，只把画面显示在车机本地。
+        // 传 listener 只为在首帧渲染后揭开黑幕：先盖住残留旧帧，首帧上屏后再揭开。
+        val d = H264Decoder(object : H264Decoder.Listener {
+            override fun onVideoSize(w: Int, h: Int) {}
+            override fun onFirstFrame() {
+                ui.post { clusterScreen?.hidePreviewCurtain() }
+            }
+            override fun onError(why: String) {
+                // 解码失败也揭开黑幕，别永久盖着一片空白。
+                ui.post { clusterScreen?.hidePreviewCurtain() }
+            }
+        })
+        clusterPreviewDecoder = d
+        // 尺寸一律用仪表 profile：浏览器切回来时 pictureSize() 是浏览器残留 1920x880，
+        // 拿它配上 848x480 的 SPS 去 configure 会让 MediaCodec 抛 IllegalArgumentException。
+        val sz = if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            val p = ClusterModel.at(prefs?.clusterModel() ?: 0).profile
+            intArrayOf(p.width, p.height)
+        } else {
+            pictureSize()
+        }
+        if (sz[0] > 0 && sz[1] > 0) {
+            d.setVideoSize(sz[0], sz[1])
+        }
+        d.start(surface)
+        // 不在这里传 csd：浏览器切回来时 avc.sps() 还是浏览器的旧 SPS，配上仪表尺寸
+        // configure 会抛 IllegalArgumentException。喂帧路径每帧都会 setCodecConfig，
+        // 而且 AU 自带 SPS/PPS（sinkWantsParams=true），让解码器从带内参数起步即可。
+        AppLog.i("CLUSTER", "车联触控画面预览已启动 " + sz[0] + "x" + sz[1])
+        // 仪表档本地那块 SurfaceView 不解码，surfaceReady 永远等不到。
+        // 这块预览面能接住首帧，立刻放行 0x18009，别等 6 秒兜底。
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            link?.setHoldVideoAck(false)
+        }
+    }
+
+    private fun refreshClusterModel() {
+        val p = prefs ?: return
+        clusterScreen?.setModel(ClusterModel.at(p.clusterModel()))
+    }
+
+    private fun refreshClusterDevices() {
+        val p = prefs ?: return
+        val model = ClusterModel.at(p.clusterModel())
+        clusterScreen?.setDevices(clusterPeers, model.namePattern)
+    }
+
+    /** 扫到匹配型号的仪表就弹选择框（每轮扫描一次）。 */
+    private fun maybeOfferClusterDevices() {
+        val p = prefs ?: return
+        if (p.outputMode() != Prefs.OUTPUT_CLUSTER || page != PAGE_CAST) {
+            return
+        }
+        if (clusterPickShown || clusterSession != null || clusterP2p?.lastRoute() != null) {
+            return
+        }
+        val model = ClusterModel.at(p.clusterModel())
+        val matched = clusterPeers.filter { model.matches(it.deviceName) }
+        if (matched.isEmpty()) {
+            return
+        }
+        clusterPickShown = true
+        val labels = matched.map { d ->
+            (d.deviceName ?: "仪表") + "  " + (d.deviceAddress ?: "")
+        }.toTypedArray()
+        try {
+            clusterPickDialog = AlertDialog.Builder(this)
+                .setTitle("选择要连接的仪表")
+                .setItems(labels) { _, which ->
+                    if (which in matched.indices) {
+                        connectClusterDevice(matched[which])
+                    }
+                }
+                .setNegativeButton("稍后", null)
+                .show()
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Instrument picker failed: " + t.javaClass.simpleName)
+        }
+    }
+
+    private fun connectClusterDevice(device: android.net.wifi.p2p.WifiP2pDevice) {
+        val p = prefs ?: return
+        val model = ClusterModel.at(p.clusterModel())
+        stopClusterSession("switch instrument")
+        clusterP2p?.connect(device, model.namePattern, false)
+    }
+
+    /**
+     * 仪表热点（AP）连接：部分车型没有 Wi-Fi Direct 名字，先在系统 Wi-Fi 里连上仪表热点，
+     * 这里读当前 Wi-Fi 的默认网关直连，不走 P2P。移植自 CarWithin 的 connectInstrumentAp。
+     */
+    private fun connectClusterAp() {
+        val p = prefs ?: return
+        val model = ClusterModel.at(p.clusterModel())
+        if (!model.supportsAp) {
+            notifyUser("该车型不支持热点直连，请用 Wi-Fi Direct 连接")
+            return
+        }
+        val candidate = ClusterApConnect.find(this, model)
+        if (candidate == null) {
+            val hint = model.apGateway
+            notifyUser(if (hint.isNullOrEmpty()) {
+                "请先加入仪表 Wi-Fi 热点，并允许读取 Wi-Fi 名称"
+            } else {
+                "请先在系统 Wi-Fi 加入仪表热点（网关 $hint）"
+            })
+            return
+        }
+        stopClusterSession("switch to AP")
+        val route = ClusterApConnect.routeOf(candidate)
+        AppLog.i(TAG, "Instrument AP route: " + candidate.local.hostAddress +
+            " -> " + candidate.gateway.hostAddress + " (" + candidate.iface + ")")
+        clusterScreen?.setStatus("已连接仪表热点 · " + candidate.gateway.hostAddress)
+        if (page == PAGE_CAST && castingLive()) {
+            startClusterSession(route)
+        } else {
+            clusterScreen?.setStatus("已连接仪表热点，回首页开始连接")
+        }
+    }
+
+    /** P2P 路由就绪：记住这台仪表，若正在投屏则自动起会话。 */
+    private fun autoStartClusterIfConnected(route: ClusterP2p.Route) {
+        val p = prefs ?: return
+        val idx = p.clusterModel()
+        p.setClusterTarget(idx, route.name + "|" + route.mac)
+        if (page == PAGE_CAST && castingLive() && clusterSession == null) {
+            startClusterSession(route)
+        } else {
+            clusterScreen?.setStatus("已连接，回首页开始连接")
+        }
+    }
+
+    private fun startClusterSession(route: ClusterP2p.Route) {
+        if (clusterSession != null) {
+            return
+        }
+        val p = prefs ?: return
+        val model = ClusterModel.at(p.clusterModel())
+        clusterPassthrough = p.clusterPassthrough() && model.profile.codec == ClusterCodec.H264
+        val passthrough = clusterPassthrough
+        AppLog.i(TAG, "Starting instrument session: " + model.title
+                + (if (passthrough) " (passthrough)" else " (re-encode)"))
+        val session = ClusterSession(
+            this, model, route,
+            { msg -> AppLog.i("CLUSTER", msg) },
+            { text -> ui.post { clusterScreen?.setStats(text) } },
+            { why -> ui.post { onClusterFinished(why) } }
+        )
+        session.setPassthrough(passthrough)
+        clusterSession = session
+        // 仪表模式本机不显示：解码器改往仪表的取帧面出帧。
+        stopDecoders()
+        avc?.dropNonRefB = false
+        if (!session.start()) {
+            clusterSession = null
+            hint("仪表编码器启动失败，请看日志")
+            return
+        }
+        val surface = session.decoderSurface()
+        if (surface != null) {
+            try {
+                // media3 只认 SurfaceView；仪表的取帧面是 SurfaceTexture，
+                // 所以仪表模式一律用原生解码器出帧。
+                decoder?.start(surface)
+            } catch (t: Throwable) {
+                AppLog.e(TAG, "Starting decoder for instrument failed", t)
+            }
+        }
+        clusterScreen?.setStatus("投屏中")
+    }
+
+    private fun onClusterFinished(why: String) {
+        clusterSession = null
+        clusterScreen?.setStats(why)
+        clusterScreen?.setStatus(why)
+        // 回到本机显示：重新把解码器挂回屏幕。
+        val sv = surfaceView
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER && surfaceReady && sv != null) {
+            startDecoder(sv.holder, false)
+        }
+    }
+
+    private fun stopClusterSession(why: String) {
+        val s = clusterSession ?: return
+        clusterSession = null
+        s.stop()
+        AppLog.i(TAG, "Instrument session stopped: " + why)
     }
 
     /** 上一次把 PCM 送给浏览器的时刻（见 tap 里的停顿统计）。 */
@@ -4505,6 +5392,24 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 }
 
                 override fun pictureSize(): IntArray = this@DbgActivity.pictureSize()
+
+                override fun onBrowserMediaKey(code: Int) {
+                    // 浏览器页的 navigator.mediaSession 动作 → 手机播放器。
+                    AppLog.i("WEB", "Browser media key " + code + " -> phone")
+                    onMediaKey(code)
+                }
+
+                override fun onBrowserSeek(ms: Int) {
+                    val lk = sharedLink
+                    if (lk == null) {
+                        AppLog.w("WEB", "Browser seek " + ms + "ms ignored: no CarLife link")
+                        return
+                    }
+                    val ok = lk.seekTo(ms)
+                    AppLog.i("WEB", "Browser seek " + ms + "ms -> phone (ok=" + ok + ")")
+                    // 先回写进度，不等手机下一轮 0x10036。
+                    web?.broadcast("MP " + ms)
+                }
             })
             w.start()
             // 明文直服有两个来源：Tesla 兼容（那条链路只能明文）、
@@ -4778,8 +5683,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             this, "HTTP 自动跳转 HTTPS", "明文直连，无需额外配置",
             prefs?.httpRedirect() ?: false
         ) { _, checked ->
-            if (teslaActive()) {
-                notifyUser("Tesla 兼容要用明文访问，先关掉它再改这一项")
+            // 域名就绪后 Tesla 也能用 https，这一项随用户选；没域名才强制明文。
+            if (teslaActive() && activeHttpsDomain().isEmpty()) {
+                notifyUser("Tesla 兼容未配域名，只能明文访问，先关掉它或先配好域名")
                 httpRedirectRow?.toggle?.setChecked(false, false)
             } else {
                 prefs?.setHttpRedirect(checked)
@@ -4811,7 +5717,18 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             this, "Tesla 兼容", null, prefs?.teslaCompat() ?: false
         ) { _, checked ->
             prefs?.setTeslaCompat(checked)
+            // 开关一变就刷新地址卡：入口地址立刻切到 / 切回 Tesla 兼容地址，
+            // 不等 VPN 真正生效（用户要的是开关即所见）。
+            browserAddrKey = ""
+            refreshBrowserAddresses()
             applyTeslaCompat()
+            // 登记 IP 选「自动」时，Tesla 开关改变了 DDNS 该登记哪个地址，
+            // 立即重刷一次域名地址（跟随 Tesla 的模式由 addressOverride 自动处理）。
+            if ((prefs?.publicNameIpMode() ?: 0) == 0 && prefs?.httpsMode() == 2) {
+                refreshPublicNameAfterConfigChange(force = false)
+            }
+            // 刚打开 Tesla 兼容、证书来源还是内置自签：提示改用免费域名获得可信 HTTPS。
+            if (checked) maybeSuggestFreeDomain()
         }
         teslaRowSwitch = tRow.toggle
         tesla.addView(tRow.view)
@@ -4942,7 +5859,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         scroll.addView(body, ViewGroup.LayoutParams(Ui.MATCH, Ui.WRAP))
         padBrowserBodyTop(body, padH, 8f, 24f)
 
-        // 返回靠侧滑手势 / 系统返回键（见 backFollowable 与 handleBack），不再放
+        // 返回靠系统预测返回手势 / 系统返回键（见 handleBack），不再放
         // 左上角那行蓝色「‹ 返回浏览器模式」—— 占地方又和整个 App 的返回约定不一致。
         body.addView(Ui.pageHeader(this, "更多设置", "端口、访问方式"))
 
@@ -4989,7 +5906,603 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         teslaLp.topMargin = Ui.dp(this, 2f)
         body.addView(tesla, teslaLp)
 
+        // ------------------------------------------------ 可信 HTTPS
+        Ui.section(body, this, "HTTPS / 域名")
+        val https = Ui.card(this)
+        // 每行后面配一条分隔线；显隐时连分隔线一起收，避免出现两条线叠在一起。
+        httpsRowsAfterMode.clear()
+        fun addRow(row: Ui.Row) {
+            https.addView(row.view)
+            val d = android.view.View(this)
+            d.setBackgroundColor(Ui.OUTLINE_VARIANT)
+            val lp = LinearLayout.LayoutParams(Ui.MATCH, max(1, Ui.dp(this, 0.7f)))
+            lp.leftMargin = Ui.dp(this, Ui.PAGE_MARGIN.toFloat())
+            https.addView(d, lp)
+            httpsRowsAfterMode.add(d)
+        }
+        httpsModeRow = Ui.row(this, "证书来源", null,
+            httpsModeName(prefs?.httpsMode() ?: 0), true, true) { v -> pickHttpsMode(v) }
+        https.addView(httpsModeRow!!.view)
+        // 证书来源提醒：只在内置自签时露出；它是「证书来源」的附属开关，自身不带分隔线，
+        // 显隐在 refreshPublicNameRow 里跟着模式走。
+        certSourceRemindRow = Ui.switchRow(this, "证书来源提醒",
+            "开 Tesla 兼容时建议改用免费域名",
+            prefs?.certSourceRemind() ?: true
+        ) { _, checked -> prefs?.setCertSourceRemind(checked) }
+        https.addView(certSourceRemindRow!!.view)
+        Ui.divider(https, this)   // 证书来源与下面各组之间固定一条
+
+        val cfg = publicNameStore?.config()
+        httpsProviderRow = Ui.row(this, "域名服务商", null,
+            (cfg?.provider ?: DnsProviderId.DUCKDNS).label, true, true) { v -> pickDnsProvider(v) }
+        addRow(httpsProviderRow!!)
+
+        httpsProviderSiteRow = Ui.row(this, "服务商官网", "打开官网注册域名并获取 Token",
+            null, true, false) { openDnsProviderSite() }
+        addRow(httpsProviderSiteRow!!)
+
+        httpsIpRow = Ui.row(this, "登记 IP", "域名指向地址",
+            publicNameIpName(prefs?.publicNameIpMode() ?: 0), true, true) { v -> pickPublicNameIp(v) }
+        addRow(httpsIpRow!!)
+
+        val dnsProvider = cfg?.provider ?: DnsProviderId.DUCKDNS
+        httpsDomainRow = Ui.row(this, "域名", "填完整域名",
+            if (prefs?.httpsMode() == 1) prefs?.ownDomain().orEmpty()
+            else prefs?.dnsName(dnsProvider.key).orEmpty(), true, false) { askHttpsDomain() }
+        addRow(httpsDomainRow!!)
+
+        httpsTokenRow = Ui.row(this, "Token", "留空保留已保存的 Token",
+            if (prefs?.dnsToken(dnsProvider.key).isNullOrEmpty()) "未设置" else "已保存 Token", true, false) { askHttpsToken() }
+        addRow(httpsTokenRow!!)
+
+        httpsTermsRow = Ui.switchRow(this, "我同意 Let's Encrypt 订户协议",
+            "申请免费证书前必须同意", prefs?.agreedTerms() == true || cfg?.agreeTerms == true
+        ) { _, checked ->
+            // 先写 Prefs（稳定来源），再同步进 config。切服务商重建 config 时从 Prefs 取回。
+            prefs?.setAgreedTerms(checked)
+            saveHttpsConfig { it.copy(agreeTerms = checked) }
+        }
+        addRow(httpsTermsRow!!)
+
+        httpsImportRow = Ui.row(this, "导入证书", "自有域名 PEM（证书 + 私钥）",
+            null, true, false) { pickHttpsImport() }
+        addRow(httpsImportRow!!)
+
+        // 状态行只显示一行短文案；完整诊断（卡在哪一步、错误码、异常类名/状态码）点开看。
+        httpsStatusRow = Ui.row(this, "状态", null, publicNameStatus.message, true, false) {
+            showPublicNameDetail()
+        }
+        addRow(httpsStatusRow!!)
+
+        httpsApplyRow = Ui.row(this, "立即申请 / 刷新证书", null, null, true, false) {
+            Thread { publicNameService?.refresh(force = true) }.start()
+        }
+        addRow(httpsApplyRow!!)
+
+        // 申请中才露出：DNS 传播慢时用户能立刻停，不必退出应用。
+        httpsCancelRow = Ui.row(this, "终止申请", "停止当前证书申请，不影响已有证书",
+            null, true, false) { publicNameService?.cancel() }
+        addRow(httpsCancelRow!!)
+
+        httpsGuideRow = Ui.row(this, "可信 HTTPS 说明", null,
+            null, true, false) { showHttpsGuide() }
+        https.addView(httpsGuideRow!!.view)
+
+        val httpsLp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
+        httpsLp.topMargin = Ui.dp(this, 2f)
+        body.addView(https, httpsLp)
+
+        refreshPublicNameRow()
+
         return page
+    }
+
+    // ------------------------------------------------ 可信 HTTPS
+
+    private fun httpsModeName(mode: Int): String = when (mode) {
+        1 -> "自有域名"
+        2 -> "免费域名"
+        else -> "内置自签"
+    }
+
+    /** 登记 IP 的短文案：自动时带上当前会自动选中的地址，跟随 Tesla 时带 Tesla 地址。 */
+    private fun publicNameIpName(mode: Int): String {
+        val teslaAddr = prefs?.teslaAddress() ?: TeslaVpnService.DEFAULT_ADDRESS
+        // 自动候选：热点优先，否则第一个（与 PublicNameService 的 chooseAddress 一致）。
+        val entries = browserEntriesNow()
+        val hot = entries.firstOrNull { it.kind == LanAddresses.Kind.HOTSPOT }
+        val auto = hot?.address ?: entries.firstOrNull()?.address
+        // 显示真实会登记的地址：Tesla 兼容开着时选自动也会登记 Tesla 地址。
+        val real = BrowserAddrPick.registrationAddress(mode, prefs?.teslaCompat() ?: false, teslaAddr, auto)
+        return if (real.isNullOrEmpty()) {
+            if (mode == 1) "跟随 Tesla" else "自动（待联网）"
+        } else if (mode == 1) {
+            "跟随 Tesla：" + real
+        } else {
+            "自动：" + real
+        }
+    }
+
+    /** 证书到期时间文案（状态行 ready 时显示）。 */
+    private fun certExpiryText(until: Long): String {
+        if (until <= 0L) {
+            return ""
+        }
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+        return "，到期 " + fmt.format(java.util.Date(until))
+    }
+
+    /**
+     * 按证书来源显隐设置行：
+     * - 内置自签：只有「证书来源」一行；
+     * - 自有域名：登记 IP / 域名 / 导入证书 / 可信 HTTPS 说明；
+     * - 免费域名：除「导入证书」外都显示，状态行带到期时间。
+     */
+    private fun refreshPublicNameRow() {
+        val mode = prefs?.httpsMode() ?: 0
+        httpsModeRow?.value?.text = httpsModeName(mode)
+        // 证书来源提醒只在内置自签时显示，开关值每次进设置页回填（避免提示里关掉后开关停在旧值）。
+        certSourceRemindRow?.view?.visibility = if (mode == 0) View.VISIBLE else View.GONE
+        val remindOn = prefs?.certSourceRemind() ?: true
+        certSourceRemindRow?.toggle?.let { if (it.isChecked() != remindOn) it.setChecked(remindOn, false) }
+        val cfg = publicNameStore?.config()
+        val provider = cfg?.provider ?: DnsProviderId.DUCKDNS
+        httpsProviderRow?.value?.text = provider.label
+        httpsProviderSiteRow?.sub?.text = "打开 " + provider.label + " 官网注册域名并获取 Token"
+        httpsIpRow?.value?.text = publicNameIpName(prefs?.publicNameIpMode() ?: 0)
+        httpsDomainRow?.sub?.text = "填完整域名"
+        httpsDomainRow?.value?.text = if (mode == 1) prefs?.ownDomain().orEmpty()
+        else prefs?.dnsName(provider.key).orEmpty()
+        httpsTokenRow?.value?.text = if (prefs?.dnsToken(provider.key).isNullOrEmpty()) "未设置" else "已保存 Token"
+
+        val st = publicNameStatus
+        // 状态行右侧文案必须短：左侧「状态」两个字 + 右箭头占掉的宽度所剩不多，
+        // 长文案（如「DNS 未生效，暂用现有证书，稍后自动重试」）会把标题挤没。
+        // 这里压成短语，完整原因点开状态行看（onBody 读的是 st.detail）。
+        httpsStatusRow?.value?.text = when {
+            mode == 1 -> {
+                // 自有域名：读自己导入的证书（与免费域名 ACME 证书是两份，不复用）。
+                val until = publicNameStore?.ownCertificate()?.first?.firstOrNull()?.notAfter?.time ?: 0L
+                if (until > 0L) "自有证书已就绪" + certExpiryText(until) else "尚未导入证书"
+            }
+            st.state == "ready" && st.message.startsWith("DNS 未生效") -> "DNS 未生效"
+            st.state == "ready" -> "已就绪" + certExpiryText(st.validUntil)
+            else -> PublicNameStatusText.brief(st.message)
+        }
+
+        // 申请/登记进行中才显示「终止」；DNS 等待最长 75 秒，必须给用户一个出口。
+        val inProgress = mode == 2 && (st.state == "acquiring" || st.state == "updating")
+        // 每行是否显示（顺序与 httpsRowsAfterMode 里的分隔线一一对应）。
+        val show = mapOf(
+            httpsProviderRow to (mode == 2),
+            httpsProviderSiteRow to (mode == 2),
+            httpsIpRow to (mode == 1 || mode == 2),
+            httpsDomainRow to (mode == 1 || mode == 2),
+            httpsTokenRow to (mode == 2),
+            httpsTermsRow to (mode == 2),
+            httpsImportRow to (mode == 1),
+            httpsStatusRow to (mode == 1 || mode == 2),
+            httpsApplyRow to (mode == 2),  // 立即申请在免费域名模式显示
+            httpsCancelRow to inProgress
+        )
+        // 这 10 行都带分隔线，顺序与 addRow 调用一致。
+        val rows = listOf(
+            httpsProviderRow, httpsProviderSiteRow, httpsIpRow, httpsDomainRow,
+            httpsTokenRow, httpsTermsRow, httpsImportRow, httpsStatusRow,
+            httpsApplyRow, httpsCancelRow
+        )
+        for ((i, row) in rows.withIndex()) {
+            val visible = show[row] == true
+            row?.view?.visibility = if (visible) View.VISIBLE else View.GONE
+            if (i < httpsRowsAfterMode.size) {
+                httpsRowsAfterMode[i].visibility = if (visible) View.VISIBLE else View.GONE
+            }
+        }
+        // 说明行在「立即申请」下面，自身不带分隔线，自由域名/自有域名都显示。
+        httpsGuideRow?.view?.visibility = if (mode == 1 || mode == 2) View.VISIBLE else View.GONE
+        // 域名变了：Tesla 第 2 步地址（https 域名 or http Tesla）和 HTTP 跳转开关
+        // 的可用性都跟着变，集中在这里刷一次。
+        refreshTeslaRow()
+    }
+
+    /** 弹出「登记 IP」二选一：自动选局域网地址 / 跟随 Tesla 兼容地址。 */
+    private fun pickPublicNameIp(anchor: View) {
+        val items = arrayOf("自动（局域网地址）", "跟随 Tesla 兼容地址")
+        Ui.dropdown(this, anchor, items, prefs?.publicNameIpMode() ?: 0) { idx ->
+            if (idx == (prefs?.publicNameIpMode() ?: 0)) return@dropdown
+            prefs?.setPublicNameIpMode(idx)
+            refreshPublicNameRow()
+            // 登记 IP 指向变了就立刻重新登记域名，让 DDNS 指向新地址，不再等下次刷新。
+            if (prefs?.httpsMode() == 2) {
+                refreshPublicNameAfterConfigChange(force = false)
+            }
+            notifyUser("登记 IP 已切到「" + publicNameIpName(idx) + "」，正在重新登记域名")
+        }
+    }
+
+    private fun pickHttpsMode(anchor: View) {
+        val modes = intArrayOf(0, 1, 2)
+        val items = arrayOf("内置自签（默认）", "自有域名（导入证书）", "免费域名（自动申请）")
+        Ui.dropdown(this, anchor, items, prefs?.httpsMode() ?: 0) { idx ->
+            applyHttpsMode(modes[idx])
+        }
+    }
+
+    /** 切换证书来源的公共副作用：设置行、地址卡、HTTPS 证书都跟着刷新。 */
+    private fun applyHttpsMode(mode: Int) {
+        prefs?.setHttpsMode(mode)
+        refreshPublicNameRow()
+        // 换证书来源：地址卡入口立刻切到对应域名/IP，不再显示上一家的域名；
+        // HTTPS 服务也重建 SSLContext 用新来源的证书。
+        browserAddrKey = ""
+        refreshBrowserAddresses()
+        if (web != null) restartBrowserForCert()
+        notifyUser("证书来源已切到「" + httpsModeName(mode) + "」")
+    }
+
+    /**
+     * 打开 Tesla 兼容后、证书来源仍是内置自签时，建议改用免费域名。
+     * 两个选项：不再提醒（关掉开关）、立刻设置（跳到 HTTPS/域名设置页并切到免费域名）。
+     * 只在「刚打开」那一次提醒；开关关掉或已经是非自签就不打扰。
+     */
+    private fun maybeSuggestFreeDomain() {
+        val p = prefs ?: return
+        if (p.httpsMode() != 0 || !p.certSourceRemind()) return
+        val body = android.text.SpannableString(
+            "Tesla 兼容已打开。当前 HTTPS 证书来源是内置自签，车机访问时会提示 HTTPS 证书异常，且该提示可能无法跳过、导致网页打不开。\n\n" +
+                "改用免费域名（自动申请可信 HTTPS 证书）可避免此问题，需在下一步填写域名与 DNS Token。"
+        )
+        Ui.alert(
+            this, "建议设置免费域名", body,
+            arrayOf("不再提醒", "立刻设置"),
+            arrayOf<Runnable?>(
+                Runnable {
+                    p.setCertSourceRemind(false)
+                    refreshPublicNameRow()
+                },
+                Runnable {
+                    // 先切到免费域名，再打开 HTTPS/域名设置子页让用户填域名 / Token。
+                    applyHttpsMode(2)
+                    openBrowserSettings()
+                }
+            ),
+            1
+        )
+    }
+
+    private fun pickDnsProvider(anchor: View) {
+        val providers = arrayOf(DnsProviderId.DUCKDNS, DnsProviderId.DYNV6)
+        val items = arrayOf("DuckDNS", "dynv6")
+        val cur = publicNameStore?.config()?.provider ?: DnsProviderId.DUCKDNS
+        Ui.dropdown(this, anchor, items, providers.indexOf(cur).coerceAtLeast(0)) { idx ->
+            val next = providers[idx]
+            if (next != cur) {
+                // 域名按后缀跟着迁（carone.dynv6.net → carone.duckdns.org），
+                // 但只在目标槽位还没填时迁，绝不覆盖用户已填的域名。
+                // Token 两家不通用，仍各自填各自的。
+                val p = prefs
+                if (p != null && p.dnsName(next.key).isEmpty()) {
+                    val oldDomain = p.dnsName(cur.key)
+                    val migrated = PublicNameDomainMigration.convert(oldDomain, cur, next)
+                    if (migrated.isNotEmpty()) {
+                        p.setDnsName(next.key, migrated)
+                        notifyUser("域名已切到 " + migrated + "，请填写 " + next.label + " 的 Token")
+                    }
+                }
+                // 两家 Token 独立：只切当前服务商，域名/Token 从各自槽位读。
+                saveHttpsConfig { it.copy(provider = next) }
+                if (p?.dnsName(next.key).isNullOrEmpty()) {
+                    notifyUser("已切到 " + next.label + "，请填写该服务商的域名与 Token")
+                }
+            }
+        }
+    }
+
+    /** 打开当前服务商官网（注册域名 / 找 Token）。 */
+    private fun openDnsProviderSite() {
+        val provider = publicNameStore?.config()?.provider ?: DnsProviderId.DUCKDNS
+        leavingByUs = true
+        if (!tryOpen(provider.site, null)) {
+            leavingByUs = false
+            notifyUser("没能打开官网，请用浏览器访问 " + provider.site)
+        }
+    }
+
+    private fun askHttpsDomain() {
+        val p = prefs ?: return
+        val mode = p.httpsMode()
+        val provider = publicNameStore?.config()?.provider ?: DnsProviderId.DUCKDNS
+        val cur = if (mode == 1) p.ownDomain() else p.dnsName(provider.key)
+        // 没填过域名时预填示例（carone.duckdns.org / carone.dynv6.net）方便直接确认；
+        // askText 只在点「确定」后才回调写入，预填值不会提前回显到设置项里。
+        val prefill = if (cur.isNotEmpty()) cur else if (mode == 1) "" else "carone" + provider.suffix
+        askText("域名", prefill, "填完整域名") { v ->
+            val domain = v.trim().lowercase(java.util.Locale.ROOT)
+            if (domain.isEmpty()) {
+                notifyUser("域名不能为空")
+                false
+            } else {
+                if (mode == 1) {
+                    p.setOwnDomain(domain)
+                    refreshPublicNameRow()
+                } else {
+                    // 写当前服务商自己的槽位，再组装进 store 供服务读取。
+                    p.setDnsName(provider.key, domain)
+                    syncStoreConfig()
+                    refreshPublicNameRow()
+                    // 域名变了：即便旧证书还有效也强制重新申请（covers 检查会放行），
+                    // 避免新域名顶着旧域名的证书、浏览器报证书不符。
+                    refreshPublicNameAfterConfigChange()
+                }
+                true
+            }
+        }
+    }
+
+    private fun askHttpsToken() {
+        val p = prefs ?: return
+        val provider = publicNameStore?.config()?.provider ?: DnsProviderId.DUCKDNS
+        // Token 只写该服务商的私有偏好，界面永不回显；留空表示保留已保存的值。
+        askText("Token", "", "留空保留已保存的 Token") { v ->
+            val token = v.trim()
+            if (token.isEmpty()) {
+                true
+            } else {
+                p.setDnsToken(provider.key, token)
+                syncStoreConfig()
+                refreshPublicNameRow()
+                true
+            }
+        }
+    }
+
+    /**
+     * 域名/Token/服务商/登记 IP 变更后重新申请：旧申请若在途就先终止，
+     * 等它退出后用新配置再跑一轮。直接调 refresh 会被 busy 吞掉，界面像卡死。
+     */
+    private fun refreshPublicNameAfterConfigChange(force: Boolean = true) {
+        if (publicNameService?.requestRefreshAfterConfigChange() == true) {
+            Thread { publicNameService?.refresh(force) }.start()
+        }
+    }
+
+    /** 改配置里的公共字段（provider / agreeTerms），改完按当前服务商槽位组装 name/token 落盘。 */
+    private fun saveHttpsConfig(change: (PublicNameConfig) -> PublicNameConfig) {
+        val store = publicNameStore ?: return
+        val base = store.config() ?: PublicNameConfig(
+            enabled = true, provider = DnsProviderId.DUCKDNS,
+            name = "", token = "", agreeTerms = false
+        )
+        val next = change(base).copy(enabled = true)
+        // 协议状态以 Prefs 为稳定来源：change（如切服务商）若不显式改它，
+        // 就用 Prefs 校正，避免重建 config 时把已勾选状态冲掉。
+        val agreed = prefs?.agreedTerms()?.takeIf { it } ?: next.agreeTerms
+        store.save(next.copy(agreeTerms = agreed))
+        // 切服务商后立刻把新服务商自己的域名/Token 组装进去，默认空。
+        syncStoreConfig()
+        refreshPublicNameRow()
+        // 必须用 syncStoreConfig 之后**重新读到**的配置判断：next 里的 name/token
+        // 还是切之前那家的（旧值），直接拿 next.complete 会在切到未填的新服务商时
+        // 误判为「已齐全」而发起申请，refresh 读到的却是空配置 →
+        // 报「未开启或设置不完整」，像是切换失败。
+        val effective = store.config()
+        if (prefs?.httpsMode() == 2 && effective?.complete == true) {
+            // 新服务商的域名/Token 都填全才申请；刚切过来通常为空，等用户填完再申请。
+            refreshPublicNameAfterConfigChange()
+        } else if (prefs?.httpsMode() == 2 && publicNameStatus.state != "acquiring"
+                && publicNameStatus.state != "updating") {
+            // 切到未填好的服务商：状态别残留上一家的失败/就绪文案。
+            // 注意要带上真实域名，且只说真正缺的字段 —— 用户已填好域名/Token 只是没勾
+            // 订户协议时，说「待填写域名和 Token」会让人以为配置丢了。
+            val p = prefs
+            val prov = effective?.provider ?: DnsProviderId.DUCKDNS
+            val realDomain = p?.dnsName(prov.key).orEmpty()
+            val missing = when {
+                realDomain.isEmpty() && p?.dnsToken(prov.key).isNullOrEmpty() -> "待填写域名和 Token"
+                realDomain.isEmpty() -> "待填写域名"
+                p?.dnsToken(prov.key).isNullOrEmpty() -> "待填写 Token"
+                else -> "待同意订户协议"   // 域名/Token 都齐，只差勾选
+            }
+            publicNameStatus = PublicNameStatus("off", missing, domain = realDomain)
+            refreshPublicNameRow()
+        }
+    }
+
+    /** 把当前服务商在 Prefs 里各自的域名/Token 写进 store，供证书服务读取。 */
+    private fun syncStoreConfig() {
+        val store = publicNameStore ?: return
+        val p = prefs ?: return
+        // 首次配置时 store 还没有 config，用一份默认配置起头。
+        val cfg = store.config() ?: PublicNameConfig(
+            enabled = true, provider = DnsProviderId.DUCKDNS,
+            name = "", token = "", agreeTerms = false
+        )
+        // 订户协议以 Prefs 为准（切服务商/重建 config 都不会丢）。旧数据只在 Prefs
+        // 还没记过时从 config 回填一次，之后统一读写 Prefs。
+        val agreed = if (p.agreedTerms()) true else cfg.agreeTerms.also { p.setAgreedTerms(it) }
+        val provider = cfg.provider ?: DnsProviderId.DUCKDNS
+        store.save(cfg.copy(
+            name = p.dnsName(provider.key),
+            token = p.dnsToken(provider.key),
+            agreeTerms = agreed
+        ))
+    }
+
+    /** 自有域名导入：依次选证书链、私钥两个 PEM 文件（用系统文件选择器）。 */
+    private fun pickHttpsImport() {
+        pendingCertPem = null
+        toast("第 1 步 / 共 2 步：选择证书链 PEM（可含多张证书）")
+        launchPemPicker("选择证书链 PEM", REQ_HTTPS_IMPORT)
+    }
+
+    private fun launchPemPicker(title: String, requestCode: Int) {
+        val intent = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            addCategory(android.content.Intent.CATEGORY_OPENABLE)
+        }
+        try {
+            startActivityForResult(
+                android.content.Intent.createChooser(intent, title), requestCode
+            )
+        } catch (t: Throwable) {
+            notifyUser("打不开文件选择器：" + t.javaClass.simpleName)
+        }
+    }
+
+    /** 读一个 PEM 文件，64 KB 上限（证书链可能有多级）。 */
+    private fun readPem(uri: android.net.Uri): String? = try {
+        contentResolver.openInputStream(uri)?.use { stream ->
+            val bytes = stream.readBytes()
+            if (bytes.size > 64 * 1024) {
+                notifyUser("文件太大（上限 64 KB）")
+                null
+            } else {
+                String(bytes, Charsets.UTF_8)
+            }
+        }
+    } catch (t: Throwable) {
+        notifyUser("读取失败：" + t.javaClass.simpleName)
+        null
+    }
+
+    /** 第一步：证书链整份留下，不先落盘（等私钥一起导入）。 */
+    private fun handleHttpsCertPicked(resultCode: Int, data: android.content.Intent?) {
+        if (resultCode != android.app.Activity.RESULT_OK) {
+            pendingCertPem = null
+            return
+        }
+        val uri = data?.data
+        val text = if (uri != null) readPem(uri) else null
+        if (text == null || !text.contains("-----BEGIN CERTIFICATE-----")) {
+            pendingCertPem = null
+            notifyUser("没找到证书，请选择证书链 PEM 文件")
+            return
+        }
+        pendingCertPem = text
+        toast("第 2 步 / 共 2 步：选择私钥 PEM")
+        launchPemPicker("选择私钥 PEM", REQ_HTTPS_KEY_IMPORT)
+    }
+
+    /** 第二步：从私钥文件里抠出 PRIVATE KEY 段，和证书链一起落盘。 */
+    private fun handleHttpsKeyPicked(resultCode: Int, data: android.content.Intent?) {
+        val certPem = pendingCertPem
+        if (certPem == null) {
+            notifyUser("请先选择证书链")
+            return
+        }
+        if (resultCode != android.app.Activity.RESULT_OK) {
+            pendingCertPem = null
+            toast("已取消导入")
+            return
+        }
+        val uri = data?.data
+        val text = if (uri != null) readPem(uri) else null
+        val begin = Regex("-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----").find(text.orEmpty())
+        val end = if (begin != null) {
+            Regex("-----END (?:[A-Z ]+ )?PRIVATE KEY-----").find(text!!, begin.range.last + 1)
+        } else {
+            null
+        }
+        if (begin == null || end == null) {
+            // 证书链还在，让用户重选私钥即可，不用从头再来。
+            toast("所选文件没有私钥，请重新选择私钥 PEM")
+            launchPemPicker("选择私钥 PEM", REQ_HTTPS_KEY_IMPORT)
+            return
+        }
+        val keyPem = text!!.substring(begin.range.first, end.range.last + 1)
+        pendingCertPem = null
+        // 第 3 步：问私钥密码（未加密留空），拿到后再解析落盘。
+        askText("PEM 私钥密码", "", "未加密则留空；加密私钥请填密码") { password ->
+            val store = publicNameStore
+            val ok = if (store != null) store.importPem(certPem, keyPem, password) else false
+            notifyUser(if (ok) "证书链与私钥已导入" else "导入失败，请确认证书链与私钥匹配、密码正确")
+            if (ok) {
+                refreshPublicNameRow()
+                browserAddrKey = ""
+                refreshBrowserAddresses()
+                ui.post { restartBrowserForCert() }
+            }
+        }
+    }
+
+    /** 状态详情正文：优先完整过程时间线，没过程时给当前状态摘要。 */
+    private fun publicNameDetailText(st: PublicNameStatus): String {
+        // 状态里的 domain 是申请当时捕获的 config.name；切服务商/终止等路径可能传空。
+        // 用当前服务商在 Prefs 里真实填的域名兜底，避免明明填好了却显示「（未设置）」。
+        val shownDomain = st.domain.ifEmpty {
+            val provider = publicNameStore?.config()?.provider ?: DnsProviderId.DUCKDNS
+            prefs?.dnsName(provider.key).orEmpty()
+        }
+        return if (st.detail.isNotEmpty()) {
+            // detail 里的「域名：（未设置）」同样用真实域名纠正。
+            st.detail.replace("域名：（未设置）", "域名：" +
+                shownDomain.ifEmpty { "（未设置）" })
+        } else {
+            buildString {
+                append("当前状态：").append(st.message).append('\n')
+                append("域名：").append(shownDomain.ifEmpty { "（未设置）" })
+                if (st.validUntil > 0L) append("\n到期：").append(certExpiryText(st.validUntil))
+            }
+        }
+    }
+
+    /** 状态行点开：看卡在哪一步、错误码与具体原因；开着时正文跟随状态实时刷新。 */
+    private fun showPublicNameDetail() {
+        val st = publicNameStatus
+        // 宽度固定对齐设置页白色卡片（fillCardWidth 让白框撑满 window），不随文字宽度变化。
+        val d = Ui.alert(this, "域名状态详情", publicNameDetailText(st),
+            arrayOf("知道了"), null, 0, maxDp = 560, fillCardWidth = true,
+            onBody = { tv -> publicNameDetailBody = tv })
+        publicNameDetailDialog = d
+        d.setOnDismissListener {
+            // 关窗就清引用，避免状态回调更新一个已销毁的 View。
+            publicNameDetailDialog = null
+            publicNameDetailBody = null
+        }
+    }
+
+    /** 可信 HTTPS 说明（摘自 openxplay.org/zh/trusted-https），Coui 卡片 + 可点链接。 */
+    private fun showHttpsGuide() {
+        val detail = "openxplay.org/zh/trusted-https"
+        val source = "github.com/OpenXPlay/OpenXPlay-Relay"
+        val text = "可信 HTTPS：让车机打开网页时不再出现证书警告。\n\n" +
+                "免费域名：把地址登记到你注册的 DuckDNS / dynv6 域名下，" +
+                "再向 Let's Encrypt 申请证书。证书到期自动续期，域名地址变化时自动重新登记。\n\n" +
+                "只需在服务商网站注册一个免费域名和 Token，这里填好域名、Token 并同意协议即可。" +
+                "Token 只保存在本机，不会回显。\n\n" +
+                "自有域名：填写自己的域名并导入该域名的证书与私钥（PEM），适合已有证书的场景。\n\n" +
+                "准备就绪后，车机浏览器用 https://你的域名:5679/ 打开即可。" +
+                "原 IP 地址仍可用作备用（仍会有证书警告）。\n\n" +
+                "注意：域名和私有地址会出现在公开证书日志中，请起一个认不出你的名字。\n\n" +
+                "详细说明：" + detail + "\n" +
+                "参考实现：" + source
+        val body = SpannableString(text)
+        linkifyGuide(body, detail, "https://" + detail)
+        linkifyGuide(body, source, "https://" + source)
+        // 宽度跟设置页那张白色卡片一致：卡片是 MATCH（屏宽 - 2*PAGE_MARGIN），
+        // dialogWidth 会取 min(screen-36dp, maxDp+28dp)，给足够大的 maxDp 让它吃满卡片宽。
+        Ui.alert(this, "可信 HTTPS 说明", body, arrayOf("知道了"), null, 0,
+            maxDp = 560, fillCardWidth = true)
+    }
+
+    /** 说明弹窗里给链接文字染色加下划线并可点击跳转。 */
+    private fun linkifyGuide(body: SpannableString, label: String, url: String) {
+        val from = body.toString().indexOf(label)
+        if (from < 0) {
+            return
+        }
+        val to = from + label.length
+        body.setSpan(object : ClickableSpan() {
+            override fun onClick(widget: View) {
+                leavingByUs = true
+                if (!tryOpen(url, null)) {
+                    leavingByUs = false
+                    notifyUser("没能打开链接，请用浏览器访问 " + url)
+                }
+            }
+        }, from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        body.setSpan(ForegroundColorSpan(Ui.PRIMARY), from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        body.setSpan(UnderlineSpan(), from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
     /** 弹出「渲染方案」三选一。档位与名字都从 Prefs 来，改一处即可。 */
@@ -5028,10 +6541,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 v, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH)
             )
         }
-        // 先透明：新建的子页这一帧还没量过，推入动画要等它量完才能拍图。
-        // 原来直接 VISIBLE，等待的那 32ms 里整页硬闪出来，和首页推入动画不一致。
-        // 用 alpha 而不是 INVISIBLE，是因为返回逻辑按 visibility 判断子页是否开着。
-        v.alpha = 0f
+        v.alpha = 1f
         v.visibility = View.VISIBLE
         v.requestApplyInsets()
         v.post {
@@ -5042,9 +6552,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 子页里的地址 / 端口是刚建好的，先按当前值刷一遍。
         // 直接复用 refreshTeslaRow：它本来就负责刷新这些引用，别另写一份漂移的逻辑。
         refreshTeslaRow()
-        // 和首页进浏览器同一套推入动画；返回那套 beginBackFollow 已经按
-        // backFromSettings 分流，两条路观感一致。
-        enterSettingsAnimated()
+        // 进场动画（与返回相反）：子页从右推入，浏览器主页在底下左退变暗、结束保持可见。
+        val home = browserOverlay
+        if (home != null) {
+            // 同步设起点，理由同投屏页：v 已在上面 VISIBLE，post 会让中间帧停在屏幕中间。
+            playEnterAnim(v, home, hideRevealOnEnd = false)
+        }
     }
 
     /** 关掉设置子页，回到浏览器主页。 */
@@ -5085,13 +6598,15 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         ui.post(browserTick)
     }
 
-    /** 浏览器页真 edge-to-edge：顶部不 pad，底部导航条与左右刘海让开；与首页 padForSystemBars 不同。 */
+    /** 浏览器页真 edge-to-edge：顶部/底部都不 pad，只让开左右刘海；底部指示条区域交给滚动 body 处理。 */
     private fun padBrowserEdgeToEdge(v: View) {
         v.setOnApplyWindowInsetsListener { view, insets ->
             val i = insets.getInsets(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
             )
-            view.setPadding(i.left, 0, i.right, i.bottom)
+            // 底部不在此处让开：page 有 pageBg 背景且不裁 padding，底部留白会是死区。
+            // 改成 body 底部 pad 系统栏高度（见 padBrowserBodyTop），滚动内容可覆盖指示条区域。
+            view.setPadding(i.left, 0, i.right, 0)
             insets
         }
     }
@@ -5103,17 +6618,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun padBrowserBodyTop(body: View, padH: Int, baseTopDp: Float, bottomDp: Float) {
         val base = Ui.dp(this, baseTopDp)
         val bottom = Ui.dp(this, bottomDp)
+        // 底部让开系统指示条（手势条/导航栏）：加在滚动 body 上、配合 scroll 的 clipToPadding=false，
+        // 内容能滚到指示条区域显示，不留空白死区（设置页同款做法）。
+        fun apply(v: View, ins: WindowInsets) {
+            val bars = ins.getInsets(WindowInsets.Type.systemBars())
+            v.setPadding(padH, bars.top + base, padH, bottom + bars.bottom)
+        }
         body.setOnApplyWindowInsetsListener { v, insets ->
-            val top = insets.getInsets(WindowInsets.Type.systemBars()).top + base
-            v.setPadding(padH, top, padH, bottom)
+            apply(v, insets)
             insets
         }
         // 新子树可能拿不到首次派发：直接用窗口当前 inset 兜底设一次。
         body.post {
             val ins = root?.rootWindowInsets
             if (ins != null && body.paddingTop <= base) {
-                val top = ins.getInsets(WindowInsets.Type.systemBars()).top + base
-                body.setPadding(padH, top, padH, bottom)
+                apply(body, ins)
             }
         }
     }
@@ -5125,157 +6644,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (i.top == 0 && i.bottom == 0 && i.left == 0 && i.right == 0) {
             return
         }
-        // 浏览器页顶部不 pad：内容延伸到状态栏区域。底部/左右照常让开。
-        v.setPadding(i.left, 0, i.right, i.bottom)
-    }
-
-    /** 进浏览器页之前拍下的首页（切页之后它就 GONE 了，拍不到）。 */
-    private var enterHomeBmp: Bitmap? = null
-
-    /** 进入动画等布局的那一帧（只等一次，避免自己咬自己）。 */
-    private var enterAnimWaiting = false
-
-    /** 「主页 → 更多设置」进入动画等布局的那一帧，和首页进浏览器那套分开记。 */
-    private var enterSettingsAnimWaiting = false
-
-    /** 把一块 View 画成位图；拿不到（没量过 / 抛异常）就 null。 */
-    private fun snapshotOf(v: View?): Bitmap? {
-        if (v == null || v.width <= 0 || v.height <= 0) {
-            return null
-        }
-        return try {
-            val b = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888)
-            v.draw(Canvas(b))
-            b
-        } catch (t: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * 进入型转场：top 从右推入、底页左退变暗，用截图实现以免动层级。
-     * @param top 要进来的页
-     * @param bottomBmp 底页截图
-     * @param bottomReal 底页真身（动画期间藏起）
-     */
-    private fun playEnterAnim(
-        top: View, topBmp: Bitmap?, bottomBmp: Bitmap?, bottomReal: View?
-    ) {
-        val r = root as? FrameLayout ?: return
-        val w = (if (r.width > 0) r.width else resources.displayMetrics.widthPixels).toFloat()
-        val page = topBmp ?: snapshotOf(top)
-        if (page == null) {
-            // 拿不到位图（极少见）：只让这一页推进来，功能不受影响
-            bottomBmp?.let { if (!it.isRecycled) it.recycle() }
-            top.translationX = w
-            top.post {
-                top.animate().translationX(0f).setDuration(380)
-                    .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f)).start()
-            }
-            return
-        }
-        // 真页面先藏起来，屏幕上只留截图在演
-        top.visibility = View.INVISIBLE
-        // 底页截图没拍到时别藏真身，否则底下直接露出黑屏（闪一下）
-        if (bottomBmp != null) {
-            bottomReal?.visibility = View.INVISIBLE
-        }
-
-        val bottomShot = ImageView(this)
-        bottomShot.scaleType = ImageView.ScaleType.FIT_XY
-        if (bottomBmp != null) {
-            bottomShot.setImageBitmap(bottomBmp)
-            r.addView(
-                bottomShot, FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-        }
-        // 压暗层：跟着底页一起"由亮到暗"（返回时是反过来）
-        val dim = View(this)
-        dim.setBackgroundColor(Color.BLACK)
-        dim.alpha = 0f
-        r.addView(
-            dim, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        val pageShot = ImageView(this)
-        pageShot.scaleType = ImageView.ScaleType.FIT_XY
-        pageShot.setImageBitmap(page)
-        r.addView(
-            pageShot, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        val va = android.animation.ValueAnimator.ofFloat(0f, 1f)
-        va.duration = 380L
-        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-        va.addUpdateListener { a ->
-            val p = a.animatedValue as Float
-            // 这一页从右侧滑到位
-            pageShot.translationX = w * (1f - p)
-            // 底页往左退、同时暗下去 —— 和侧滑返回的 revealHome 完全对称
-            bottomShot.translationX = -0.22f * w * p
-            val sc = 1f - 0.06f * p
-            bottomShot.scaleX = sc
-            bottomShot.scaleY = sc
-            dim.alpha = 0.45f * p
-        }
-        va.addListener(object : android.animation.AnimatorListenerAdapter() {
-            override fun onAnimationEnd(a: android.animation.Animator) {
-                r.removeView(pageShot)
-                r.removeView(dim)
-                r.removeView(bottomShot)
-                page.recycle()
-                bottomBmp?.let { if (!it.isRecycled) it.recycle() }
-                bottomReal?.visibility = View.VISIBLE
-                top.translationX = 0f
-                top.visibility = View.VISIBLE
-            }
-        })
-        va.start()
-    }
-
-    /** 进浏览器页：底页是首页，截图须在切页前拍好。 */
-    private fun enterBrowserPageAnimated() {
-        val ov = browserOverlay ?: return
-        if (ov.width <= 0) {
-            // 刚 addView 上去、还没量过（第一次进浏览器模式就是这样）：
-            // 等一帧再来。只等一次，避免一直重排时死循环。
-            if (!enterAnimWaiting) {
-                enterAnimWaiting = true
-                ui.postDelayed({
-                    enterAnimWaiting = false
-                    enterBrowserPageAnimated()
-                }, 32)
-            }
-            return
-        }
-        val home = enterHomeBmp
-        enterHomeBmp = null
-        playEnterAnim(ov, snapshotOf(ov), home, null)
-    }
-
-    /** 进「更多设置」子页：同推入动画，底页现拍截图并藏起真身；首帧等布局量过再拍。 */
-    private fun enterSettingsAnimated() {
-        val ov = browserSettingsOverlay ?: return
-        if (ov.width <= 0) {
-            if (!enterSettingsAnimWaiting) {
-                enterSettingsAnimWaiting = true
-                ui.postDelayed({
-                    enterSettingsAnimWaiting = false
-                    enterSettingsAnimated()
-                }, 32)
-            }
-            return
-        }
-        ov.alpha = 1f
-        val top = snapshotOf(ov)
-        val bottom = snapshotOf(browserOverlay)
-        playEnterAnim(ov, top, bottom, browserOverlay)
+        // 顶部/底部都不 pad：内容延伸到状态栏和指示条区域；左右让开刘海。
+        // 底部指示条的高度改由滚动 body 自己在 padBrowserBodyTop 里加。
+        v.setPadding(i.left, 0, i.right, 0)
     }
 
     private fun hideBrowserOverlay() {
@@ -5333,10 +6704,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             }
             // 每秒兜一次静音状态：切模式、改「本机音频」都可能绕开 syncBrowserMode
             syncLocalAudioMute()
-            // 每 5 秒报一次「送去浏览器多少音频字节」「几路在放」：
-            // 排查「浏览器没声音」时，靠这行区分「没送出去」和「送了但页面没放」
+            // 每 20 秒报一次「送去浏览器多少音频字节」「几路在放」：
+            // 媒体链路已调通，5 秒一条太密；首次仍立即记一条，便于确认音频通了。
             browserTicks++
-            if (browserTicks % 5 == 0 || pageAudioLogged == 0L) {
+            if (browserTicks % 20 == 0 || pageAudioLogged == 0L) {
                 if (pageAudioBytes != pageAudioLogged) {
                     pageAudioLogged = pageAudioBytes
                     AppLog.i("WEB", "Audio to browser: " + (pageAudioBytes / 1024) + "KB sent, "
@@ -5666,6 +7037,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         p.setConnMode(v)
+        // 只有手动/局域网档（本机当车机端）才申请媒体信息；本机拉起车联的档不申请。
+        KeepAliveService.syncMediaSession()
         val peer = v == Prefs.MODE_PEER
         link?.setPeerMode(peer)
         link?.setPeerHint(if (peer) LanPeers.gateway(this) else null)
@@ -5738,7 +7111,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun armCastExitFade() {
         val btn = castExitBtn ?: return
         ui.removeCallbacks(castExitFade)
-        val localCast = page == PAGE_CAST && prefs?.browserMode() != true
+        val localCast = page == PAGE_CAST && !castPageLikeBrowser()
                 && prefs?.debug() != true && prefs?.showCastExit() != false
         btn.visibility = if (localCast) View.VISIBLE else View.GONE
         if (!localCast) {
@@ -5845,9 +7218,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (p.hideResHint()) {
             return
         }
-        // 浏览器模式不弹比例提示：那是页面顶端提示的职责。
-        if (browserPass()) {
-            AppLog.i(TAG, "Aspect: browser mode, the page shows its own hint")
+        // 浏览器 / 仪表投屏都是「车机上的页面」，比例提示由页面自己负责。
+        if (browserPass() || prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            AppLog.i(TAG, "Aspect: page output, no ratio hint")
             return
         }
         // 后台不许弹（BadTokenException）；记下来，等回到前台再弹
@@ -5946,6 +7319,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         if (prefs?.browserMode() == true && bf[0] > 0 && bf[1] > 0) {
             return EncodeSize.fit(bf[0], bf[1])
         }
+        // 仪表投屏：一律按所选仪表自带分辨率/帧率跟 CarLife 握手。
+        // 直通档也一样 —— 直通只是把手机按这个分辨率编出的 Annex-B 原样封包送仪表，
+        // 握手若报手机屏幕尺寸，手机就会按手机档编码，仪表端当然对不上。
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            val p = ClusterModel.at(prefs?.clusterModel() ?: 0).profile
+            return EncodeSize.fit(p.width, p.height)
+        }
         val scr = screenSize()
         if (scr[0] <= 0 || scr[1] <= 0) {
             return scr
@@ -5960,12 +7340,25 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     private fun syncEncodeSize() {
         val lk = link ?: return
         val s = encodeScreenSize()
-        if (s[0] > 0 && s[1] > 0) {
-            lk.setCarScreen(s[0], s[1])
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            // 直通/重编码都按仪表档走：手机推 20/25fps 才对得上仪表。
+            val profile = ClusterModel.at(prefs?.clusterModel() ?: 0).profile
+            lk.setInstrumentFormat(s[0], s[1], profile.fps)
+            // 必须同时给 screenSize 赋值：applyEncodeSize 在 screenSize<=0 时早退，
+            // encodeSize 会停在初值 1920x1080，0x18007 就发出错的尺寸（偶现握手定死 1920x1080）。
+            // setCarScreen 内部 instrumentSize 优先，不会覆盖成手机屏幕尺寸。
+            if (s[0] > 0 && s[1] > 0) {
+                lk.setCarScreen(s[0], s[1])
+            }
+        } else {
+            lk.setInstrumentFormat(0, 0, 0)
+            if (s[0] > 0 && s[1] > 0) {
+                lk.setCarScreen(s[0], s[1])
+            }
         }
     }
 
-    /** 画面尺寸来源：SPS > 0x10008 协商值 > 请求值。Car+ 弹确认框时一帧不发，只看 SPS 会导致触摸死锁；画面层/PiP/触摸必须共用同一份。 */
+    /** 画面尺寸来源：SPS > 0x10008 协商值 > 请求值。这是「画面真实尺寸」，只给解码/画面层/PiP 用。 */
     private fun pictureSize(): IntArray {
         if (videoKnown && videoW > 0 && videoH > 0) {
             return intArrayOf(videoW, videoH)
@@ -6148,8 +7541,10 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             notifyUser("本机没有 Car+（com.oplus.ocar），该方式不可用")
             return
         }
-        // 先压住点火开关：接下来 Surface 会被销毁（但仅当还没握手；已握手时压不住任何东西）
-        link?.let { if (!it.videoStarted()) it.setHoldVideoAck(true) }
+        // 先压住点火开关：接下来 Surface 会被销毁（但仅当还没握手；已握手时压不住任何东西）。
+        // 已经就绪的画面别再压：拉 Car+ 之前 surfaceCreated 早就回调过了，再压一次
+        // 就没人来放行 0x18009，只能等 6 秒兜底 —— 这就是两种输出方式都出画慢的真凶。
+        link?.let { if (!it.videoStarted() && !castSurfaceCanRender()) it.setHoldVideoAck(true) }
         if (CarPlusLauncher.launch(this)) {
             // 拉起 Car+ 不等于端口起来，用 hint 提示去点一次连接；不再弹窗。
             hint("请在 Car+ 界面点击一次「连接」，然后按返回键切回本应用")
@@ -6165,7 +7560,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             notifyUser("本机没有找到「" + name + "」，请先在系统设置中安装/开启")
             return
         }
-        link?.let { if (!it.videoStarted()) it.setHoldVideoAck(true) }
+        link?.let { if (!it.videoStarted() && !castSurfaceCanRender()) it.setHoldVideoAck(true) }
         if (CarPlusLauncher.launchVendor(this, mode)) {
             toast("已打开" + name + "，请在其界面点击「连接 / 开始投屏」，然后返回本应用")
             pushKeepAlive("等待连接", "请在" + name + "中点击一次「连接」", busy = true)
@@ -6212,26 +7607,21 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         reconnectImpl(relearn)
     }
 
-    /** @param relearn true=忘掉对端档位按当前屏幕重谈；学到新档位后的自动重连传 false，否则白学。 */
+    /** @param relearn true=忘掉对端档位按当前屏幕重谈；false=保留已记住的档位。 */
     private fun reconnectImpl(relearn: Boolean) {
         val lk = link
         if (lk == null || reconnecting || quitting) {
             return
         }
         reconnecting = true
-        linkWanted = true
-        syncEncodeSize()
         // 重连会耗尽页面 WebRTC 额度降级到 JPEG；先武装 RTX 重试让服务端发 RTW 恢复。
         web?.armRtcRetry()
-        // 新一轮协商，无论清不清记忆都给「学到新档位后自动重握」留一次名额：
-        // 对端若真改过档位（手动档换到另一个），这一轮就会学到它，得有人去用。
-        autoRelearnLeft = 1
+        // reconnected：解除上一轮的挡帧，否则新会话第一帧会被丢掉、画面出不来。
+        awaitingResolutionReconnect = false
         if (relearn) {
-            // 只在长按重连（或换方向）时走这条：忘掉记忆、按当前屏幕重新试探。
             lk.relearnSize()
         } else {
-            AppLog.i(TAG, "Reconnect keeps the learned peer profile "
-                    + "so Car+ does not ask to confirm the resolution again")
+            AppLog.i(TAG, "Reconnect keeps the learned peer profile")
         }
         showCurtain()               // 重连的第一秒屏幕上不该还留着上一轮的最后一帧
         val upSent = releaseGesture()
@@ -6243,46 +7633,43 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             if (listen) "正在断开旧会话并重新搜索车联设备" else "正在断开旧会话并拉起车联 App",
             busy = true
         )
-        // 断开必须放后台：半关之后要等对端收尾，堵在 UI 线程上就是「点了没反应」
+        // 三种输出方式统一走 stopConnect：把浏览器/仪表会话、后台线程、唤醒锁、
+        // 解码器全部收掉再断链，避免手机侧还留着旧会话导致紧接着的重连被判重复建链。
         val t = Thread({
             if (upSent) {
-                nap(UP_FLUSH_MS)          // 补发的 UP 得先写出去，否则被停发一起丢掉
+                nap(UP_FLUSH_MS)      // 补发的 UP 得先写出去，否则被停发一起丢掉
             }
-            lk.disconnect("reconnect")
-            // 断开和重连之间必须留一段空档。CarLife 组件处理「会话结束」是异步的，
-            // 紧接着连上去会被判成重复建链 —— 现象是新一轮连上了却一个字节都不来。
-            nap(RECONNECT_SETTLE_MS)
             ui.post {
-                if (listen) {
-                    // 对端模式：没有 Car+ 可拉，也就不用等它重新 bind
-                    AppLog.i(TAG, "Peer mode: Car+ is not launched, looking for the peer "
-                            + "again in about 0.9s")
-                } else {
-                    // 先让 Car+ 重新建链：它的七条 listener 只有自己会 bind
-                    goCarPlus()
-                    AppLog.i(TAG, "Car+ launched, connecting again in about 0.9s")
+                stopConnect(stayOnPage = true) {
+                    // stopConnect 的断开在它自己的后台线程里完成，回调已回到主线程。
+                    // 再留一段空档让车联组件把「会话结束」处理完，然后才重新拉起。
+                    ui.postDelayed({
+                        if (quitting) {
+                            reconnecting = false
+                            runQueuedReconnect()
+                            return@postDelayed
+                        }
+                        if (listen) {
+                            AppLog.i(TAG, "Peer mode: looking for the peer again")
+                        } else {
+                            goCarPlus()
+                            AppLog.i(TAG, "Car+ launched for the new session")
+                        }
+                        startConnect()
+                        // 静默重连没有「回首页再进投屏」那一步，enterCast 会直接 return；
+                        // 仪表会话得在这里自己接回来，否则换完型号只连上车联、不送仪表。
+                        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER && page == PAGE_CAST
+                            && clusterSession == null) {
+                            clusterP2p?.lastRoute()?.let { startClusterSession(it) }
+                        }
+                        reconnecting = false
+                        runQueuedReconnect()
+                    }, RECONNECT_SETTLE_MS)
                 }
-                // 0.9 秒够 Car+ bind 七条 listener（实测 0.4~0.9 秒）；没起来 connect 自带轮次重试。
-                ui.postDelayed({ restartSession() }, 900)
             }
         }, "carone-reconnect")
         t.isDaemon = true
         t.start()
-    }
-
-    /** 旧会话断干净后复位本地状态并重新建链，跑在主线程。 */
-    private fun restartSession() {
-        val lk = link
-        if (lk == null || quitting) {
-            reconnecting = false
-            runQueuedReconnect()
-            return
-        }
-        resetStream()
-        lk.setHoldVideoAck(!surfaceReady)
-        reconnecting = false
-        startSession()
-        runQueuedReconnect()
     }
 
     /** 补上排队重连：推迟 600ms，避免刚 startSession 就断开被判重复建链。 */
@@ -6304,6 +7691,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 把一条视频流状态全归零（解码器/AvcStream/计数/画面尺寸），手动与自动重连都走这里；须主线程调用。 */
     private fun resetStream() {
         showCurtain()
+        // 换型号/断开重连时仪表页那块预览还是同一个 Surface，旧帧会留在合成器里。
+        // 解码器停掉后主动擦一次，残留不会撑到新流的第一帧。
+        if (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+            clusterScreen?.clearPreview()
+        }
         stopDecoders()
         // 新会话不许带着上一轮的缓存起来：旧的 IDR 会被 kick() 重放进新解码器，
         //   结果是一帧都不吐（真机上就是「连上了但一直黑」）。参数集同理。
@@ -6369,6 +7761,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         videoW = 0
         videoH = 0
         videoKnown = false
+        // 新会话：解除上一轮的挡帧，允许再检测一次分辨率变化。
+        awaitingResolutionReconnect = false
         updateHomeRes()
         // 解码器刚被停掉，Surface 还在 —— 必须重新挂上去，否则画面永远停住
         val sv = surfaceView
@@ -6434,6 +7828,11 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     /** 返回唯一入口（新旧接口收敛）：日志面板→关面板；投屏页→弹菜单；会话活着→画中画；其余→回桌面。设置/关于直接回桌面。 */
     private fun handleBack() {
+        // 手指还在小屏预览上：外层的返回/滑动一律忽略，别把控制手机的操作打断。
+        if (clusterPreviewTouching) {
+            AppLog.i(TAG, "Back ignored: the instrument preview still has a finger on it")
+            return
+        }
         // 画中画里又收到返回（个别 ROM 会把浮窗状态下的返回也派发过来）：
         // 浮窗没有「再缩一级」可言，直接收回后台 —— 会话照活。
         if (inPip) {
@@ -6454,6 +7853,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 这条菜单是唯一的出口 —— 所以投屏页的返回永远走菜单，不进画中画
         // （画中画从其他页进，见 [enterPip]）。
         if (page == PAGE_CAST) {
+            // 全屏仪表投屏：返回先退出全屏、回到仪表投屏页，不是直接回首页。
+            if (clusterPreviewFullscreen && prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
+                AppLog.i(TAG, "Back exits cluster fullscreen back to the instrument page")
+                clusterScreen?.toggleFullscreen()
+                return
+            }
             // 投屏页/浏览器页返回直接回首页，不断链；首页已有断开与退出入口。
             backToHome()
             return
@@ -6516,32 +7921,32 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
      */
     private var leavingByUs = false
 
-    /** 全应用共用的返回回调：只分流不驱动跟手位移（系统动画负责），onBackStarted/Progressed/Cancelled 空转。 */
+    /**
+     * 全应用共用的返回回调，按 Android 官方 support-animations-views 的 Progress API 实现：
+     * - 回桌面：由 [syncBackCallback] 改挂系统回调，系统画原生预测动画；
+     * - 应用内 View 切换：用 API 34+ 的 OnBackAnimationCallback 拿 [android.window.BackEvent.progress]，
+     *   实时平移真 View 预览目标页（不截图、不用 ValueAnimator 补间），松手由系统决定提交或取消。
+     * 进度 API 只负责"跟手预览"，最终页面切换仍在 onBackInvoked 里走 [handleBack]。
+     */
     private fun makeBackAnim(): android.window.OnBackInvokedCallback {
         if (Build.VERSION.SDK_INT >= 34) {
             return object : android.window.OnBackAnimationCallback {
                 override fun onBackStarted(e: android.window.BackEvent) {
-                    // 只有浏览器页跟手侧滑（有上一页可露），其余松手才动作。
-                    if (backFollowable()) {
-                        beginBackFollow()
-                    }
+                    prepareBackSlide()
                 }
 
                 override fun onBackProgressed(e: android.window.BackEvent) {
-                    if (backShotView == null) {
-                        return
-                    }
-                    // 位移、圆角、压暗全在 applyBackFollow 里 —— 松手补完也用同一套
-                    applyBackFollow(e.progress)
+                    applyBackSlide(e.progress)
                 }
 
                 override fun onBackCancelled() {
-                    settleBackFollow(commit = false)
+                    finishBackSlide(commit = false)
                 }
 
                 override fun onBackInvoked() {
-                    if (backShotView != null) {
-                        settleBackFollow(commit = true)
+                    // 应用在跟手：本次返回目的地就是 onBackStarted 摆好的那页，直接提交。
+                    if (backSlideView != null) {
+                        finishBackSlide(commit = true)
                         return
                     }
                     handleBack()
@@ -6551,311 +7956,298 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         return android.window.OnBackInvokedCallback { handleBack() }
     }
 
-    /** 侧滑跟手时压在最上面的那张页面截图（手势结束就回收）。 */
-    private var backShotView: ImageView? = null
+    /**
+     * 跟手动画的两层真身（不是截图），模型取自 PredictiveBackGesture 参考：
+     * - [backSlideView]：当前页，右移出屏（translationX = p * 屏宽）；
+     * - [backRevealView]：目标页（首页 / 浏览器主页），始终在下层，从 -1/4 屏推回原位、alpha 0.5→1。
+     * 顺序是关键：目标页必须在底下，滑走的是当前页。
+     */
+    private var backSlideView: View? = null
+    private var backRevealView: View? = null
+    /** 跟手时盖在底页上的黑色遮罩（由暗变亮），替代原来让底页半透明露白底的做法。 */
+    private var backRevealScrim: android.graphics.drawable.ColorDrawable? = null
 
-    private var backShotBmp: Bitmap? = null
+    /** 系统屏幕圆角半径（px），跟手时给滑走的那一层裁剪出同样的圆角，跟系统返回动画一致。 */
+    private var screenCornerPx = 0
 
-    /** 退更多设置时底下露浏览器主页：用截图+底色垫层，避免平移真身露出黑边。 */
-    private var backBottomShot: ImageView? = null
-    private var backBottomBmp: Bitmap? = null
-    private var backBottomBg: View? = null
-
-    /** 盖在底页上的那层暗色：跟着手指由暗到亮（1-p），这是标准预测式返回的样子。 */
-    private var backScrim: View? = null
-
-    /** 截图圆角半径（px），随进度从 0 长到 18dp。 */
-    private var backShotRadius = 0f
-
-    /** 当前进度（0..1）。松手时从这里补完剩下的距离，不会"啪"一下跳过去。 */
-    private var backFollowProgress = 0f
+    /** 本次跟手退的是浏览器设置子页 / 运行日志面板 / 投屏页回首页。 */
+    private var backSlideFromSettings = false
+    private var backSlideFromLog = false
 
     /**
-     * 本次跟手退的是「更多设置子页 → 浏览器主页」（true）还是「浏览器主页 → 首页」。
-     * 两条路共用一套截图位移，但底下露出的那页、松手后的归宿都不同，得记一笔。
+     * 起手：摆好"谁滑走、露谁"。系统预测动画只覆盖回桌面；应用内 View 切换要自己跟手预览，
+     * 这里把当前页置顶、目标页摆到下层，之后按 BackEvent.progress 实时位移。
+     * 日志面板 / 画中画 / 手指按住仪表预览 / 仪表全屏时不做跟手，松手瞬时处理。
      */
-    private var backFromSettings = false
-
-    /** 跟手动画第 p 帧：截图右移缩到 0.96 并收圆角，首页从 -22% 推入并放大，压暗层由暗到亮；截图不淡出。 */
-    private fun applyBackFollow(p: Float) {
-        backFollowProgress = p
-        val iv = backShotView
-        if (iv != null) {
-            iv.translationX = p * iv.width
-            val shrink = 1f - 0.04f * p
-            iv.scaleX = shrink
-            iv.scaleY = shrink
-            // 圆角起手就与屏幕四角一致，不做直角渐变。
-            backShotRadius = screenCornerRadius()
-            iv.invalidateOutline()
+    private fun prepareBackSlide() {
+        // 进场动画还没起跑就来了返回：撤销待启动的进场，别和跟手打架。
+        pendingEnterAnim?.let { it.slide.removeCallbacks(enterStart) }
+        pendingEnterAnim = null
+        // 已经在跑的进场补间也取消：否则它的 update 会覆盖下面的跟手位移。
+        enterAnimator?.cancel()
+        enterAnimator = null
+        if (inPip || clusterPreviewTouching) return
+        // 运行日志面板：全屏浮层，返回跟手右移、露出它底下的那一页（pager 或 castLayer）。
+        // logPanelOpen() 也纳入预测返回跟手动画。
+        if (logPanelOpen()) {
+            val slide = logPanel ?: return
+            val reveal = if (page == PAGE_CAST) castLayer else pager
+            slide.bringToFront()
+            applySlideCorner(slide)
+            backSlideView = slide
+            backRevealView = reveal
+            backSlideFromSettings = false
+            backSlideFromLog = true
+            applyBackSlide(0f)
+            return
         }
-        backScrim?.alpha = 0.45f * (1f - p)
-        // 两条路都要让底页「从左往右移动」：返回首页推 pager，退设置子页推
-        // 浏览器主页截图 —— 观感和返回首页保持一致。
-        if (backFromSettings) {
-            revealBrowserHome(p)
-        } else {
-            revealHome(p)
-        }
-    }
-
-    /** 首页露出到第 p 帧：标准预测式返回位移（左 22%→0，0.94→1），alpha 恒 1 避免透出底层。 */
-    private fun revealHome(p: Float) {
-        val v = pager ?: return
-        val r = root
-        val w = if (r != null && r.width > 0) r.width else resources.displayMetrics.widthPixels
-        v.translationX = -0.22f * w * (1f - p)
-        val s = 0.94f + 0.06f * p
-        v.scaleX = s
-        v.scaleY = s
-        v.alpha = 1f
-    }
-
-    /** 退设置子页时浏览器主页露出，位移同 [revealHome]，动的是截图。 */
-    private fun revealBrowserHome(p: Float) {
-        val v = backBottomShot ?: return
-        val r = root
-        val w = if (r != null && r.width > 0) r.width else resources.displayMetrics.widthPixels
-        v.translationX = -0.22f * w * (1f - p)
-        val s = 0.94f + 0.06f * p
-        v.scaleX = s
-        v.scaleY = s
-        v.alpha = 1f
-    }
-
-    /** 屏幕四角的圆角半径（px），取不到就按卡片圆角 28dp 兜底。缓存一次。 */
-    private var screenCornerPx = -1
-
-    private fun screenCornerRadius(): Float {
-        val cached = screenCornerPx
-        if (cached >= 0) {
-            return cached.toFloat()
-        }
-        var r = 0
-        var from = "none"
-        try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                // 圆角优先取窗口 insets（与系统窗口收缩动画一致），Display.getRoundedCorner 个别 ROM 会差。
-                val wc = root?.rootWindowInsets
-                    ?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
-                if (wc != null && wc.radius > 0) {
-                    r = wc.radius
-                    from = "window"
-                }
-                if (r <= 0) {
-                    val d = display
-                        ?: getSystemService(WindowManager::class.java)?.defaultDisplay
-                    val dc = d?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
-                    if (dc != null && dc.radius > 0) {
-                        r = dc.radius
-                        from = "display"
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            // 个别 ROM 不支持 / 抛异常：走下面的兜底
-        }
-        if (r <= 0) {
-            r = dp(28)
-            from = "fallback-28dp"
-        }
-        screenCornerPx = r
-        // 留一行日志：圆角"还是不对"时，先看这个数对不对（作者只有一台机器，猜不出来）
-        AppLog.i("WEB", "Back corner radius = " + r + "px (" + from + ")")
-        return r.toFloat()
-    }
-
-    /** 本次返回是否为浏览器页退上一页：两档都跟手。 */
-    private fun backFollowable(): Boolean =
-        page == PAGE_CAST && prefs?.browserMode() == true && !inPip && !logPanelOpen()
-
-    /** 开始跟手：拍浏览器页截图压在首页之上右滑；平移 View 本身会露出黑 SurfaceView。 */
-    private fun beginBackFollow() {
-        // 设置子页开着就退它：拍子页、底下露浏览器主页；否则拍浏览器主页、露首页。
-        // 两条路共用同一套截图位移 scrim，只是「哪张在滑、底下露谁」不同。
+        if (page != PAGE_CAST) return
+        // 本地投屏不要预测返回动画：它没有"下一页"可预览，返回直接进画中画 / 回首页。
+        if (!castPageLikeBrowser()) return
+        if (clusterPreviewFullscreen && prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) return
         val fromSettings = browserSettingsOpen()
-        backFromSettings = fromSettings
-        // 分两支判空：写成 `if (..) a else b ?: return` 时 ?: 只绑 else 分支，类型是 View?
-        val ov: View = if (fromSettings) {
-            browserSettingsOverlay ?: return
-        } else {
-            browserOverlay ?: return
-        }
-        if (backShotView != null || ov.width <= 0 || ov.height <= 0) {
-            return
-        }
-        val r = root as? FrameLayout ?: return
-        val bmp = try {
-            Bitmap.createBitmap(ov.width, ov.height, Bitmap.Config.ARGB_8888)
-        } catch (t: Throwable) {
-            null
-        } ?: return
-        try {
-            ov.draw(Canvas(bmp))
-        } catch (t: Throwable) {
-            bmp.recycle()
-            return
-        }
+        val slide: View
+        val reveal: View
         if (fromSettings) {
-            // 退设置子页：子页真身藏起来，底下露出浏览器主页。
-            // 主页要像返回首页那样「从左往右移动」，但它底下是 castLayer 的黑 SurfaceView，
-            // 平移真身会露黑边 —— 拍一张截图做同样的位移，真身藏起来，再垫一层页面底色。
-            ov.visibility = View.INVISIBLE
-            val home = browserOverlay
-            if (home != null && home.width > 0 && home.height > 0) {
-                val bbmp = try {
-                    Bitmap.createBitmap(home.width, home.height, Bitmap.Config.ARGB_8888)
-                } catch (t: Throwable) {
-                    null
-                }
-                if (bbmp != null) {
-                    try {
-                        home.draw(Canvas(bbmp))
-                        val bg = View(this)
-                        bg.background = Ui.pageBg(this)
-                        r.addView(
-                            bg, FrameLayout.LayoutParams(
-                                FrameLayout.LayoutParams.MATCH_PARENT,
-                                FrameLayout.LayoutParams.MATCH_PARENT
-                            )
-                        )
-                        val biv = ImageView(this)
-                        biv.scaleType = ImageView.ScaleType.FIT_XY
-                        biv.setImageBitmap(bbmp)
-                        r.addView(
-                            biv, FrameLayout.LayoutParams(
-                                FrameLayout.LayoutParams.MATCH_PARENT,
-                                FrameLayout.LayoutParams.MATCH_PARENT
-                            )
-                        )
-                        home.visibility = View.INVISIBLE
-                        backBottomBg = bg
-                        backBottomShot = biv
-                        backBottomBmp = bbmp
-                    } catch (t: Throwable) {
-                        bbmp.recycle()
-                    }
-                }
-            }
+            slide = browserSettingsOverlay ?: return
+            reveal = browserOverlay ?: return
+            // 子页本就叠在浏览器主页之上，确保置顶。
+            slide.bringToFront()
+            applySlideCorner(slide)
         } else {
-            // 底下那页先摆好：页码回首页、数据刷一遍（地址和状态可能刚变过）
-            pager?.setPage(0, animate = false)
-            navBar?.select(0)
-            refreshHome()
-            pager?.visibility = View.VISIBLE
+            slide = castLayer ?: return
+            reveal = pager ?: return
+            // root 里 cast 先加、pager 所在的 box 后加（z-order 更高）：不处理的话
+            // 首页一显示就盖住投屏页。把投屏层置顶，首页留底层，跟手才对。
+            slide.bringToFront()
+            // 套屏幕圆角：普通态仪表的预览 SurfaceView 包在预览框里、四周有 pageBg 边距，
+            // 不贴屏幕边 —— clipToOutline 裁的是 castLayer 的外框背景，裁不到 SurfaceView。
+            // 全屏态 SurfaceView 才撑满，但那一路在 prepareBackSlide 开头就 return 不跟手，
+            // 所以仪表档也能安全套圆角，不再出现方角。
+            applySlideCorner(slide)
+            reveal.visibility = View.VISIBLE
             navBar?.view?.visibility = View.VISIBLE
-            root?.setBackgroundColor(Ui.SURFACE)
-            // 投屏层整块收起来：首页在跟手过程中会缩到 0.94、还会从左侧推入，
-            // 留出的空隙只能看到页面底色 —— 不收起的话那里露的是浏览器画面。
-            castLayer?.visibility = View.INVISIBLE
         }
-
-        // 压暗层：首页"由暗到亮"地出现（见 applyBackFollow）
-        val scrim = View(this)
-        scrim.setBackgroundColor(Color.BLACK)
-        scrim.alpha = 0f
-        r.addView(
-            scrim, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        val iv = ImageView(this)
-        iv.scaleType = ImageView.ScaleType.FIT_XY
-        iv.setImageBitmap(bmp)
-        // 圆角随进度长：起手与屏幕四角一致，滑走才收圆。
-        iv.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(v: View, o: Outline) {
-                o.setRoundRect(0, 0, v.width, v.height, backShotRadius)
-            }
-        }
-        iv.clipToOutline = true
-        r.addView(
-            iv, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        backScrim = scrim
-        backShotView = iv
-        backShotBmp = bmp
-        applyBackFollow(0f)
-        AppLog.i("WEB", "Back gesture on the browser page: following the finger back to home")
+        backSlideView = slide
+        backRevealView = reveal
+        backSlideFromSettings = fromSettings
+        backSlideFromLog = false
+        applyBackSlide(0f)
     }
 
-    /** 松手/取消按剩余距离补完（220ms 全程、最少 90ms），不直接跳过去。 */
-    private fun settleBackFollow(commit: Boolean) {
-        if (backShotView == null) {
-            if (commit) {
-                backToHome()
-            }
-            return
+    /** 跟手第 p 帧：当前页右移出屏，目标页从 -1/4 屏回原位、由暗到亮 —— 与进场动画严格相反。 */
+    private fun applyBackSlide(p: Float) {
+        val v = backSlideView ?: return
+        val w = (root?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        v.translationX = p * w
+        val b = backRevealView ?: return
+        b.translationX = -0.25f * w * (1f - p)
+        // 底页保持不透明，靠黑色 foreground 遮罩从暗到亮。
+        b.alpha = 1f
+        if (backRevealScrim == null) {
+            attachRevealScrim(b)
         }
-        val from = backFollowProgress
-        val to = if (commit) 1f else 0f
-        val span = kotlin.math.abs(to - from)
-        val va = android.animation.ValueAnimator.ofFloat(from, to)
-        va.duration = (span * 220f).toLong().coerceIn(90L, 220L)
+        val scrim = backRevealScrim
+        if (scrim != null) {
+            scrim.alpha = ((1f - p) * 0.5f * 255f).toInt().coerceIn(0, 255)
+        }
+        // 底栏不参与侧滑跟手动画：仅临时显示以露出首页，保持静止、不位移也不变暗。
+    }
+
+    /** 给底页挂黑色遮罩（由暗变亮），起手时调用。 */
+    private fun attachRevealScrim(b: View) {
+        val scrim = android.graphics.drawable.ColorDrawable(0xFF000000.toInt())
+        scrim.alpha = (0.5f * 255f).toInt()
+        b.foreground = scrim
+        backRevealScrim = scrim
+    }
+
+    /** 结束跟手时移除底页遮罩，恢复原样。 */
+    private fun detachRevealScrim() {
+        backRevealView?.foreground = null
+        backRevealScrim = null
+        // 兜底复位底栏位移（底栏本就不参与跟手动画，防止任何残留）。
+        navBar?.view?.translationX = 0f
+    }
+
+    /**
+     * 给滑走的那一层裁剪出系统屏幕圆角，观感跟系统 Predictive Back 一致（二级页面四角圆润）。
+     * 半径取 WindowInsets 的真实屏幕圆角（API31+），取不到退回 24dp。
+     */
+    private fun applySlideCorner(v: View) {
+        if (screenCornerPx <= 0) {
+            screenCornerPx = readScreenCorner()
+        }
+        val r = screenCornerPx.toFloat()
+        v.clipToOutline = true
+        v.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+        v.invalidateOutline()
+    }
+
+    /** 清掉跟手圆角裁剪，恢复页面原来的样子（提交/取消结束后调用）。 */
+    private fun clearSlideCorner(v: View) {
+        v.clipToOutline = false
+        v.outlineProvider = null
+    }
+
+    private fun readScreenCorner(): Int {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val insets = window.decorView.rootWindowInsets
+            if (insets != null) {
+                // 位置常量 0=左上、1=右上（WindowInsets.RoundedCorner.POSITION_* 的值）。
+                val tl = insets.getRoundedCorner(0)
+                val tr = insets.getRoundedCorner(1)
+                val radius = maxOf(tl?.radius ?: 0, tr?.radius ?: 0)
+                if (radius > 0) {
+                    return radius
+                }
+            }
+        }
+        return dp(24)
+    }
+
+    /**
+     * 进场动画：一级页面在原地略往左移并缩小，二级页面从右侧整屏推入到中间。
+     * 用真 View 而非截图（截图拍不到仪表 SurfaceView），层级上新页置顶、底页在下。
+     * @param hideRevealOnEnd 结束后是否把底页收起（投屏页要把首页藏回去；设置子页底页是浏览器主页，保持可见）。
+     */
+    private fun playEnterAnim(slide: View, reveal: View, hideRevealOnEnd: Boolean) {
+        slide.bringToFront()
+        val w = (root?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        // 起点：新页整屏在右、底页在原位 —— 必须同步设（不能等 post），否则
+        // castLayer 先 VISIBLE 的那一帧会看到它停在屏幕中间＝返回后再进闪一下。
+        slide.translationX = w
+        reveal.translationX = 0f
+        reveal.scaleX = 1f
+        reveal.scaleY = 1f
+        // 但动画本身延到下一帧再 start：首次进场这一帧同步挤了 Surface 重建、
+        // syncBrowserMode、VPN/服务启动一堆重活，同一帧 start 会掉帧卡一下。
+        // 起点已在屏幕外，晚一帧起跑看不见空档，却避开了初始化帧。
+        slide.removeCallbacks(enterStart)
+        slide.post(enterStart)
+        pendingEnterAnim = EnterAnim(slide, reveal, hideRevealOnEnd, w)
+    }
+
+    /** 进场动画的延后启动：从 pendingEnterAnim 取参数，避免捕获一堆字段。 */
+    private val enterStart = Runnable { startPendingEnter() }
+
+    private data class EnterAnim(
+        val slide: View, val reveal: View, val hideRevealOnEnd: Boolean, val w: Float
+    )
+
+    private var pendingEnterAnim: EnterAnim? = null
+    /** 正在跑的进场补间；返回起手时取消，避免和跟手位移打架。 */
+    private var enterAnimator: android.animation.ValueAnimator? = null
+
+    private fun startPendingEnter() {
+        val e = pendingEnterAnim ?: return
+        pendingEnterAnim = null
+        // 页面已被切走、或返回跟手已接管（backSlideView 非空）：别再播进场，
+        // 否则进场动画会覆盖返回位移，两者打架。
+        if (!e.slide.isAttachedToWindow || e.slide.visibility != View.VISIBLE) return
+        if (backSlideView != null) return
+        val slide = e.slide
+        val reveal = e.reveal
+        val w = e.w
+        val va = android.animation.ValueAnimator.ofFloat(1f, 0f)
+        va.duration = 380L
         va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-        va.addUpdateListener { a -> applyBackFollow((a.animatedValue as Float)) }
+        va.addUpdateListener { a ->
+            val p = a.animatedValue as Float      // 1→0，p=1 是起点
+            val t = 1f - p                        // 0→1 的进度
+            slide.translationX = p * w            // 新页：右 → 中间
+            reveal.translationX = -0.22f * w * t  // 底页：中间 → 左移
+            val s = 1f - 0.06f * t
+            reveal.scaleX = s
+            reveal.scaleY = s
+        }
         va.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(a: android.animation.Animator) {
-                val fromSettings = backFromSettings
-                dropBackShot()
-                if (fromSettings) {
-                    // 退设置子页：提交就真关掉它；取消就把真身放回来（截图期间被藏了）
-                    if (commit) {
-                        closeBrowserSettings()
-                    } else {
-                        browserSettingsOverlay?.visibility = View.VISIBLE
-                    }
-                    return
-                }
-                revealHome(1f)
-                if (commit) {
-                    backToHome()
-                } else {
-                    // 取消：回到「浏览器模式那一页」，首页重新收起来、投屏层放回来
-                    pager?.visibility = View.GONE
+                enterAnimator = null
+                slide.translationX = 0f
+                reveal.translationX = 0f
+                reveal.scaleX = 1f
+                reveal.scaleY = 1f
+                if (e.hideRevealOnEnd) {
+                    reveal.visibility = View.GONE
                     navBar?.view?.visibility = View.GONE
-                    castLayer?.visibility = View.VISIBLE
                 }
             }
+
+            override fun onAnimationCancel(a: android.animation.Animator) {
+                enterAnimator = null
+            }
         })
+        enterAnimator = va
         va.start()
     }
 
-    private fun dropBackShot() {
-        val iv = backShotView ?: return
-        backShotView = null
-        (iv.parent as? ViewGroup)?.removeView(iv)
-        iv.setImageDrawable(null)
-        val sc = backScrim
-        backScrim = null
-        (sc?.parent as? ViewGroup)?.removeView(sc)
-        val b = backShotBmp
-        backShotBmp = null
-        if (b != null && !b.isRecycled) {
-            b.recycle()
+    /**
+     * 松手处理。
+     * - 提交：若进度还没到终点，先用短补间把当前页推到出屏（否则轻扫一下就"啪"地跳回首页会闪），
+     *   到位后再切页；切页后这些层已 GONE，复位变换不会被看见 —— 不能在切页前复位，
+     *   否则当前页会先跳回屏幕中间再消失，产生可见闪烁。
+     * - 取消：短补间退回原位，再收起目标页。
+     */
+    private fun finishBackSlide(commit: Boolean) {
+        val v = backSlideView ?: return
+        val b = backRevealView
+        val fromSettings = backSlideFromSettings
+        val fromLog = backSlideFromLog
+        val w = (root?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        val from = (v.translationX / w).coerceIn(0f, 1f)
+        val to = if (commit) 1f else 0f
+        val span = kotlin.math.abs(to - from)
+        val va = android.animation.ValueAnimator.ofFloat(from, to)
+        va.duration = (span * 200f).toLong().coerceIn(90L, 200L)
+        va.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+        va.addUpdateListener { a ->
+            val p = a.animatedValue as Float
+            v.translationX = p * w
+            val navX = -0.25f * w * (1f - p)
+            b?.translationX = navX
+            // 底页保持不透明，由暗变亮交给黑色遮罩（见 applyBackSlide）。
+            val scrimAlpha = ((1f - p) * 0.5f * 255f).toInt().coerceIn(0, 255)
+            backRevealScrim?.alpha = scrimAlpha
+            // 底栏不参与侧滑动画：只被临时显示出来，保持静止。
         }
-        // 退设置子页那套底页截图 / 底色垫层：移除、回收，主页真身放回来。
-        val bs = backBottomShot
-        backBottomShot = null
-        (bs?.parent as? ViewGroup)?.removeView(bs)
-        bs?.setImageDrawable(null)
-        val bg = backBottomBg
-        backBottomBg = null
-        (bg?.parent as? ViewGroup)?.removeView(bg)
-        val bb = backBottomBmp
-        backBottomBmp = null
-        if (bb != null && !bb.isRecycled) {
-            bb.recycle()
-        }
-        if (backFromSettings && browserOverlay != null) {
-            browserOverlay?.visibility = View.VISIBLE
-        }
-        backShotRadius = 0f
-        backFollowProgress = 0f
+        va.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(a: android.animation.Animator) {
+                clearSlideCorner(v)
+                detachRevealScrim()
+                if (commit) {
+                    // 先切页（把层隐藏），再复位 —— 复位发生在隐藏之后，不会闪。
+                    when {
+                        fromLog -> hideLog()
+                        fromSettings -> closeBrowserSettings()
+                        else -> backToHome()
+                    }
+                    v.translationX = 0f
+                    b?.translationX = 0f
+                    b?.alpha = 1f
+                } else {
+                    // 取消：底页回正、复原 alpha。只有"投屏页回首页"这一路要把
+                    // 首页/底栏重新收起（它们是为跟手临时显示的）；日志面板 /
+                    // 设置子页的底页本就可见，复原变换即可，别误收起。
+                    b?.translationX = 0f
+                    b?.alpha = 1f
+                    if (!fromSettings && !fromLog) {
+                        pager?.visibility = View.GONE
+                        navBar?.view?.visibility = View.GONE
+                    }
+                }
+            }
+        })
+        // 字段立即清空：补间期间若又来一次返回不会重入。
+        backSlideView = null
+        backRevealView = null
+        backSlideFromSettings = false
+        backSlideFromLog = false
+        va.start()
     }
 
     /** 返回回调：我们的永不注销，只动态切系统「回桌面」回调；会话/投屏/面板由我们处理，没会话页系统播预测式动画。 */
@@ -6928,9 +8320,17 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
     /** 会话活着 = 七通道至少连一条；决定返回是进画中画还是纯回桌面。 */
     private fun castingLive(): Boolean = (link?.connectedCount() ?: 0) > 0
 
-    /** 进画中画（返回/Home 离开时缩成浮窗接着播）；浏览器模式一律不进。入口不切页，等 PiP 回调再切投屏页；拿不到 PiP 降级回桌面。prefs 未就绪按开算。 */
+    /**
+     * 能接住首帧的画面：本地投屏看 castLayer 那块 SurfaceView；仪表投屏看预览面。
+     * 0x18009 必须等这块就绪再回，否则手机把首帧发到还没挂好的 Surface 上 ——
+     * 仪表档本机那块面根本不解码，只看 surfaceReady 会白等 6 秒兜底，出画慢一倍。
+     */
+    private fun castSurfaceCanRender(): Boolean =
+        surfaceReady || (prefs?.outputMode() == Prefs.OUTPUT_CLUSTER && clusterScreen?.previewReady() == true)
+
+    /** 进画中画（返回/Home 离开时缩成浮窗接着播）；浏览器/仪表投屏都是页面，没有本机画面，一律不进。入口不切页，等 PiP 回调再切投屏页；拿不到 PiP 降级回桌面。prefs 未就绪按开算。 */
     private fun pipOn(): Boolean =
-        prefs?.pip() != false && prefs?.browserMode() != true
+        prefs?.pip() != false && !castPageLikeBrowser()
 
     private fun enterPip(why: String) {
         if (inPip || quitting) {
@@ -6939,7 +8339,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 设置里关了「画中画」：不缩窗，直接回桌面。会话不断 —— 只是没有浮窗。
         if (!pipOn()) {
             AppLog.i(TAG, "PiP off ("
-                    + (if (prefs?.browserMode() == true) "browser mode has no picture"
+                    + (if (castPageLikeBrowser()) "page output has no local picture"
                        else "disabled in settings")
                     + "): staying out of the floating window ($why)")
             backToDesktop()
@@ -7073,7 +8473,13 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         // 打开的一律回到「本次连接」：默认视图是它，上一次选成「全部」不该被记住
         logFull = false
         lastLogText = null
+        // 进场动画：日志面板从右推入，底下那一页左退（与返回严格相反）。
+        // 同步设起点，理由同投屏页——panel 一 VISIBLE 就先摆到屏幕外，别等下一帧。
+        val reveal = if (page == PAGE_CAST) castLayer else pager
         panel.visibility = View.VISIBLE
+        if (reveal != null) {
+            playEnterAnim(panel, reveal, hideRevealOnEnd = false)
+        }
         refreshLog(force = true, scrollDown = true)
         // 面板盖在首页上时，返回该由我们吃掉（先关面板），不能放去 finish 应用
         syncBackCallback()
@@ -7255,6 +8661,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             return
         }
         exporting = true
+        lastExportUri = null   // 这一轮还没成功前，别让「分享」发出上一轮的旧包
         toast("正在打包日志…")
         // 先把队列里攒着的行落到文件，否则「导出前最后 1 秒」的内容只存在于内存里
         AppLog.flushNow()
@@ -7321,11 +8728,38 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 } else {
                     toast("已导出 " + where + "（" + (size / 1024) + " KB）")
                     hint("已导出：" + where)
+                    // 用户要的是「点导出即分享」：打包成功后立刻拉起系统分享。
+                    shareLastExport()
                 }
             }
         }, "carone-export")
         t.isDaemon = true
         t.start()
+    }
+
+    /** 分享最近一次导出的日志包：复用导出时存的 MediaStore content Uri，不重新打包。 */
+    private fun shareLastExport() {
+        val uri = lastExportUri
+        if (uri == null) {
+            toast("还没有可分享的日志包，请先点「导出」")
+            AppLog.w(TAG, "Share requested but no exported MediaStore Uri yet")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_SEND)
+            intent.type = "application/zip"
+            intent.putExtra(Intent.EXTRA_STREAM, uri)
+            intent.putExtra(Intent.EXTRA_SUBJECT, lastExportName)
+            // content Uri 跨应用要给临时读权限；否则接收方打不开 zip。
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val chooser = Intent.createChooser(intent, "分享日志包")
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(chooser)
+            AppLog.i(TAG, "Sharing last exported log pack: " + lastExportName)
+        } catch (e: Throwable) {
+            toast("分享失败：" + e.javaClass.simpleName)
+            AppLog.w(TAG, "Share failed: $e")
+        }
     }
 
     /**
@@ -7345,6 +8779,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 val done = ContentValues()
                 done.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 contentResolver.update(uri, done, null, null)
+                lastExportUri = uri
+                lastExportName = name
                 return "内部存储根目录/" + name
             }
         } catch (e: Throwable) {
@@ -7363,6 +8799,8 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                 val done = ContentValues()
                 done.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 contentResolver.update(uri, done, null, null)
+                lastExportUri = uri
+                lastExportName = name
                 return "下载/" + name
             }
         } catch (e: Throwable) {
@@ -7458,10 +8896,81 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
 
     // ------------------------------------------------------------ 触摸
 
+    /**
+     * 仪表投屏的「车联触控画面」：把画面上的触摸按画面相对坐标映射到手机，发给车联链路。
+     * 这块 Surface 铺满预览框，left/top 恒为 0；尺寸用 pictureSize（SPS 或 0x10008）。
+     */
+    private fun onClusterPreviewTouch(e: MotionEvent): Boolean {
+        val pv = clusterScreen?.previewView() ?: return false
+        if (pv.width <= 0 || pv.height <= 0 || !castingLive()) {
+            return false
+        }
+        // 小屏触控期间外层一律不接管：ScrollView 不滚、侧滑返回不启动。
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                clusterPreviewTouching = true
+                (pv.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                clusterPreviewTouching = false
+            }
+        }
+        val w = pv.width
+        val h = pv.height
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val pic = pictureSize()
+                if (pic[0] <= 0) {
+                    return true
+                }
+                if (gesture) {
+                    sendRaw(CarlifeTouch.MSG_ACTION, lastPx, lastPy, "UP (compensated)")
+                }
+                gesture = true
+                multiActive = true
+                lastMoveAt = 0
+                sendTouchAction(e, 0, 0, w, h, "DOWN")
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (gesture) {
+                    sendTouchAction(e, 0, 0, w, h, "POINTER_DOWN")
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!gesture) {
+                    return true
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastMoveAt < MOVE_INTERVAL_MS) {
+                    return true
+                }
+                lastMoveAt = now
+                sendTouchAction(e, 0, 0, w, h, "MOVE")
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (gesture) {
+                    sendTouchAction(e, 0, 0, w, h, "POINTER_UP")
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (gesture) {
+                    gesture = false
+                    multiActive = false
+                    sendTouchAction(
+                        e, 0, 0, w, h,
+                        if (e.actionMasked == MotionEvent.ACTION_CANCEL) "UP (cancel)" else "UP"
+                    )
+                }
+            }
+            else -> return true
+        }
+        return true
+    }
+
     /** 手指→车联：黑边不发 DOWN；DOWN/MOVE/UP 配对；不知道视频尺寸不发。多指一条 0x68001 消息带两个触点（action 原值+pointerx/y）；触摸方式默认多指走 0x68001，兼容单指走 0x68002/3/4。 */
     private fun onRootTouch(v: View, e: MotionEvent): Boolean {
-        // 浏览器模式本机触摸一个都不发（否则两路输入互相打断）。
-        if (prefs?.browserMode() == true) {
+        // 浏览器 / 仪表投屏：触控都在手机端，车机这块屏一个都不发。
+        if (prefs?.browserMode() == true || prefs?.outputMode() == Prefs.OUTPUT_CLUSTER) {
             return false
         }
         val sv = surfaceView ?: return false
@@ -7481,9 +8990,7 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
                     gesture = false
                     return true                 // 误触黑边，什么都不发
                 }
-                // 尺寸不再只认 SPS：握手谈好的尺寸也够把触点按相对位置
-                // 映射回去。Car+ 弹「需要确认修改分辨率」时它一个帧都不发，只认 SPS
-                // 就会把那次点击整段丢掉 —— 确认框永远点不到。
+                // Car+ 弹确认框时一帧不发，三级兜底保证那次点击不会整段丢掉。
                 val pic = pictureSize()
                 if (pic[0] <= 0) {
                     if (!saidNoSize) {
@@ -7647,9 +9154,9 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
             } else {
                 window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             }
-            // 浏览器模式（这是「车机那块屏」的页面）要真 edge-to-edge：状态栏透明，
-            // 页面内容延伸到状态栏底下透过 —— 字能出现在状态栏区域。首页维持原样。
-            window.statusBarColor = if (page == PAGE_CAST && prefs?.browserMode() == true) {
+            // 页面型输出（浏览器/仪表投屏，这才是「车机那块屏」的页面）要真 edge-to-edge：
+            // 状态栏透明，页面内容延伸到状态栏底下透过 —— 字能出现在状态栏区域。首页维持原样。
+            window.statusBarColor = if (page == PAGE_CAST && castPageLikeBrowser()) {
                 android.graphics.Color.TRANSPARENT
             } else {
                 Ui.BG_TOP
@@ -8043,6 +9550,12 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         /** 申请「忽略电池优化」（后台运行）用的 requestCode。 */
         private const val REQ_IGNORE_BATTERY = 0x7E52
 
+        /** 导入可信 HTTPS 证书链（第一步）用的 requestCode。 */
+        private const val REQ_HTTPS_IMPORT = 0x7E53
+
+        /** 导入可信 HTTPS 私钥（第二步）用的 requestCode。 */
+        private const val REQ_HTTPS_KEY_IMPORT = 0x7E54
+
         /** 上次没走完的标记文件；改名前的 LEGACY_MARKER 认一次后删掉。 */
         private const val MARKER = "carone-running.marker"
         private const val LEGACY_MARKER = "cldbg-running.marker"
@@ -8057,15 +9570,50 @@ class DbgActivity : Activity(), CarlifePlusLink.Listener {
         /** 进程级链路：Activity 没了也不丢；只有点退出才断，否则 onDestroy 只摘监听，下一 Activity 接着用。 */
         private var sharedLink: CarlifePlusLink? = null
 
-        /** 把车机方控媒体键转发给手机播放器（经 0x68008）；链路进程级，Activity 不在也能转发。 */
+        /** 同一手势内偶发的重复上报去重；浏览器档只有网页一个来源，窗口必须短到不吞快速连点。 */
+        private var lastMediaKeyCode = -1
+        private var lastMediaKeyAt = 0L
+
+        /** 把车机媒体键转发给手机播放器；链路进程级，Activity 不在也能转发。 */
         internal fun onMediaKey(keycode: Int) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (keycode == lastMediaKeyCode && now - lastMediaKeyAt < 200L) {
+                AppLog.i(TAG, "Media key " + keycode + " ignored (duplicate within 200ms)")
+                return
+            }
+            lastMediaKeyCode = keycode
+            lastMediaKeyAt = now
             val lk = sharedLink
             if (lk == null) {
                 AppLog.w(TAG, "Media key " + keycode + " ignored: no CarLife link")
                 return
             }
-            val ok = lk.sendHardKey(keycode)
-            AppLog.i(TAG, "Media key " + keycode + " forwarded to the phone (ok=" + ok + ")")
+            // 播放/暂停走 0x18028 MODULE_CONTROL（指南 8.4.2）：硬键 31 对已播曲子
+            // 是空操作，32 也不是所有手机都当暂停；33 是网页 playpause 的内部切换码。
+            when (keycode) {
+                BrowserMediaKey.PLAY -> {
+                    val ok = lk.setMusicPlaying(true)
+                    AppLog.i(TAG, "Browser media PLAY -> 0x18028 music RESUME (ok=" + ok + ")")
+                    return
+                }
+                BrowserMediaKey.PAUSE -> {
+                    val ok = lk.setMusicPlaying(false)
+                    AppLog.i(TAG, "Browser media PAUSE -> 0x18028 music PAUSE (ok=" + ok + ")")
+                    return
+                }
+                BrowserMediaKey.PLAY_PAUSE -> {
+                    val on = !lk.mdMusicRunning()
+                    val ok = lk.setMusicPlaying(on)
+                    AppLog.i(TAG, "Browser media PLAY_PAUSE -> 0x18028 music "
+                            + (if (on) "RESUME" else "PAUSE") + " (ok=" + ok + ")")
+                    return
+                }
+                else -> {
+                    val ok = lk.sendHardKey(keycode)
+                    AppLog.i(TAG, "Media key " + keycode + " -> CarLife hard key "
+                            + keycode + " forwarded to the phone (ok=" + ok + ")")
+                }
+            }
         }
 
         /** Activity 不在时从通知退出：补一次礼貌半关并清引用，回来后 onCreate 新建链路。 */
