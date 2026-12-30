@@ -7,6 +7,69 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /**
+ * 地址卡「入口那一条」显示哪串 URL（纯逻辑，可自测）。
+ *
+ * 优先级：Tesla 兼容开关打开 → Tesla 兼容地址（不管 VPN 是否真的生效，车机进不了 https，
+ * 只能明文）；否则可信 HTTPS 已就绪 → https://域名；否则 → 局域网 http://IP。
+ *
+ * Tesla 的「开了就显示 Tesla 地址」是有意为之：用户要的是开关即所见，
+ * 等 VPN 起来再切会让刚打开那几秒还显示旧 IP。
+ */
+object BrowserAddrPick {
+    /**
+     * @param teslaOn Tesla 兼容开关是否打开（不是 VPN 是否 running）
+     * @param teslaAddress 用户设置的 Tesla 兼容地址
+     * @param httpsReady 可信 HTTPS 证书是否已就绪
+     * @param domain 已申请到的域名
+     * @param lanAddress 局域网入口地址
+     * @param httpPort 明文端口
+     * @param httpsPort HTTPS 端口
+     * @return 要显示的完整 URL 与说明
+     */
+    @JvmStatic
+    fun pick(
+        teslaOn: Boolean, teslaAddress: String,
+        httpsReady: Boolean, domain: String,
+        lanAddress: String, httpPort: Int, httpsPort: Int
+    ): Pick = when {
+        teslaOn -> Pick(
+            "http://" + teslaAddress + ":" + httpPort,
+            "Tesla 兼容地址（明文，无需点击证书）"
+        )
+        httpsReady && domain.isNotEmpty() -> Pick(
+            "https://" + domain + ":" + httpsPort,
+            "可信 HTTPS 域名（地址随证书自动续期）"
+        )
+        else -> Pick("http://" + lanAddress + ":" + httpPort, "")
+    }
+
+    data class Pick(val url: String, val hint: String)
+
+    /**
+     * 实际登记到 DDNS 的 IP（纯逻辑，显示与实际登记共用同一判据，避免漂移）。
+     * - 显式选「跟随 Tesla」→ 无条件用 Tesla 地址；
+     * - 自动模式且 Tesla 兼容开着 → 用 Tesla 地址（真实登记的就是它）；
+     * - 否则 → [autoAddress]（热点优先，否则候选第一个）。
+     */
+    @JvmStatic
+    fun registrationAddress(
+        ipMode: Int, teslaOn: Boolean, teslaAddress: String, autoAddress: String?
+    ): String? = when {
+        ipMode == 1 || teslaOn -> teslaAddress
+        else -> autoAddress
+    }
+
+    /**
+     * 「查看全部 N 个地址」里的 N：展开后真正会列出的条目数。
+     * 局域网候选每条占一行；域名就绪时多一条 https 域名入口（占用第一条的显示位但另算一条）；
+     * Tesla 兼容开着时多一条 Tesla 地址。纯逻辑，PC 自测可直接验证。
+     */
+    @JvmStatic
+    fun addressCount(lanCount: Int, domainReady: Boolean, teslaOn: Boolean): Int =
+        lanCount + (if (domainReady) 1 else 0) + (if (teslaOn) 1 else 0)
+}
+
+/**
  * 给出浏览器访问本机的 IPv4 候选：framework transport 为主、接口名为辅，只取私有地址。
  * 排序为 Wi-Fi 优先于热点；回环由调用方兜底。
  */
@@ -66,7 +129,7 @@ object LanAddresses {
 
     /** 按类型优先级 → 活跃网卡 → 接口名 → 地址排序，保证每次扫描顺序稳定。 */
     @JvmStatic
-    fun rank(entries: List<Entry>): List<Entry> =
+    fun rank(entries: Collection<Entry>): List<Entry> =
         entries.distinctBy { it.iface to it.address }
             .sortedWith(
                 compareBy<Entry> { it.kind.priority }

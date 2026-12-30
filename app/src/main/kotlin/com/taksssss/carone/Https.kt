@@ -54,26 +54,77 @@ internal object Https {
         "t4hNPizYuARdslOLaUNIAOtn9NTo3Sf9o/XnfAEXsD/9xxx9u4m8GraMxG/G44IgfANM8csNbmZFJlgfrWMnnWcTx/oS" +
         "u5nKBbOHUoS4fJEWJS3VGCHDGkkD5Ufg02CvLCvBTv7e+OdXsliHs9GF7g=="
 
-    /** 建只含该证书/私钥的 SSLContext；直接用 DER 内存装配，不经 PKCS#12 文件（算法兼容性更稳）。 */
+    /** 可信 HTTPS 的私有存储（由 DbgActivity 初始化后注入）。 */
+    @Volatile
+    private var store: PublicNameStore? = null
+
+    /** 1=自有域名（读用户导入的证书），2=免费域名（读 ACME 申请的证书），其余用自签兜底。 */
+    @Volatile
+    private var modeProvider: () -> Int = { 0 }
+
+    fun attachStore(s: PublicNameStore?, mode: () -> Int = { 0 }) {
+        store = s
+        modeProvider = mode
+    }
+
+    /**
+     * 建 SSLContext：按当前证书来源取对应证书——自有域名读用户导入的，
+     * 免费域名读 ACME 申请的，两份完全分开；没有/损坏时退回内置自签证书。
+     */
     fun context(): SSLContext? {
-        return try {
-            val cert: Certificate = CertificateFactory.getInstance("X.509")
-                .generateCertificate(ByteArrayInputStream(Base64.getDecoder().decode(CERT_B64)))
-            val key: PrivateKey = KeyFactory.getInstance("RSA")
-                .generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(KEY_B64)))
-            val ks = KeyStore.getInstance("PKCS12")
-            ks.load(null, null)
-            ks.setKeyEntry("carone", key, PASS, arrayOf(cert))
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            kmf.init(ks, PASS)
-            val ctx = SSLContext.getInstance("TLS")
-            ctx.init(kmf.keyManagers, null, null)
-            ctx
-        } catch (t: Throwable) {
-            AppLog.w("WEB", "Cannot build the TLS context (" + t.javaClass.simpleName
-                    + ": " + t.message + "), the HTTPS channel stays off")
+        val material = try {
+            val s = store
+            when (modeProvider()) {
+                1 -> s?.ownCertificate()
+                2 -> {
+                    // 对齐参考实现：证书名和当前配置不一致时不端出去（切域名/服务商期间
+                    // 旧证书会撞新域名），退回自签，等新证书就绪服务会重建。
+                    val pair = s?.certificate()
+                    val name = s?.config()?.name.orEmpty()
+                    val leaf = pair?.first?.firstOrNull()
+                    if (pair != null && name.isNotEmpty() && leaf != null && AcmeCrypto.covers(leaf, name)) {
+                        pair
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Throwable) {
             null
         }
+        return if (material != null) {
+            build(material.first.toList(), material.second, "trusted")
+                ?: fallback()
+        } else {
+            fallback()
+        }
+    }
+
+    private fun fallback(): SSLContext? = try {
+        val cert: Certificate = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(Base64.getDecoder().decode(CERT_B64)))
+        val key: PrivateKey = KeyFactory.getInstance("RSA")
+            .generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(KEY_B64)))
+        build(listOf(cert), key, "carone")
+    } catch (t: Throwable) {
+        AppLog.w("WEB", "Cannot build the TLS context (" + t.javaClass.simpleName
+                + ": " + t.message + "), the HTTPS channel stays off")
+        null
+    }
+
+    private fun build(chain: List<Certificate>, key: PrivateKey, alias: String): SSLContext? = try {
+        val ks = KeyStore.getInstance("PKCS12")
+        ks.load(null, null)
+        ks.setKeyEntry(alias, key, PASS, chain.toTypedArray())
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(ks, PASS)
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(kmf.keyManagers, null, null)
+        ctx
+    } catch (t: Throwable) {
+        AppLog.w("HTTPS", "Cannot build TLS context (" + t.javaClass.simpleName + ": " + t.message + ")")
+        null
     }
 
     private val PASS = "carone".toCharArray()
