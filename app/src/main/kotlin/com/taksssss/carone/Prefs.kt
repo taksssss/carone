@@ -75,11 +75,78 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("localAudio", v).commit()
     }
 
-    /** 输出方式：false 投屏画面（默认），true 浏览器模式（本机起 HTTP 服务供车机浏览器访问）。 */
-    fun browserMode(): Boolean = sp.getBoolean("browserMode", false)
+    /**
+     * 输出方式：0 本地投屏（默认），1 浏览器模式，2 仪表投屏。
+     * 从旧的 browserMode 布尔值迁移一次：true → 1，避免老用户升级后落到投屏。
+     */
+    fun outputMode(): Int {
+        val v = sp.getInt("outputMode", -1)
+        if (v >= 0) {
+            return v.coerceIn(OUTPUT_CAST, OUTPUT_CLUSTER)
+        }
+        return if (sp.getBoolean("browserMode", false)) OUTPUT_BROWSER else OUTPUT_CAST
+    }
+
+    fun setOutputMode(v: Int) {
+        sp.edit().putInt("outputMode", v.coerceIn(OUTPUT_CAST, OUTPUT_CLUSTER)).commit()
+    }
+
+    /** 浏览器模式仍用布尔判断（三十多处），由三态派生，不另存一份。 */
+    fun browserMode(): Boolean = outputMode() == OUTPUT_BROWSER
 
     fun setBrowserMode(v: Boolean) {
-        sp.edit().putBoolean("browserMode", v).commit()
+        setOutputMode(if (v) OUTPUT_BROWSER else OUTPUT_CAST)
+    }
+
+    /** 仪表投屏选中型号（[ClusterModel] 的序号），默认九号 5 寸。 */
+    fun clusterModel(): Int = sp.getInt("clusterModel", 0).coerceIn(0, ClusterModel.values().size - 1)
+
+    fun setClusterModel(v: Int) {
+        sp.edit().putInt("clusterModel", v.coerceIn(0, ClusterModel.values().size - 1)).commit()
+    }
+
+    /**
+     * 仪表投屏的画面通路：false=重编码（默认，解到取帧面后按仪表型号 profile 的
+     * 分辨率/帧率重新编码，ClusterEncoder 全程用 profile.width/height/fps）；
+     * true=直通（把手机原始 H.264 Annex-B 直接按仪表协议封包送出去，兼容性看固件）。
+     * 握手分辨率/帧率两种通路都按仪表型号走。
+     */
+    fun clusterPassthrough(): Boolean {
+        // 从「默认直通」那几个版本升上来时，落盘值还是 true；一次性迁回重编码，
+        // 之后用户再手动选直通就不动它。
+        if (!sp.getBoolean("clusterPassMigrated", false)) {
+            sp.edit().putBoolean("clusterPassMigrated", true)
+                .putBoolean("clusterPassthrough", false).commit()
+        }
+        return sp.getBoolean("clusterPassthrough", false)
+    }
+
+    fun setClusterPassthrough(v: Boolean) {
+        sp.edit().putBoolean("clusterPassthrough", v).commit()
+    }
+
+    /**
+     * 全屏仪表投屏的横/竖选择（仅全屏那一路用，普通投屏方向不受它影响）。
+     * 记住用户上次选的，下次进全屏直接沿用。
+     */
+    fun clusterFullscreenLandscape(): Boolean = sp.getBoolean("clusterFullscreenLandscape", false)
+
+    fun setClusterFullscreenLandscape(v: Boolean) {
+        sp.edit().putBoolean("clusterFullscreenLandscape", v).commit()
+    }
+
+    /** 仪表投屏的「尚未真车测试」说明是否点过「不再提醒」。 */
+    fun clusterDisclaimerSeen(): Boolean = sp.getBoolean("clusterDisclaimerSeen", false)
+
+    fun setClusterDisclaimerSeen(v: Boolean) {
+        sp.edit().putBoolean("clusterDisclaimerSeen", v).commit()
+    }
+
+    /** 上次成功连过的仪表，按型号存名字与 MAC，供下次自动重连。 */
+    fun clusterTarget(index: Int): String? = sp.getString("clusterTarget$index", null)
+
+    fun setClusterTarget(index: Int, value: String) {
+        sp.edit().putString("clusterTarget$index", value).commit()
     }
 
     /**
@@ -173,6 +240,13 @@ internal class Prefs(c: Context) {
         sp.edit().putBoolean("showCastExit", v).commit()
     }
 
+    /** 投屏时屏幕是否保持常亮，默认开（关掉只放系统息屏，CPU/WiFi 锁仍按会话走）。 */
+    fun castKeepAwake(): Boolean = sp.getBoolean("castKeepAwake", true)
+
+    fun setCastKeepAwake(v: Boolean) {
+        sp.edit().putBoolean("castKeepAwake", v).commit()
+    }
+
     /** 画布后端：true=WebGL（更快，个别车机花屏），false=2D canvas（默认）；原生方案下无效。 */
     fun canvasWebgl(): Boolean = sp.getBoolean("canvasWebgl", false)
 
@@ -196,6 +270,63 @@ internal class Prefs(c: Context) {
 
     fun setHideAudioRouteHint(v: Boolean) {
         sp.edit().putBoolean("hideAudioRouteHint", v).commit()
+    }
+
+    /** 可信 HTTPS 的来源档：0=内置自签（默认）/ 1=自有域名（导入证书）/ 2=免费域名（ACME）。 */
+    fun httpsMode(): Int = sp.getInt("httpsMode", 0).coerceIn(0, 2)
+
+    fun setHttpsMode(v: Int) {
+        sp.edit().putInt("httpsMode", v.coerceIn(0, 2)).commit()
+    }
+
+    /**
+     * 证书来源提醒：仅内置自签模式下有意义。开着 Tesla 兼容时若仍是自签，
+     * 提示用户改用免费域名以获得可信 HTTPS；默认开，用户点「不再提醒」后关掉。
+     */
+    fun certSourceRemind(): Boolean = sp.getBoolean("certSourceRemind", true)
+
+    fun setCertSourceRemind(v: Boolean) {
+        sp.edit().putBoolean("certSourceRemind", v).commit()
+    }
+
+    /** 自有域名模式：用户填写的域名（证书由导入文件提供，这里只作展示）。 */
+    fun ownDomain(): String = sp.getString("ownDomain", "").orEmpty()
+
+    fun setOwnDomain(v: String) {
+        sp.edit().putString("ownDomain", v.trim()).commit()
+    }
+
+    /** 免费域名登记到 DDNS 的 IP 来源：0=自动选局域网地址 / 1=跟随 Tesla 兼容地址。 */
+    fun publicNameIpMode(): Int = sp.getInt("publicNameIpMode", 0).coerceIn(0, 1)
+
+    fun setPublicNameIpMode(v: Int) {
+        sp.edit().putInt("publicNameIpMode", v.coerceIn(0, 1)).commit()
+    }
+
+    /**
+     * 免费域名按服务商分开保存，互不影响、默认都为空。
+     * 当前生效的那一份由 [providerDnsName]/[providerDnsToken] 按 provider 读取。
+     */
+    fun dnsName(provider: String): String = sp.getString("dnsName_" + provider, "").orEmpty()
+
+    fun setDnsName(provider: String, v: String) {
+        sp.edit().putString("dnsName_" + provider, v.trim().lowercase(java.util.Locale.ROOT)).commit()
+    }
+
+    fun dnsToken(provider: String): String = sp.getString("dnsToken_" + provider, "").orEmpty()
+
+    fun setDnsToken(provider: String, v: String) {
+        sp.edit().putString("dnsToken_" + provider, v.trim()).commit()
+    }
+
+    /**
+     * Let's Encrypt 订户协议同意状态：和域名/Token 一样放 Prefs，独立于 config 文件。
+     * 切服务商或首次配置重建 config 不会丢失；config 只作兼容旧数据的回退。
+     */
+    fun agreedTerms(): Boolean = sp.getBoolean("agreeLetsEncryptTerms", false)
+
+    fun setAgreedTerms(v: Boolean) {
+        sp.edit().putBoolean("agreeLetsEncryptTerms", v).commit()
     }
 
     /** 上次连接时投屏画面的真实分辨率（宽/高），未连过时给首页显示用。 */
@@ -368,6 +499,15 @@ internal class Prefs(c: Context) {
 
         /** 荣耀车联：com.hihonor.auto。 */
         const val MODE_HONOR = VendorDetect.MODE_HONOR
+
+        /** 输出方式：本地投屏（默认）。 */
+        const val OUTPUT_CAST = 0
+
+        /** 输出方式：浏览器模式（本机起 HTTP 服务供车机浏览器访问）。 */
+        const val OUTPUT_BROWSER = 1
+
+        /** 输出方式：仪表投屏（Wi-Fi Direct 推到摩托车仪表）。 */
+        const val OUTPUT_CLUSTER = 2
 
         /** 渲染方案：原生视频（默认，帧率最好；车机遮挡 video 时换下面两套）。 */
         const val RENDER_NATIVE = 0
