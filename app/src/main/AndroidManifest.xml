@@ -22,6 +22,17 @@
     -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 兼容仪表：Wi-Fi Direct 扫描/连接仪表需要附近设备（33+）或定位（32）。 -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!--
+        WifiP2pManager.initialize() 内部会走 WifiP2pService.enforceAccessPermission()，
+        强制校验 ACCESS_WIFI_STATE（normal 级，安装即授予）；discoverPeers / connect
+        等改状态的方法还要 CHANGE_WIFI_STATE，同为 normal 级。
+    -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!--
         「忽略电池优化」弹窗必须声明这个权限（normal 级，安装即授予，不需要运行时申请）。
