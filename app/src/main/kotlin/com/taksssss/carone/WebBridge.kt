@@ -67,6 +67,12 @@ class WebBridge(
         /** 页面进/出图片模式：true 时本机解码压 JPEG，false 时停掉。 */
         fun onBrowserImageMode(images: Boolean) = Unit
 
+        /** 网页 navigator.mediaSession 的媒体键，转给手机播放器。 */
+        fun onBrowserMediaKey(code: Int) = Unit
+
+        /** 网页 seekbar 拖到的新位置（毫秒），转给手机播放器。 */
+        fun onBrowserSeek(ms: Int) = Unit
+
     }
 
     private var server: ServerSocket? = null
@@ -90,6 +96,19 @@ class WebBridge(
 
     /** 已应用 answer 的那一页：只有它放弃时才拆轨。 */
     private var rtcOwner: Ws? = null
+
+    /** 最近一次媒体状态：晚打开的页面握手时补发，避免系统卡片先显示占位「CarOne 投屏」。 */
+    @Volatile
+    private var lastMediaInfo: String? = null
+    @Volatile
+    private var lastMediaProgress: String? = null
+    @Volatile
+    private var lastMediaPlaying: String? = null
+
+    /** 媒体广播日志节流：进度每秒一条，全打进日志会刷屏；状态翻转仍每条都记。 */
+    private var lastProgressLogAt = 0L
+    private var lastProgressLogState = -1
+    private var lastInfoLog = ""
 
     /** 最近一次 offer SDP：后加入的页面直接拿它建 peer，不必重建 native 轨。 */
     private var rtcOfferSdp: String? = null
@@ -595,11 +614,48 @@ class WebBridge(
 
     /** 给所有页面广播控制指令（BYE / GO / QUIT），供手机侧断开/重连/退出使用。 */
     fun broadcast(cmd: String) {
+        // 记住最新媒体状态：晚打开的页面在 H3 握手时补发，系统卡片一建起来就是真实曲目。
+        if (cmd.startsWith("MI ")) lastMediaInfo = cmd
+        else if (cmd.startsWith("MP ")) lastMediaProgress = cmd
+        else if (cmd.startsWith("MS ")) lastMediaPlaying = cmd
         val snapshot = synchronized(wsClients) { wsClients.toList() }
         for (w in snapshot) {
             w.sendText(cmd)
         }
-        AppLog.i("WEB", "Sent \"" + cmd + "\" to " + snapshot.size + " browser page(s)")
+        // 媒体链路已调通，日志按「变化才记」降频：进度每秒一条但内容几乎一样，
+        // 只在状态位翻转或距上次 >=30 秒时记一条；MI 同曲不重复记；MS 每次翻转都记。
+        val now = android.os.SystemClock.elapsedRealtime()
+        val shouldLog = when {
+            cmd.startsWith("MP ") -> {
+                val state = cmd.substringAfterLast(' ').trim().toIntOrNull() ?: -1
+                val stateChanged = state != lastProgressLogState
+                val due = now - lastProgressLogAt >= 30_000L
+                if (stateChanged || due) {
+                    lastProgressLogState = state
+                    lastProgressLogAt = now
+                    true
+                } else false
+            }
+            cmd.startsWith("MI ") -> {
+                // 歌词滚动会改 song 字段（第一字段），但歌手/专辑不变 → 用第 2、3 字段
+                // （base64 歌手/专辑）做 key，同一首歌重复推只记一次。
+                val fields = cmd.removePrefix("MI ").split(' ')
+                val key = if (fields.size >= 3) fields[1] + "|" + fields[2] else cmd
+                if (key != lastInfoLog) {
+                    lastInfoLog = key
+                    true
+                } else false
+            }
+            else -> true   // MS / GO / BYE 等低频指令照常记
+        }
+        if (shouldLog) {
+            // MI 带整段 base64 封面（数十 KB），全文打进日志会瞬间撑爆；只记命令类型。
+            val summary = when {
+                cmd.startsWith("MI ") -> "MI (" + cmd.length + "B)"
+                else -> cmd
+            }
+            AppLog.i("WEB", "Sent " + summary + " to " + snapshot.size + " browser page(s)")
+        }
     }
 
     /** 标记本轮重连后可再申请 WebRTC；RTW 须等新参数集到达再发。 */
@@ -855,13 +911,19 @@ class WebBridge(
             ws?.close()
             if (ws != null) {
                 val wasImage = ws.wantImage
-                val noMorePages = synchronized(wsClients) {
+                val survivors = synchronized(wsClients) {
                     wsClients.remove(ws)
-                    wsClients.isEmpty()
+                    wsClients.toList()
                 }
-                if (noMorePages) {
+                if (survivors.isEmpty()) {
                     // 空窗留给页面刷新/重连；真停服务时 stop() 会立刻放掉。
                     PlaybackWakeLock.releaseSoon()
+                } else {
+                    // 让出过媒体会话的页面还在（比如两个标签页，关掉持有卡片那个）：
+                    // 通知剩下的一页重新接管，否则系统卡片和方控一起消失。
+                    for (w in survivors) {
+                        w.sendText("RMS")
+                    }
                 }
                 if (videoClient === ws) {
                     videoClient = null
@@ -1301,6 +1363,20 @@ class WebBridge(
                             x1.coerceIn(0f, 1f), y1.coerceIn(0f, 1f),
                             x2.coerceIn(0f, 1f), y2.coerceIn(0f, 1f))
                 }
+                // 网页 navigator.mediaSession 的媒体键：MK <code> → 转给手机播放器。
+                s.startsWith(BrowserMediaKey.CMD) -> {
+                    val code = BrowserMediaKey.parse(s)
+                    if (code >= 0) {
+                        listener.onBrowserMediaKey(code)
+                    }
+                }
+                // 网页 seekbar：`SK <毫秒>` → 0x30005 MEDIA_SEEK_TO。
+                s.startsWith(BrowserMediaKey.SEEK_CMD) -> {
+                    val ms = BrowserMediaKey.parseSeek(s)
+                    if (ms >= 0) {
+                        listener.onBrowserSeek(ms)
+                    }
+                }
                 // WebRTC 握手：RTS → RTO(sdp) → RTA(sdp) → RTR(ready)。
                 s == "RTS" -> {
                     val live = synchronized(this@WebBridge) { rtcStream != null }
@@ -1519,6 +1595,25 @@ class WebBridge(
                             enqueueReplay(cached)
                             replayed = cached.size
                         }
+                    }
+                    // 补发最新媒体信息/进度/播放态：晚打开的页面别只在系统卡片上显示
+                    // 占位「CarOne 投屏」，要等下一轮 0x10035/0x10026（可能几十秒才来）。
+                    lastMediaInfo?.let { sendText(it) }
+                    lastMediaPlaying?.let { sendText(it) }
+                    lastMediaProgress?.let { sendText(it) }
+                    // 系统媒体卡片只能有一个宿主。多标签页并存时，先连上的页面还留着
+                    // 静音锚点在播、方控 handler 还注册着，会和这个页面抢音频焦点，
+                    // 结果谁都建不起卡片、方控键一个都发不出来（日志里 "Browser media
+                    // key" 0 条）。让旧页面让出媒体会话，画面/音频照常，不受影响。
+                    val others = synchronized(wsClients) {
+                        wsClients.filter { it !== this@Ws }
+                    }
+                    if (others.isNotEmpty()) {
+                        for (w in others) {
+                            w.sendText("YMS")
+                        }
+                        AppLog.i("WEB", "Told " + others.size
+                                + " older page(s) to yield the system media session")
                     }
                     AppLog.i("WEB", "Page joined (now " + clientCount() + " browser(s) connected)")
                     if (replayed > 0) {

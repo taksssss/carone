@@ -47,16 +47,19 @@ object BrowserPage {
        -webkit-user-select:none;user-select:none}
   #asp .b{display:inline-block;margin:7px 4px 0;padding:6px 14px;border-radius:16px;
           background:rgba(255,255,255,.18);color:#fff;font-size:12px;cursor:pointer}
-  /* pointer-events:none —— 这层只是提示，不该拦点击。以前它盖在最上面，
-     第一次点击被它吃掉（页面自己把遮罩收起来，但按钮那一下没了），
-     PC 上表现就是「比例条/设置/全屏都要点两次」。 */
+  /* 点击提醒：默认显示；点画面只关掉这一次，想永久关掉要点气泡里的「不再提醒」。
+     文案随「自动全屏」开关变化：开着就同时提醒点全屏。
+     整层 pointer-events:none 不拦点击，只有「不再提醒」按钮单独收事件。 */
   #tap{position:absolute;left:0;top:0;width:100%;height:100%;z-index:20;pointer-events:none;
-       background:rgba(0,0,0,.22);display:flex;align-items:flex-end;justify-content:center;
+       background:rgba(0,0,0,.22);display:none;align-items:flex-end;justify-content:center;
        padding-bottom:16%;box-sizing:border-box;
-       -webkit-user-select:none;user-select:none;cursor:pointer}
+       -webkit-user-select:none;user-select:none}
   #tap div{color:#fff;font:15px/1.7 sans-serif;text-align:center;
            background:rgba(0,0,0,.62);padding:10px 18px;border-radius:22px}
   #tap em{display:block;margin-top:4px;color:#bbb;font-size:12px;font-style:normal}
+  #tapNo{display:inline-block;margin-top:8px;padding:4px 14px;border-radius:14px;
+         border:1px solid rgba(255,255,255,.35);color:#ff9ba3;font-size:12px;
+         cursor:pointer;pointer-events:auto}
   #gear{position:absolute;right:10px;top:46px;z-index:10;
         padding:7px 11px;border-radius:18px;background:rgba(0,0,0,.45);color:#fff;
         font:13px sans-serif;opacity:.35;-webkit-user-select:none;user-select:none;
@@ -74,6 +77,16 @@ object BrowserPage {
 <body>
 <div id="wrap">
   <video id="vv" playsinline webkit-playsinline muted autoplay></video>
+  <!--
+    系统媒体会话锚点。Android Chrome 出系统卡片的硬前提：真实 <audio>/<video> 元素
+    在播放、时长 >=5 秒、unmuted 拿到音频焦点；navigator.mediaSession 只能定制卡片，
+    不能凭空创建（官方："There is no notification for audio from the Web Audio API
+    unless it is played back via an audio element"）。网易云/B站网页就靠真实媒体元素。
+    这里挂一段运行时生成的 10 秒静音 WAV 循环播放（采样全 0x80，无声音），专门负责
+    拿音频焦点、让系统出卡片；真实 PCM 仍走 AudioWorklet -> destination 出声。
+    muted 起播绕过 autoplay 策略，页面加载后立即解除静音拿到焦点。
+  -->
+  <audio id="msa" loop playsinline webkit-playsinline muted></audio>
   <canvas id="cv"></canvas>
   <canvas id="cv2"></canvas>
   <canvas id="rc"></canvas>
@@ -90,8 +103,9 @@ object BrowserPage {
     <div class="r"><span class="k">解码方式</span><span class="v" id="cfgCodec">—</span></div>
     <div class="r"><span class="k">实测帧率</span><span class="v" id="cfgFps">—</span></div>
     <div class="r"><span class="k">比例提醒</span><span class="v tap" id="cfgAsp">开</span></div>
+    <div class="r"><span class="k">点击提醒</span><span class="v tap" id="cfgTap">开</span></div>
   </div>
-  <div id="tap"><div>点一下开启声音和全屏<em>画面会照常播放，声音要一次点击才能放</em></div></div>
+  <div id="tap"><div><span id="tapText">点一下开启声音和全屏</span><em id="tapSub">画面会照常播放，声音要一次点击才能放</em><br><span id="tapNo">不再提醒</span></div></div>
 </div>
 <script>
 (function(){
@@ -99,6 +113,7 @@ object BrowserPage {
 
 var wrap=document.getElementById('wrap'),
     vv=document.getElementById('vv'),
+    msa=document.getElementById('msa'),
     ivs=[document.getElementById('iv0'),document.getElementById('iv1')],
     cv=document.getElementById('cv'),
     cv2=document.getElementById('cv2'),
@@ -112,6 +127,10 @@ var wrap=document.getElementById('wrap'),
     cfgCodec=document.getElementById('cfgCodec'),
     cfgFps=document.getElementById('cfgFps'),
     cfgAsp=document.getElementById('cfgAsp'),
+    cfgTap=document.getElementById('cfgTap'),
+    tapText=document.getElementById('tapText'),
+    tapSub=document.getElementById('tapSub'),
+    tapNo=document.getElementById('tapNo'),
     aspEl=document.getElementById('asp'),
     aspText=document.getElementById('aspText'),
     aspScale=document.getElementById('aspScale'),
@@ -131,13 +150,14 @@ var vcfg=null;                // {w,h,codec,avcc,sps,pps}：视频参数集
 var sink=null;                // 当前解码器（kind = 'wc'）
 var sinkDead=0;               // WebCodecs 建不起来：别再每帧试一次
 var restarts=0;               // 重建次数（自检用）
-var shown=0;                  // 画面出过没有（比例提示、遮罩都看它）
+var shown=0;                  // 画面出过没有（比例提示看它）
 var lastKeyAsk=0;             // RQ 节流
 var autoFs=1, fsIdle=0;
-// **自动全屏是用户的选择，存在浏览器本地**：以前它只活在内存里，刷新一次就回到「开」——
-// 用户明明关掉了，下次打开页面又被全屏，看着像个不生效的开关。
-// （比例提醒那两处早就存了：cmNoAspectTip / cmAspTop。）
+// 自动全屏开关存浏览器本地（cmAutoFs），与比例提醒的 cmNoAspectTip / cmAspTop 一致。
 try{ if(localStorage.getItem('cmAutoFs')==='0') autoFs=0; }catch(e){}
+// 点击提醒：默认开；点一下画面后写 cmNoSoundTip=1 永久不再提醒，齿轮里可再打开。
+var noSoundTip=0;
+try{ if(localStorage.getItem('cmNoSoundTip')==='1') noSoundTip=1; }catch(e){}
 
 function tipShow(t){
   if(!t){ tip.style.display='none'; return; }
@@ -255,6 +275,37 @@ function onText(s){
     stunPort=parseInt(s.substring(5),10)||0;
     return;
   }
+  if(has(s,'MI ')){
+    // 手机 0x10035：歌名/歌手/专辑/封面/时长，交给系统媒体面板展示。
+    var p=s.substring(3).split(' ');
+    if(p.length>=6) applyMediaInfo(b64Text(p[0]),b64Text(p[1]),b64Text(p[2]),p[3],p[4],p[5]);
+    return;
+  }
+  if(has(s,'MP ')){
+    // 手机 0x10036：每秒一次的播放进度（毫秒）+ 可选播放状态位（车机顺带带上的）。
+    // 车联侧（手机 App）暂停/恢复时 0x10026 可能迟到，MP 帧是更稳定的每秒状态源。
+    var p=s.substring(3).split(' ');
+    applyMediaProgress(parseInt(p[0],10)||0);
+    if(p.length>1){
+      var st=(p[1]==='1');
+      // 每秒无条件校准 playbackState：即便 mediaSessionPlaying 已是目标值，也重写一次，
+      // 防止 Chromium 用媒体元素真实状态覆盖声明后造成的卡片漂移（表现为状态晚同步数秒）。
+      // setPlayback 对相同状态会跳过，所以这里只在状态相同时补写 playbackState。
+      if(st!==mediaSessionPlaying) mediaPlaying(st);
+      else { try{ if('mediaSession' in navigator) navigator.mediaSession.playbackState=st?'playing':'paused'; }catch(e){} }
+    }
+    return;
+  }
+  if(has(s,'MS ')){
+    // 手机 0x10026 音乐模块状态：1=RUNNING，0=IDLE；同步媒体面板播放/暂停图标。
+    mediaPlaying(s.substring(3)==='1');
+    return;
+  }
+  // 车机侧多页面仲裁：新页面握手后旧页面收到 YMS 让出系统媒体会话（停静音锚点、
+  // 注销方控 handler），旧页面关掉后仍活着的那页收到 RMS 重新接管。只动媒体会话，
+  // 视频/音频照收，画面不受影响。
+  if(s==='YMS'){ yieldMediaSession(); return; }
+  if(s==='RMS'){ reclaimMediaSession(); return; }
   if(s==='BYE'){ stopSink(); shown=0; send('IDLE'); tipShow('车机已断开投屏'); return; }
   if(s==='QUIT'){ stopSink(); send('IDLE'); return; }
   if(s==='BUSY'){ tipShow('已有一个页面正在播放画面\n请关闭其他标签页后重试'); return; }
@@ -368,7 +419,7 @@ function sendT2(a,b,c){
 // 会把随后的 click 一起吞掉（PC 上「点一下没反应、点两下才行」就是这个）
 function uiTarget(t){
   while(t && t.id!==undefined){
-    if(t.id==='fs'||t.id==='gear'||t.id==='cfg'||t.id==='asp') return true;
+    if(t.id==='fs'||t.id==='gear'||t.id==='cfg'||t.id==='asp'||t.id==='tapNo') return true;
     t=t.parentNode;
   }
   return false;
@@ -525,8 +576,290 @@ function bindTouch(){
 // PCM 走 WS 的二进制帧（[0][pad] + S16LE），播放交给 AudioWorklet：
 // 环形缓冲 + 目标水位 80ms（欠载过就加到最多 300ms）+ ±1% 变速消除晶振漂移，
 // 超过 1.5 秒直接跳到目标水位（切后台回来不补放旧声音）。
-var actx=null, anode=null, legacy=0, asr=0;
+var actx=null, anode=null, legacy=0, asr=0, silentUrl=null;
 var chunk=null, clen=0, nextAt=0, phase=0, step=0, prev=0, havePrev=false;
+
+// 浏览器端媒体控制中心：用 navigator.mediaSession 接管系统媒体面板与方控键。
+// 歌名/歌手/专辑/封面由车机从 CarLife 0x10035 转来（MI），进度来自 0x10036（MP）；
+// 方控动作发 `MK <keycode>` 给车机：play31/pause32 走 0x18028 模块控制+硬键兼容，
+// next16/prev15 走 0x68008 硬键；playpause 发内部切换码 33，车机按 0x10026 判方向。
+// CarLife 没有 HU→MD 的进度拖动命令，进度只读；不注册 seek 动作。
+var mediaSessionReady=false, mediaSessionPlaying=false;
+// 多标签页时系统媒体卡片只能有一个宿主：让出方停锚点+注销 handler，由新页面接管。
+// anchorRetry 记录「锚点还没真正 playing」时已经补过几次 act，成功即清零。
+var mediaSessionYielded=false, anchorRetry=0, anchorRetryTimer=null;
+var mediaDurationSec=0;
+// 封面合并：手机对同一首歌会先发低清图、紧接着补发高清图。
+// 每次直接 new MediaMetadata 会让系统卡片定格在先到的低清图上，所以这里攒 350ms，
+// 期间同一首歌只保留最大的那张图，再一次性提交。
+var mediaArtKey='', mediaPending=null, mediaApplyTimer=null;
+
+// 系统级媒体会话（Android 通知栏/锁屏/方控）能不能出现，取决于浏览器是否认为
+// 「有真实 <audio>/<video> 媒体元素在播放且拿到音频焦点」。Chrome 官方明确：
+// 纯 Web Audio 的音频不会触发媒体通知，必须经 audio 元素播放；且媒体时长 >=5 秒
+// 才会申请完整音频焦点。网易云/B站网页靠的就是真实媒体元素。
+// msa 挂一段运行时生成的 10 秒静音 WAV 循环播放，专门拿音频焦点、让系统出卡片；
+// 真实 PCM 仍走 AudioWorklet -> destination 出声，两条路互不干扰。
+// 静音 WAV 在运行时拼 byte 再 btoa，避免把巨大的 base64 常量塞进 dex。
+function makeSilentWav(){
+  var rate=8000, sec=10, n=rate*sec, len=44+n;
+  var buf=new Uint8Array(len), dv=new DataView(buf.buffer);
+  function tag(o,s){ for(var i=0;i<s.length;i++) buf[o+i]=s.charCodeAt(i); }
+  tag(0,'RIFF'); dv.setUint32(4,36+n,true); tag(8,'WAVE');
+  tag(12,'fmt '); dv.setUint32(16,16,true);
+  dv.setUint16(20,1,true);       // PCM
+  dv.setUint16(22,1,true);       // mono
+  dv.setUint32(24,rate,true); dv.setUint32(28,rate,true);
+  dv.setUint16(32,1,true); dv.setUint16(34,8,true);   // 8-bit
+  tag(36,'data'); dv.setUint32(40,n,true);
+  for(var i=44;i<len;i++) buf[i]=128;   // 8-bit 静音中心值，无声音
+  var bin='';
+  for(var i=0;i<len;i++) bin+=String.fromCharCode(buf[i]);
+  return 'data:audio/wav;base64,'+btoa(bin);
+}
+// 上一曲/下一曲是「能力声明型」handler：Chromium 只在媒体元素真正进入 playing、
+// 会话 active 之后注册才认；页面加载早期注册会被车机忽略、按钮置灰（play/pause
+// 是浏览器自动处理所以一直可用）。setActionHandler 幂等，重复注册无害，
+// 所以锚点 play() resolve 后再声明一次，确保车机把 skip 按钮点亮。
+function registerSkipActions(){
+  try{
+    if(!('mediaSession' in navigator)) return;
+    navigator.mediaSession.setActionHandler('nexttrack',function(){ send('MK 16'); });
+    navigator.mediaSession.setActionHandler('previoustrack',function(){ send('MK 15'); });
+  }catch(e){}
+}
+function playingSilent(){
+  if(!msa) return;
+  try{
+    if(!silentUrl){ silentUrl=makeSilentWav(); msa.src=silentUrl; }
+    var armed=function(){ registerSkipActions(); };
+    if(!msa.paused){ armed(); return; }   // 已在播，幂等，但仍补一次 skip 声明
+    var p=msa.play();
+    if(p&&p['then']) p['then'](armed,function(){});
+    else armed();
+  }catch(e){}
+}
+// 锚点跟随真实播放状态：Chromium 在声明 playbackState=paused 时会用媒体元素的
+// 真实状态推断，元素 playing 就推断成 playing、系统卡片永远显示「暂停」按钮，
+// 点恢复发出来的还是 pause(32)。必须真 pause 元素，卡片才切「播放」按钮、发 play(31)。
+function syncAnchor(on){
+  if(!msa) return;
+  try{
+    if(on){
+      if(!silentUrl){ silentUrl=makeSilentWav(); msa.src=silentUrl; }
+      var p=msa.play();
+      if(p&&p['catch']) p['catch'](function(){});
+    }else{
+      msa.pause();
+    }
+  }catch(e){}
+}
+// 解除静音：内容是数字静音（无声音），但 unmuted 元素才会申请音频焦点，
+// Android 系统才把会话显示为「正在播放的媒体」并接受方控。页面加载即调，
+// 手势里再补一次供个别仍拦截自动播放的浏览器兜底。
+function anchorLive(){ return !!(msa && !msa.paused && !msa.muted); }
+function stopAnchorRetry(){
+  if(anchorRetryTimer){ clearTimeout(anchorRetryTimer); anchorRetryTimer=null; }
+  anchorRetry=0;
+}
+/**
+ * 车机内核上 chrome 的 autoplay 策略常把无手势的 play() 拒掉，且拒绝的 promise 被吞。
+ * 激活后检查锚点是否真的在播：没有就按 0.6s→1.2s→2.4s→4s 退避重试，
+ * 直到成功（或拿到真实手势）；已 playing 则整条链路 no-op。
+ */
+function activateSilent(){
+  if(!msa) return;
+  try{ msa.muted=false; }catch(e){}
+  playingSilent();
+  registerSkipActions();
+  if(anchorLive()){
+    stopAnchorRetry();
+  }else{
+    scheduleAnchorRetry();
+  }
+}
+function scheduleAnchorRetry(){
+  if(anchorRetryTimer || anchorLive() || mediaSessionYielded) return;
+  if(anchorRetry>=4) return;                 // 退避到 4s 仍失败就等真实手势/下次握手
+  var delay=[600,1200,2400,4000][anchorRetry++];
+  anchorRetryTimer=setTimeout(function(){
+    anchorRetryTimer=null;
+    if(mediaSessionYielded) return;
+    if(anchorLive()){ stopAnchorRetry(); return; }
+    try{ msa.muted=false; }catch(e){}
+    if(msa.play && msa.paused){
+      try{ var p=msa.play(); if(p&&p['catch']) p['catch'](function(){}); }catch(e){}
+    }
+    registerSkipActions();
+    if(anchorLive()) stopAnchorRetry(); else scheduleAnchorRetry();
+  },delay);
+}
+/**
+ * 让出系统媒体会话：多标签页并存时，系统卡片只认一个宿主。旧页面若还留着锚点在
+ * 播、handler 还注册着，会和刚连上的页面抢音频焦点，结果谁都建不起卡片、方控失效。
+ * 只让出媒体会话，视频/音频照常收，不影响投屏画面。
+ */
+function yieldMediaSession(){
+  mediaSessionYielded=true;
+  stopAnchorRetry();
+  try{ if(msa){ msa.pause(); msa.muted=true; } }catch(e){}
+  try{
+    if('mediaSession' in navigator){
+      var acts=['play','pause','stop','nexttrack','previoustrack','playpause',
+                'seekto','seekbackward','seekforward'];
+      for(var i=0;i<acts.length;i++){
+        try{ navigator.mediaSession.setActionHandler(acts[i],null); }catch(e){}
+      }
+      try{ navigator.mediaSession.metadata=null; }catch(e){}
+    }
+  }catch(e){}
+  mediaSessionReady=false;
+}
+/** 重新接管：让出方在新页面断开后恢复媒体会话。 */
+function reclaimMediaSession(){
+  if(!mediaSessionYielded) return;
+  mediaSessionYielded=false;
+  setupMediaSession();
+  activateSilent();
+}
+
+function setupMediaSession(){
+  if(mediaSessionReady || mediaSessionYielded) return;
+  try{
+    if(!('mediaSession' in navigator)) return;
+    // 先把 metadata / action / playbackState 全部设好；媒体元素一进入 playing，
+    // 浏览器立刻把这份会话提升为系统级，此时信息必须已就绪。
+    try{ navigator.mediaSession.metadata=new MediaMetadata({
+      title:'CarOne 投屏', artist:'手机媒体 · 方控可控制', album:'CarOne'
+    }); }catch(e){}
+    var act=function(name,code){
+      try{ navigator.mediaSession.setActionHandler(name,function(){
+        // 本地立即同步锚点 + playbackState，系统卡片按钮马上切换，不用等手机回推 MS。
+        if(code===31) setPlayback(true);
+        else if(code===32) setPlayback(false);
+        send('MK '+code);
+      }); }catch(e){}
+    };
+    act('play',31); act('pause',32); act('stop',32);
+    registerSkipActions();   // 早期先注册一次兜底；会话 active 后还会再声明（见 playingSilent/activateSilent）
+    try{ navigator.mediaSession.setActionHandler('playpause',function(){
+      setPlayback(!mediaSessionPlaying);
+      send('MK 33');
+    }); }catch(e){}
+    // CarLife 规范里 0x10036 只是 MD→HU 的进度通知，没有 HU→MD 的拖动命令；
+    // 上游那张常量表里的 0x30005 实机发出去也没反应。显式注销 seek 动作，
+    // 系统媒体面板就不显示可拖动的进度条，只保留只读进度展示。
+    try{ navigator.mediaSession.setActionHandler('seekto',null); }catch(e){}
+    try{ navigator.mediaSession.setActionHandler('seekbackward',null); }catch(e){}
+    try{ navigator.mediaSession.setActionHandler('seekforward',null); }catch(e){}
+    try{ navigator.mediaSession.playbackState=mediaSessionPlaying?'playing':'paused'; }catch(e){}
+    playingSilent();                  // 起 10 秒静音锚点（随后 activateSilent 解除静音）
+    mediaSessionReady=true;
+  }catch(e){}
+}
+// 唯一的播放态同步入口：改 playbackState + 只在状态真正翻转时动锚点。
+// Chromium 的「实际 playbackState」优先取媒体元素真实状态，声明会被它覆盖，
+// 所以必须让锚点跟随；但反复 pause/play 同一个元素会让 Chromium 音频焦点状态机
+// 抖动，表现为「要等很久才能再次暂停/恢复」。加 changed 判定：状态没变就不动元素。
+function setPlayback(on){
+  on=!!on;
+  // 关键：状态没变就整个跳过。重复写 playbackState 会喂 Chromium 通知节流器
+  // （500ms 窗口内新更新级联再排），把按钮响应拖到数秒。手机暂停时 0x10026
+  // 连发多条、加上 MP 帧每秒校准，只有第一次真正翻转该生效。
+  if(on===mediaSessionPlaying) return;
+  mediaSessionPlaying=on;
+  try{ if(!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState=on?'playing':'paused';
+  }catch(e){}
+  syncAnchor(on); pushPosition();   // 切换时用缓存的最新进度提交一次
+}
+function mediaPlaying(on){
+  setupMediaSession();
+  setPlayback(on);
+}
+function b64Bytes(s){
+  if(!s||s==='-'||s==='null') return null;
+  try{
+    var bin=atob(s), out=new Uint8Array(bin.length);
+    for(var i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i);
+    return out;
+  }catch(e){ return null; }
+}
+function b64Text(s){
+  var a=b64Bytes(s);
+  if(!a) return '';
+  try{ return new TextDecoder('utf-8').decode(a); }
+  catch(e){ var t=''; for(var i=0;i<a.length;i++) t+=String.fromCharCode(a[i]); return t; }
+}
+// 手机对同一首歌常连发两张封面：先低清缩略图、再高清大图。
+// 若每次都直接写 metadata，系统媒体卡片会定格在先到的低清图上。这里攒 350ms，
+// 同一首歌（歌名+歌手+专辑为 key）只保留字节数最大的那张，再一次性提交给 mediaSession。
+function applyMediaInfo(song,artist,album,artB64,duration,mode){
+  mediaDurationSec=Math.max(0,parseInt(duration,10)||0);
+  var key=(song||'')+'|'+(artist||'')+'|'+(album||'');
+  var artLen=(artB64&&artB64!=='-')?artB64.length:0;
+  var fresh=(key!==mediaArtKey);
+  if(!fresh && mediaPending && artLen < (mediaPending.artLen||0)) return;  // 低清不盖高清
+  mediaArtKey=key;
+  mediaPending={song:song,artist:artist,album:album,artB64:artB64,artLen:artLen};
+  if(mediaApplyTimer){ clearTimeout(mediaApplyTimer); mediaApplyTimer=null; }
+  mediaApplyTimer=setTimeout(function(){
+    mediaApplyTimer=null;
+    var m=mediaPending; if(!m) return;
+    try{
+      if(!('mediaSession' in navigator)) return;
+      setupMediaSession();
+      // 封面用 data: URI 而不是 blob: URL —— 系统媒体通知/锁屏是独立进程，
+      // 加载不了页面内的 blob: URL；data: URI 内嵌字节，系统进程能解析。
+      var art=b64Bytes(m.artB64), artType='image/jpeg', artSrc='';
+      if(art&&art.length>4){
+        if(art[0]===0x89&&art[1]===0x50) artType='image/png';
+        artSrc='data:'+artType+';base64,'+m.artB64;
+      }
+      var base={title:m.song||'CarOne 投屏', artist:m.artist||'手机媒体', album:m.album||'CarOne'};
+      var commit=function(sizes){
+        navigator.mediaSession.metadata=new MediaMetadata(Object.assign({},base,{
+          artwork:artSrc?[{src:artSrc,sizes:sizes,type:artType}]:[]
+        }));
+        // 换歌重设 metadata 后 Chromium 可能重算 action 位，补一次 skip 声明防止按钮变灰。
+        registerSkipActions();
+      };
+      if(!artSrc){ commit(''); return; }
+      // 先探测真实像素再声明 sizes，避免系统按错误尺寸缩放。
+      // 探测到真实宽高后原图以真实尺寸提交（不加任何缩放），让系统取到最高分辨率。
+      var probe=new Image(), token=mediaArtKey;
+      probe.onload=function(){
+        if(token!==mediaArtKey) return;             // 期间换了歌，丢弃旧图
+        var w=probe.naturalWidth||512, h=probe.naturalHeight||512;
+        commit(w+'x'+h);
+      };
+      probe.onerror=function(){ if(token===mediaArtKey) commit('512x512'); };
+      probe.src=artSrc;
+    }catch(e){}
+  },fresh?60:350);   // 换歌快速提交；同一首歌等高清补齐
+}
+// 显示真实歌曲进度。CarLife 没有 HU→MD 的拖动命令（0x30005 实机无反应），
+// seek 动作在 setupMediaSession 里已注销（handler=null），系统卡片即使画了进度条
+// 也拖不动 —— 这是「显示进度但不可拖」。
+// 关键：Chromium 的 MediaNotificationManager 有 500ms 通知节流器，窗口内每次更新
+// 都会级联再排 500ms。若每秒都 setPositionState，方控/卡片按钮会被拖到几秒才响应
+// （实测 3~4 秒才能再次暂停/恢复）。所以进度降频到每 5 秒提交一次，避开级联；
+// 按钮切换时（setPlayback）强制提交缓存的最新进度，保证状态准确。
+var mediaPosMs=0, mediaPosAt=0;
+function pushPosition(){
+  try{
+    if(!('mediaSession' in navigator)) return;
+    if(mediaDurationSec<=0) return;
+    navigator.mediaSession.setPositionState({
+      duration:mediaDurationSec, playbackRate:1, position:Math.max(0,mediaPosMs)/1000
+    });
+    mediaPosAt=Date.now();
+  }catch(e){}
+}
+function applyMediaProgress(ms){
+  mediaPosMs=Math.max(0,ms);
+  if(Date.now()-mediaPosAt>=5000) pushPosition();   // 每秒帧，5 秒才推一次，避开通知节流
+}
 
 var PLAYER=[
   "const MIN_T=0.08,MAX_T=0.30,STEP_T=0.04,LIMIT=1.50;",
@@ -597,7 +930,9 @@ function unlockAudio(){
   try{ actx=new AC(); }catch(e){ return; }
   asr=actx.sampleRate||48000;
   try{
-    actx.onstatechange=function(){ if(actx.state==='running') askSound(); };
+    actx.onstatechange=function(){
+      if(actx.state==='running') askSound();
+    };
   }catch(e){}
   resumeAudio();
   if(!actx.audioWorklet){ legacyStart(); return; }
@@ -608,6 +943,10 @@ function unlockAudio(){
       try{ URL.revokeObjectURL(url); }catch(e){}
       try{
         anode=new AudioWorkletNode(actx,'carlink-audio',{numberOfInputs:0,outputChannelCount:[2]});
+        // 真实 PCM 直连 destination 出声。
+        // 系统媒体卡片另走 msa 的 10 秒静音 WAV 锚点：Android Chrome 只认「真实
+        // media element 在播且时长 >=5 秒、unmuted 拿到焦点」，Web Audio / MediaStream
+        // 都不申请音频焦点，所以两者必须分开：声音走 Web Audio，卡片走静音锚点。
         anode.connect(actx.destination);
         askSound();
       }catch(e){ anode=null; legacyStart(); }
@@ -618,10 +957,35 @@ function unlockAudio(){
   }catch(e){ legacyStart(); }
 }
 
+// 点击提醒：不再判断有没有声音，默认每次打开页面都提示。点画面只 hideTap（下次还弹），
+// 只有点气泡里的「不再提醒」才写 cmNoSoundTip=1 永久关闭，齿轮里可以随时再打开。
+// 文案跟「自动全屏」走。
+function tapLabel(){
+  if(tapText) tapText.textContent = autoFs ? '点一下开启声音和全屏' : '点一下开启声音';
+  if(tapSub) tapSub.textContent = '画面会照常播放，声音要一次点击才能放';
+}
+function hideTap(){
+  if(tapEl && tapEl.style.display!=='none') tapEl.style.display='none';
+}
+function showTap(){
+  if(!tapEl || noSoundTip) return;
+  tapLabel();
+  tapEl.style.display='flex';
+}
+/** 只有「不再提醒」按钮 / 齿轮开关会调它；点画面本身不改这个标志。 */
+function setNoSoundTip(v){
+  noSoundTip = v ? 1 : 0;
+  try{
+    if(noSoundTip) localStorage.setItem('cmNoSoundTip','1');
+    else localStorage.removeItem('cmNoSoundTip');
+  }catch(ig){}
+  cfgPaint();
+  if(noSoundTip) hideTap(); else showTap();
+}
 function askSound(){
-  // **只在 AudioContext 真的在跑的时候才要声音**：自动播放策略下，用户第一次点击
-  // 之前它是 suspended，这时让服务端开音频只会把 PCM 灌进一个不出声的环形缓冲，
-  // 攒满 1.5 秒再被丢掉 —— 用户听到的是「点开之后先静一下」。
+  // **只在 AudioContext 真的在跑的时候才要声音**：若浏览器仍拦截自动播放，它是
+  // suspended，这时让服务端开音频只会把 PCM 灌进一个不出声的环形缓冲，
+  // 攒满 1.5 秒再被丢掉 —— 用户听到的是「解锁之后先静一下」。
   if(!actx) return;
   try{ if(actx.state!=='running') return; }catch(e){}
   send('S');
@@ -771,8 +1135,7 @@ function startSink(){
 function noCodec(why){
   sinkDead=1;
   // **http 页面永远没有 WebCodecs**（Chromium 只在 https 安全上下文给 VideoDecoder），
-  // 这是设计使然、不是浏览器老旧 —— 绝不能提示「缺少 WebCodecs / 换浏览器」：
-  // 换什么浏览器在 http 下都一样。用户换个说法只会白折腾，还掩盖真正的问题
+  // http 下换什么浏览器都一样，不能提示「缺少 WebCodecs / 换浏览器」而掩盖真正原因
   // （服务端没把 JPEG 图片送过来）。日志锚点也分开，grep 时一眼看出是哪种页面。
   var plain=(location.protocol!=='https:');
   warn(plain ? 'no-path-http' : why);
@@ -1011,7 +1374,7 @@ function rtcClose(){
 function rtcFail(why, notify){
   warn(why);
   // **一次失败就到底**：每一轮 RTC 都是一整套 offer/answer/ICE，连着试两次
-  // 只会把画面黑的时间拉长一倍。要重试就刷新页面（那是用户明确要求的动作）。
+  // 只会把画面黑的时间拉长一倍。要重试就刷新页面。
   rtcTries=2;
   rtcClose();
   if(sink && sink.kind==='rtc'){
@@ -1265,7 +1628,7 @@ function startImageSink(){
 function stopSink(){
   var s=sink;
   sink=null;
-  // 参数集变了 / 换连接时会重来一次：上一轮「建不起来」的结论不再算数
+  // 参数集变了 / 换连接时重新判定解码器状态
   sinkDead=0;
   if(s){ try{ s.stop(); }catch(e){} }
   rtcClose();
@@ -1308,8 +1671,7 @@ function warn(why){
 
 function markShown(){
   // **无条件收掉提示**。切分辨率/换参数集时会重建解码器并再显示一次「等待画面…」，
-  // 而 `shown` 早就是 1 了 —— 以前这里 `if(shown) return`，于是提示再也不消失
-  // （用户看到的是「明明已经连上了，还一直提示连接中」）。
+  // 而 `shown` 早就是 1 了，若先 return 会让提示一直不消失。
   if(tip.style.display!=='none') tip.style.display='none';
   if(shown) return;
   shown=1;
@@ -1647,8 +2009,16 @@ var fsUnsupported=0;
 function fsRequest(el){
   var fn=el.requestFullscreen||el.webkitRequestFullscreen
       ||el.webkitRequestFullScreen||el.msRequestFullscreen;
-  if(fn){ try{ fn.call(el); return; }catch(e){} }
-  // 明确不支持（iOS Safari 只允许 <video> 全屏）：说清楚，别让用户以为点了没反应
+  // Chromium 硬性规定：全屏必须由用户手势触发。因此这里只在 firstGesture（触摸/点击）
+  // 里调用，绝不在页面加载时调 —— 无手势调用必抛 DOMException，控制台会记一条红字。
+  // API 存在但被策略拒绝时静默吞掉，别误报「不支持」；只有 API 不存在才提示。
+  if(fn){
+    try{
+      var pr=fn.call(el);
+      if(pr && pr['catch']) pr['catch'](function(){});
+      return;
+    }catch(e){ return; }
+  }
   if(!fsUnsupported){
     fsUnsupported=1;
     warn('no-fullscreen-api');
@@ -1811,22 +2181,19 @@ function onViewportChanged(){
   if(shown) later(checkAspect,200);
 }
 
-// ---------------------------------------------------------------- 遮罩 / 齿轮
-function hideTap(){
-  if(tapEl && tapEl.style.display!=='none') tapEl.style.display='none';
-}
-
+// ---------------------------------------------------------------- 齿轮
 /**
- * 第一次用户手势统一走这里。
- *
- * 为什么在 pointerdown **和** click 都调一次：部分平板/浏览器只认其中一种手势
- * （iOS 上 pointerdown 期间不允许 AudioContext.resume，全屏也只有 video 能进）。
- * 两处都试，成功过的会在内部变成 no-op。
+ * 用户手势兜底：声音和媒体会话现在页面加载就自动起（见 boot），不再等点击。
+ * 这里保留 unlockAudio/activateSilent，供自动播放被浏览器策略拦下时补一次；
+ * 成功过的步骤内部是 no-op。pointerdown 和 click 都调，兼容只认一种手势的浏览器。
  */
 function firstGesture(){
+  // 点画面只关掉这一次，下次打开仍提醒；想永久关掉点气泡里的「不再提醒」。
   hideTap();
   unlockAudio();
-  if(autoFs && !fsElement()) fsRequest(document.documentElement);
+  if(mediaSessionYielded) reclaimMediaSession(); else activateSilent();
+  // 全屏只能在这里（真实用户手势里）请求：autoFs 开时点任意位置即进全屏。
+  if(autoFs) fsAuto();
 }
 
 // 兜底：如果 pointerdown 那一下没能解锁（平板常见），click 还有一次机会
@@ -1843,6 +2210,8 @@ function cfgPaint(){
   }
   if(cfgFs) cfgFs.textContent=autoFs?'开':'关';
   if(cfgAsp) cfgAsp.textContent=noAspectTip?'关':'开';
+  if(cfgTap) cfgTap.textContent=noSoundTip?'关':'开';
+  tapLabel();
 }
 
 bindTouch();
@@ -1878,6 +2247,17 @@ cfgAsp.addEventListener('click',function(e){
     if(shown) later(checkAspect,200);
   }
 },false);
+// 点击提醒：关掉就不再弹；再打开时立刻按当前自动全屏状态弹出来
+cfgTap.addEventListener('click',function(e){
+  if(e && e.preventDefault) e.preventDefault();
+  setNoSoundTip(!noSoundTip);
+},false);
+// 气泡里的「不再提醒」：永久关闭；齿轮里可以再打开
+tapNo.addEventListener('click',function(e){
+  if(e && e.preventDefault) e.preventDefault();
+  if(e && e.stopPropagation) e.stopPropagation();
+  setNoSoundTip(1);
+},false);
 
 aspScale.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspPick(1); },false);
 aspScreen.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspPick(0); },false);
@@ -1885,7 +2265,6 @@ aspIg.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefa
 aspNo.addEventListener('click',function(e){ if(e&&e.preventDefault)e.preventDefault(); aspNever(); },false);
 aspEl.addEventListener('click',function(e){ if(e && e.stopPropagation) e.stopPropagation(); },false);
 
-// 遮罩本身 pointer-events:none，点不到它；第一次手势由 onDown / document.click 接管
 
 document.addEventListener('fullscreenchange',function(){
   fsLabel(); sendViewport(); if(shown) later(checkAspect,300);
@@ -1904,6 +2283,16 @@ window.addEventListener('pagehide',function(){
 
 cfgPaint();
 fsLabel();
+showTap();   // 默认提醒点一下；只有关掉提醒后不再出现（点画面只关本次）
+  // 页面一加载就把媒体会话和声音起好，不再等「点一下」：
+  //   媒体会话：占位 metadata + action handlers，真实信息随后由 MI/MP/MS 命令更新。
+  //   声音：新版本接入媒体控制后浏览器已允许自动出声，直接 unlockAudio + 解除静音锚点；
+  //         首次手势里仍会补一次，兼容个别仍拦截自动播放的浏览器。
+  //   全屏：浏览器规定必须由用户手势触发，加载时不能调 requestFullscreen（会抛
+  //         DOMException 红字）。autoFs 开时由首次触摸/点击的 firstGesture 请求。
+setupMediaSession();
+unlockAudio();
+activateSilent();
 connect();
 setInterval(tick,500);
 })();

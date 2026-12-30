@@ -3,7 +3,6 @@ package com.taksssss.carone
 import android.app.ActivityManager
 import android.app.Notification
 import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.app.NotificationChannel
@@ -21,43 +20,65 @@ import java.lang.ref.WeakReference
  * 通知只报阶段、不带数字（系统通道刷新与界面计数天然不同步），带「重连 / 退出」按钮。
  * 链路、解码器、UI 全在 [DbgActivity]；按钮与界面同名按钮走同一入口，进程级链路在 Activity 不在时也继续跑。
  * 前台服务类型 mediaPlayback：dataSync 在 Android 15+ 有每日 6 小时上限，mediaPlayback 无时长限制。
+ *
+ * 媒体会话只在「本机当车机端接局域网里的手机」（MODE_PEER）注册，用来接系统方控键；
+ * 浏览器投屏档不注册 —— 那一档的媒体会话由网页的 navigator.mediaSession 负责，
+ * 原生再去注册只会和网页抢系统媒体面板。
  */
 class KeepAliveService : Service() {
 
     @Volatile
     private var started = false
 
-    /**
-     * 只接车机方控媒体键，不建 MediaStyle 通知；收到后转成 CarLife 硬按键 0x68008 转发。
-     * 仅浏览器模式生效（本地投屏的方控语义归车机）。
-     */
     private var mediaSession: MediaSession? = null
+
+    /** 只有局域网手动档（本机当车机端）才注册媒体会话接方控键。 */
+    private fun mediaSessionWanted(): Boolean =
+        Prefs(this).connMode() == Prefs.MODE_PEER
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
         instance = this
-        initMediaSession()
+        syncMediaSession()
         AppLog.i("KEEP", "KeepAliveService created (foreground, type=mediaPlayback)")
     }
 
+    /** 连接方式切换后调用：不再是车机端就立刻释放会话。 */
+    private fun syncMediaSession() {
+        if (mediaSessionWanted()) {
+            if (mediaSession == null) {
+                initMediaSession()
+            }
+            return
+        }
+        if (mediaSession == null) {
+            return
+        }
+        releaseMediaSession()
+        AppLog.i("KEEP", "MediaSession released (not in LAN car-head-unit mode)")
+    }
+
+    private fun releaseMediaSession() {
+        val s = mediaSession ?: return
+        mediaSession = null
+        try {
+            s.isActive = false
+            s.release()
+        } catch (e: Throwable) {
+            AppLog.w("KEEP", "MediaSession release failed: $e")
+        }
+    }
+
+    /** 局域网车机端才走这里：系统方控键转给手机播放器。 */
     private fun initMediaSession() {
         try {
             val s = MediaSession(this, "carone-steering")
             s.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
                     MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
-            val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
-                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP
-            s.setPlaybackState(
-                PlaybackState.Builder()
-                    .setState(PlaybackState.STATE_PLAYING, 0L, 1f)
-                    .setActions(actions)
-                    .build()
-            )
             s.setCallback(object : MediaSession.Callback() {
                 private fun forward(code: Int) {
-                    if (Prefs(this@KeepAliveService).browserMode()) {
+                    if (mediaSessionWanted()) {
                         DbgActivity.onMediaKey(code)
                     }
                 }
@@ -71,7 +92,7 @@ class KeepAliveService : Service() {
             }, Handler(Looper.getMainLooper()))
             s.isActive = true
             mediaSession = s
-            AppLog.i("KEEP", "MediaSession armed for steering-wheel media keys (no card)")
+            AppLog.i("KEEP", "MediaSession armed for LAN car-head-unit (steering keys)")
         } catch (e: Throwable) {
             AppLog.w("KEEP", "MediaSession init failed (steering keys unavailable): $e")
         }
@@ -80,15 +101,7 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         instance = null
         started = false
-        try {
-            mediaSession?.let {
-                it.isActive = false
-                it.release()
-            }
-        } catch (e: Throwable) {
-            AppLog.w("KEEP", "MediaSession release failed: $e")
-        }
-        mediaSession = null
+        releaseMediaSession()
         // 再撤一次：没走 stop() 的路径也要保证状态栏干净。
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -296,6 +309,11 @@ class KeepAliveService : Service() {
 
         fun isRunning(): Boolean = instance != null
 
+        /** 连接方式切换后立刻重评媒体会话；服务还没起则由 onCreate 读偏好决定。 */
+        fun syncMediaSession() {
+            instance?.syncMediaSession()
+        }
+
         /** 启动保活（连接流程开始时调一次）。 */
         fun start(ctx: Context) {
             wanted = true
@@ -320,6 +338,7 @@ class KeepAliveService : Service() {
             if (s != null) {
                 // 已请求退出时丢掉更新：不能把 wanted 置回 true，否则通知又长出来
                 if (wanted) {
+                    s.syncMediaSession()
                     s.sync(text, sub, busy)
                 }
                 return

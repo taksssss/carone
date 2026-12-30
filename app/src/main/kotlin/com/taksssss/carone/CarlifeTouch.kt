@@ -56,8 +56,9 @@ object CarlifeTouch {
     }
 
     /**
-     * 硬按键 0x68008（CarlifeCarHardKeyCode）：与触摸共用 9340 通道和 8B 头，
-     * 但走 dispatchKeyEvent；keycode 用 Android KeyEvent 码（BACK=4 / HOME=3 / MENU=82）。
+     * 硬按键 0x68008（CarlifeCarHardKeyCode）：与触摸共用 9340 通道和 8B 头。
+     * keycode 是 CarLife 协议表 10.6-1 的硬键码（1..34），不是 Android KeyEvent 码；
+     * 参考 carlife_pc_tool/protocol/constants.py 与官方接入指南，媒体键尤其不能照抄 KeyEvent。
      */
     const val MSG_HARD_KEY = 0x68008
 
@@ -92,17 +93,17 @@ object CarlifeTouch {
         return out.toByteArray()
     }
 
-    /** Android KeyEvent 里我们可能用得上的几个码。 */
-    const val KEY_BACK = 4
-    const val KEY_HOME = 3
+    /** CarLife 硬键码：HOME=1，BACK=14，MEDIA=9（不是 Android KeyEvent 的 3/4/85）。 */
+    const val KEY_HOME = 1
+    const val KEY_BACK = 14
+    const val KEY_MEDIA = 9
 
-    /** 媒体键（方控）：车机 MediaSession 收到后转成这些码，经 0x68008 转发给手机播放器。 */
-    const val KEY_MEDIA_PLAY_PAUSE = 85
-    const val KEY_MEDIA_STOP = 86
-    const val KEY_MEDIA_NEXT = 87
-    const val KEY_MEDIA_PREVIOUS = 88
-    const val KEY_MEDIA_PLAY = 126
-    const val KEY_MEDIA_PAUSE = 127
+    /** 媒体键（方控/网页 mediaSession）：CarLife 表 10.6-1，经 0x68008 转发给手机播放器。 */
+    const val KEY_MEDIA_NEXT = 16        // KEYCODE_Seek_Add：下一首
+    const val KEY_MEDIA_PREVIOUS = 15    // KEYCODE_Seek_Sub：上一首
+    const val KEY_MEDIA_PLAY = 31        // KEYCODE_Media_Start：播放
+    const val KEY_MEDIA_PAUSE = 32       // KEYCODE_Media_Stop：暂停
+    const val KEY_MEDIA_STOP = 32        // CarLife 没有独立 Stop，暂停与停止共用 32
 
     /** 视频尺寸是否在 f6 允许的范围内（1..0x2000）。 */
     @JvmStatic

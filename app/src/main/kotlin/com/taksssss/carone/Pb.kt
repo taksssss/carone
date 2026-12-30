@@ -92,6 +92,15 @@ object Pb {
         return out.toByteArray()
     }
 
+    /** 0x30005 MEDIA_SEEK_TO：{1:进度毫秒}，与 0x10036 的 progressBar 同字段。 */
+    @JvmStatic
+    fun mediaSeek(ms: Int): ByteArray {
+        val out = ByteArrayOutputStream(6)
+        writeVarint(out, tag(1, 0).toLong())
+        writeVarint(out, ms.coerceAtLeast(0).toLong())
+        return out.toByteArray()
+    }
+
     /**
      * 视频格式：08 <w> 10 <h> 18 <fps>（三个 uint32，均须 > 0）。
      * 对应 o0.j(int,int,int)，是 0x10008（VIDEO_INIT_DONE）唯一必需的载荷。

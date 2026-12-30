@@ -53,6 +53,18 @@ class CarlifePlusLink {
         /** 记下对端编码尺寸（仅供菜单显示），不改变跟随策略。 */
         fun onPeerSize(w: Int, h: Int) {
         }
+
+        /** 手机端 0x10035 当前歌曲信息（歌名/歌手/专辑/封面/时长），交给网页媒体面板。 */
+        fun onMediaInfo(info: CarlifeMediaInfo) {
+        }
+
+        /** 手机端 0x10036 播放进度（毫秒）。 */
+        fun onMediaProgress(ms: Int) {
+        }
+
+        /** 0x10026 音乐模块状态变化；同步浏览器媒体面板的播放/暂停图标。 */
+        fun onMediaPlaybackState(playing: Boolean) {
+        }
     }
 
     /** 连上之后我们做什么。 */
@@ -153,6 +165,26 @@ class CarlifePlusLink {
     /** 上次 0x10026 里对端说没开的模块号（空 = 都开着）。 */
     private var mdOffIds: List<Int> = emptyList()
 
+    /** 0x10026 里音乐模块（3）是否 RUNNING；网页按播放键时据此改发暂停键。 */
+    @Volatile
+    private var mdMusicRunning = false
+
+    /**
+     * 0x10035 日志节流 key：手机歌词滚动时每帧都发 0x10035（只改 song 字段），
+     * 全打进日志会刷屏。按歌手/专辑/封面大小判断「换曲」，只有换曲才记一条。
+     */
+    private var lastMediaLogKey = ""
+
+    /**
+     * 本地播放/暂停操作后的保护窗口（毫秒）：这段时间内忽略 0x10026 回推的相反状态。
+     * 手机在换歌时会把操作前的旧状态（常是 playing）随 0x10035 一起回推，约几十 ms 后
+     * 到达，正好盖掉刚设的暂停，表现为「暂停被忽略、要再点一次」。窗口内以本地为准。
+     */
+    @Volatile
+    private var musicCmdAt = 0L
+    private var musicCmdTarget = false
+    private val MUSIC_CMD_GUARD_MS = 1500L
+
     /** 是否收到过手机证明（0x10049），供 MD 阶段看门狗判断。 */
     @Volatile
     private var proofSeen = false
@@ -203,6 +235,38 @@ class CarlifePlusLink {
     @Volatile
     private var screenSize = intArrayOf(0, 0)
 
+    /**
+     * 仪表投屏：仪表自带固定分辨率/帧率，握手时直接报它，不走缩放档也不跟对端档位。
+     * null / 0 表示普通投屏，继续用 [VIDEO_FPS] 和屏幕尺寸档。
+     */
+    @Volatile
+    private var instrumentSize: IntArray? = null
+
+    @Volatile
+    private var instrumentFps = 0
+
+    /** 0x18007 第 3 位：仪表档用仪表帧率，普通档固定 60。 */
+    private fun handshakeFps(): Int = if (instrumentFps > 0) instrumentFps else VIDEO_FPS
+
+    /**
+     * 设置仪表固定画面参数；传 0 退出仪表档。只影响下一次握手，会话中另调 [resendEncoderSize]。
+     */
+    fun setInstrumentFormat(w: Int, h: Int, fps: Int) {
+        val next = if (w > 0 && h > 0) intArrayOf(w, h) else null
+        val old = instrumentSize
+        val changed = if (next == null) {
+            old != null || instrumentFps != 0
+        } else {
+            old == null || old[0] != next[0] || old[1] != next[1] || instrumentFps != fps
+        }
+        instrumentSize = next
+        instrumentFps = if (next != null && fps > 0) fps else 0
+        if (changed) {
+            applyEncodeSize("instrument profile "
+                    + (if (next == null) "off" else next[0].toString() + "x" + next[1] + "@" + fps))
+        }
+    }
+
     /** 已选的画面尺寸档（[EncodeSize.SIZE_UNSET] = 按对端推断）。 */
     @Volatile
     private var sizePref = EncodeSize.SIZE_UNSET
@@ -232,6 +296,18 @@ class CarlifePlusLink {
 
     fun setListener(l: Listener?) {
         listener = l
+    }
+
+    /**
+     * 只在 listener 仍是 [expected] 时清掉它。覆盖安装 / Activity 重建时，旧实例的
+     * onDestroy 可能晚于新实例的 onCreate —— 无条件 setListener(null) 会把新实例
+     * 刚挂上的 listener 一起清掉，于是链路照常连上、onState 回调却全丢，界面卡在首页。
+     * 按身份条件清，谁挂的谁摘，绝不误伤继任者。
+     */
+    fun clearListenerIf(expected: Listener) {
+        synchronized(this) {
+            if (listener === expected) listener = null
+        }
     }
 
     fun setTarget(host: String?, timeoutMs: Int) {
@@ -278,8 +354,9 @@ class CarlifePlusLink {
         if (size[0] <= 0 || size[1] <= 0) {
             return false
         }
-        val fmt = Pb.videoEncoderInit(size[0], size[1], VIDEO_FPS, needAdapterScreen)
-        AppLog.i("CMD", "Resending 0x18007 mid-session: " + size[0] + "x" + size[1]
+        val fps = handshakeFps()
+        val fmt = Pb.videoEncoderInit(size[0], size[1], fps, needAdapterScreen)
+        AppLog.i("CMD", "Resending 0x18007 mid-session: " + size[0] + "x" + size[1] + "@" + fps
                 + " (the peer rebuilds its encoder, the stream restarts with a new SPS)")
         reply(MSG_ENCRYPT_READY, fmt, "resend video format " + size[0] + "x" + size[1])
         return true
@@ -305,8 +382,10 @@ class CarlifePlusLink {
                 AppLog.w("CMD", "onPeerProfile(clear) callback threw (ignored)")
             }
         }
-        val own = if (contradictory) null else remembered
-        val size = if (own != null) intArrayOf(own[0], own[1]) else want
+        // 仪表自带分辨率优先于对端自报档：选中哪台仪表就报哪台的原始尺寸。
+        val fixed = instrumentSize
+        val own = if (contradictory || fixed != null) null else remembered
+        val size = fixed ?: if (own != null) intArrayOf(own[0], own[1]) else want
         val before = encodeSize
         encodeSize = size
         val aspect = if (w > 0 && h > 0) {
@@ -329,6 +408,7 @@ class CarlifePlusLink {
                         && EncodeSize.isLandscape(own[0], own[1]) != EncodeSize.isLandscape(w, h))
                     " [peer profile is " + EncodeSize.label(own[0], own[1])
                             + ", other orientation than the setting]" else "")
+                + (if (fixed != null) " [instrument profile]" else "")
                 + (if (before[0] != size[0] || before[1] != size[1])
                     " [was " + before[0] + "x" + before[1] + "]" else ""))
     }
@@ -353,20 +433,21 @@ class CarlifePlusLink {
         }
     }
 
-    /** 由解码侧告知 SPS 里对端实际编码的尺寸；与请求不一致时记为对端档位，下轮跟随。 */
+    /**
+     * SPS 里对端实际编码的尺寸。同方向新尺寸 = 用户在车联里改了分辨率：
+     * 记成档位并触发一次按新尺寸重握（见 onPeerProfile），重连后画面正常。
+     * 反方向只记菜单，不接管。
+     */
     fun notePeerSize(w: Int, h: Int) {
         if (w <= 0 || h <= 0) {
             return
         }
-        // 基准是实际请求的尺寸（可能已缩放），不是裸屏幕尺寸。
         val want = requestedSize()
         val own = peerOwnFormat
         if (w == want[0] && h == want[1]) {
-            // 对端照我们的请求编 → 它是「默认档位」，别留旧记忆
             if (own != null) {
                 AppLog.i("CMD", "Peer now encodes our requested " + w + "x" + h
-                        + ": dropping the remembered peer profile "
-                        + "(and the saved copy, otherwise the next cold start asks for it again)")
+                        + ": dropping the remembered peer profile")
                 peerOwnFormat = null
                 try {
                     listener?.onPeerProfile(0, 0)
@@ -376,15 +457,11 @@ class CarlifePlusLink {
             }
             return
         }
-        // 方向相反的档位只记下来给菜单，不接管。
         if (want[0] > 0 && want[1] > 0
                 && EncodeSize.isLandscape(w, h) != EncodeSize.isLandscape(want[0], want[1])) {
             if (peerSeenW != w || peerSeenH != h) {
                 peerSeenW = w
                 peerSeenH = h
-                AppLog.w("CMD", "Peer encodes " + w + "x" + h + " while we asked "
-                        + want[0] + "x" + want[1] + " - other orientation, remembering it for the "
-                        + "menu only (not following it)")
                 try {
                     listener?.onPeerSize(w, h)
                 } catch (t: Throwable) {
@@ -393,37 +470,23 @@ class CarlifePlusLink {
             }
             return
         }
-        // 已经在跟随：学到新的就更新成新的
-        if (own != null) {
-            if (own[0] == w && own[1] == h) {
-                return
-            }
-            peerOwnFormat = intArrayOf(w, h)
-            AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
-                    + want[0] + "x" + want[1] + " - following the new profile")
-            try {
-                listener?.onPeerProfile(w, h)
-            } catch (t: Throwable) {
-                AppLog.w("CMD", "onPeerProfile callback threw (ignored): " + t.javaClass.simpleName)
-            }
+        if (own != null && own[0] == w && own[1] == h) {
             return
         }
-        // 没在跟随时学到的尺寸只记下来给菜单，不改已选档位。
-        if (peerSeenW != w || peerSeenH != h) {
-            peerSeenW = w
-            peerSeenH = h
-            AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
-                    + want[0] + "x" + want[1] + " - remembering it for the menu, "
-                    + "the user's size mode stays in charge")
-            try {
-                listener?.onPeerSize(w, h)
-            } catch (t: Throwable) {
-                AppLog.w("CMD", "onPeerSize callback threw (ignored)")
-            }
+        peerSeenW = w
+        peerSeenH = h
+        peerOwnFormat = intArrayOf(w, h)
+        AppLog.i("CMD", "Peer encodes " + w + "x" + h + " while we asked "
+                + want[0] + "x" + want[1] + " - following it and re-handshaking once")
+        applyEncodeSize("peer changed resolution")
+        try {
+            listener?.onPeerProfile(w, h)
+        } catch (t: Throwable) {
+            AppLog.w("CMD", "onPeerProfile callback threw (ignored)")
         }
     }
 
-    /** 装入上次持久化的对端档位，下次握手直接报它，避免重连时再弹确认框。 */
+    /** 装入用户显式选择的「随车联设置」档位，下次握手直接报它。 */
     fun setPeerProfile(w: Int, h: Int) {
         if (w <= 0 || h <= 0) {
             return
@@ -493,7 +556,14 @@ class CarlifePlusLink {
         if (sc[0] <= 0 || sc[1] <= 0) {
             return
         }
-        val next = peerOwnFormat?.let { intArrayOf(it[0], it[1]) } ?: requestedSize()
+        // 仪表档一律用仪表 profile，绝不让历史 peerOwnFormat（比如 1920x1080）顶掉：
+        // 否则 0x18007 会定死在上次记住的尺寸，握手偶现变 1920x1080。
+        val fixed = instrumentSize
+        val next = if (fixed != null) {
+            intArrayOf(fixed[0], fixed[1])
+        } else {
+            peerOwnFormat?.let { intArrayOf(it[0], it[1]) } ?: requestedSize()
+        }
         // 结果没变就别再走一遍 setCarScreen：那会重复打一条完整日志，看起来像换了尺寸
         if (next[0] == encodeSize[0] && next[1] == encodeSize[1]) {
             return
@@ -504,6 +574,11 @@ class CarlifePlusLink {
 
     /** 我们自己想报的尺寸（屏幕原生或缩放），判断对端是否改尺寸的基准，尚未考虑对端档位。 */
     private fun requestedSize(): IntArray {
+        // 仪表档固定用仪表自己的分辨率：不缩放、不按屏幕方向重排。
+        val fixed = instrumentSize
+        if (fixed != null) {
+            return intArrayOf(fixed[0], fixed[1])
+        }
         val sc = screenSize
         if (sc[0] <= 0 || sc[1] <= 0) {
             return intArrayOf(EncodeSize.FALLBACK_W, EncodeSize.FALLBACK_H)
@@ -618,6 +693,10 @@ class CarlifePlusLink {
         handshakeDone = false
         proofSeen = false
         mdVersion = null
+        mdOffIds = emptyList()
+        mdMusicRunning = false
+        lastMediaLogKey = ""
+        musicCmdAt = 0L
         videoInitPending = false
         videoFormat = null
         seenIds.clear()
@@ -963,16 +1042,18 @@ class CarlifePlusLink {
      */
     private fun onCmdFrame(f: CarlifeFrame) {
         val id = f.messageId
-        AppLog.i("CMD", "RX 0x" + Integer.toHexString(id) + " [" + labelOf(id)
-                + "] body=" + f.body.size + "B " + hex(f.body, 0, 48))
+        // 运营期的高频 CMD（进度每秒、状态/曲目每次翻转）不逐帧打，否则日志刷屏；
+        // 握手期照常打，便于排查握手失败。
+        if (!handshakeDone || (id != 0x10026 && id != 0x10035 && id != 0x10036)) {
+            AppLog.i("CMD", "RX 0x" + Integer.toHexString(id) + " [" + labelOf(id)
+                    + "] body=" + f.body.size + "B " + hex(f.body, 0, 48))
+        }
         when (id) {
             RX_VERSION,
             0x10018,
             0x1001b,
             0x10022,
             0x10031,
-            0x10035,
-            0x10036,
             RX_ENCRYPT_READY ->
                 // 通知类：0.8.4 收到后不回应（只置标志位）
                 Unit
@@ -997,12 +1078,52 @@ class CarlifePlusLink {
                 val mods = parseMdModules(plain)
                 // 记下来：回到前台时要把这些模块要回来（见 [askMdModulesOn]）
                 mdOffIds = mods.filter { it[1] == 0 }.map { it[0] }
-                AppLog.w("CMD", "0x10026 = MD channel state: " + describeMdChannels(plain)
-                        + " (decrypted from " + f.body.size + "B"
-                        + (if (mods.isEmpty()) ", 一个模块都没解出来" else "") + ")"
-                        + (if (mods.any { it[1] == 0 })
-                            " - the peer counts these as off; the reference would answer 0x18028"
-                           else ""))
+                // 音乐模块状态：既是网页播放/暂停的方向依据，也要回写浏览器媒体面板。
+                // 只在真正翻转时回写：手机暂停时会连发多条 [3=0]，每条都广播 MS 会反复
+                // 触发网页写 playbackState、喂 Chromium 500ms 通知节流器，暂停图标因此滞后数秒。
+                // 页面晚加入的初始状态由 WebBridge 缓存的 MS 在 H3 握手补发，不靠这里的重复广播。
+                mods.firstOrNull { it[0] == 3 }?.let {
+                    val running = it[1] == 1
+                    val guarded = android.os.SystemClock.elapsedRealtime() - musicCmdAt < MUSIC_CMD_GUARD_MS
+                    // 手机在换歌时会把「操作前的旧状态」随 0x10035 一起回推，几十 ms 后到达，
+                    // 正好把刚设的暂停翻回 playing（表现为「暂停被忽略、要再点一次」）。
+                    // 只挡这一个方向：本地刚发 PAUSE、保护窗口内回推 playing 时忽略；
+                    // 暂停方向（MS 0）永远即时放行，否则车联侧真实暂停会被拖到 5 秒才同步。
+                    val stalePlaying = guarded && !musicCmdTarget && running
+                    if (!stalePlaying && running != mdMusicRunning) {
+                        mdMusicRunning = running
+                        listener?.onMediaPlaybackState(running)
+                    }
+                }
+            }
+
+            0x10035 -> {
+                // 当前歌曲信息（0x10035）：解出歌名/歌手/专辑/封面，交给网页媒体面板。
+                val plain = cmdPlain(f.body)
+                val info = CarlifeMediaInfo.parse(plain)
+                if (info != null) {
+                    // 歌词滚动只改 song，歌手/专辑/封面不变 → 视为同一曲，不重复打日志。
+                    // 广播仍每帧都发（网页要保持封面/进度/曲目最新），只省日志。
+                    val logKey = info.artist + "|" + info.album + "|" + (info.art?.size ?: 0)
+                    if (logKey != lastMediaLogKey) {
+                        lastMediaLogKey = logKey
+                        AppLog.i("CMD", "0x10035 media info: " + info.song + " / "
+                                + info.artist + " / " + info.album
+                                + " (art=" + (info.art?.size ?: 0) + "B, duration="
+                                + info.durationSec + "s)")
+                    }
+                    listener?.onMediaInfo(info)
+                } else {
+                    AppLog.w("CMD", "0x10035 media info unparsable (" + plain.size + "B)")
+                }
+            }
+
+            0x10036 -> {
+                // 播放进度每秒一条；只把它推给网页 setPositionState，不刷日志。
+                val ms = CarlifeMediaInfo.parseProgress(cmdPlain(f.body))
+                if (ms >= 0) {
+                    listener?.onMediaProgress(ms)
+                }
             }
 
             RX_MD_INFO -> {
@@ -1084,19 +1205,23 @@ class CarlifePlusLink {
             RX_MD_ENCRYPT_READY -> {
                 // 0x18007 载荷是 CarlifeVideoEncoderInfo：{1:宽,2:高,3:帧率} 报屏幕尺寸。
                 // needAdapterScreen 固定关；打开会改变输入坐标系导致触控失效。值取快照避免发送途中被改。
-                val size = encodeSize
+                // 最后一道保险：仪表档 0x18007 一律报仪表 profile，绝不被历史记忆
+                // 的 1920x1080 顶掉（syncEncodeSize/applyEncodeSize 之外还可能有装回路径）。
+                val fixed = instrumentSize
+                val size = if (fixed != null) intArrayOf(fixed[0], fixed[1]) else encodeSize
                 val w = size[0]
                 val h = size[1]
                 val adapter = needAdapterScreen
-                val fmt = Pb.videoEncoderInit(w, h, VIDEO_FPS, adapter)
+                val fps = handshakeFps()
+                val fmt = Pb.videoEncoderInit(w, h, fps, adapter)
                 // 明文 hex 单独打一行：加密后日志里看不到载荷内容。
                 AppLog.i("CMD", "0x18007 plaintext " + hex(fmt, 0, fmt.size)
-                        + " = {1:" + w + ", 2:" + h + ", 3:" + VIDEO_FPS
+                        + " = {1:" + w + ", 2:" + h + ", 3:" + fps
                         + (if (adapter) ", 9:needAdapterScreen=1" else "") + "}")
                 reply(
                     MSG_ENCRYPT_READY,
                     fmt,
-                    "encrypt ready + video format " + w + "x" + h + "@" + VIDEO_FPS
+                    "encrypt ready + video format " + w + "x" + h + "@" + fps
                             + (if (adapter) " (needAdapterScreen=1)" else "")
                 )
             }
@@ -1355,8 +1480,12 @@ class CarlifePlusLink {
                 }
                 logFrame(f)
                 account(f)
-                // CMD 控制帧只在握手期应答；0x10026 例外，只读不发。
-                if (ch == CarlifeChannel.CMD && (!handshakeDone || f.messageId == 0x10026)) {
+                // CMD 控制帧只在握手期应答；0x10026/0x10035/0x10036 是运营期持续下发的
+                // 模块状态、曲目信息、播放进度，握手后也必须读，否则媒体面板永远是空的。
+                if (ch == CarlifeChannel.CMD && (!handshakeDone
+                                || f.messageId == 0x10026
+                                || f.messageId == 0x10035
+                                || f.messageId == 0x10036)) {
                     try {
                         onCmdFrame(f)
                     } catch (e: Throwable) {
@@ -1446,7 +1575,7 @@ class CarlifePlusLink {
         }
     }
 
-    /** 控制类通道逐帧打印；视频只打印前几块，避免刷屏。 */
+    /** 控制类通道逐帧打印；视频/音频只打印前几块，运营期高频 CMD 静默，避免刷屏。 */
     private fun logFrame(f: CarlifeFrame) {
         when (f.channel) {
             CarlifeChannel.VIDEO -> if (videoChunks.get() < 3 || f.messageId != CarlifeChannel.MSG_VIDEO_CHUNK) {
@@ -1457,6 +1586,13 @@ class CarlifePlusLink {
             CarlifeChannel.TTS,
             CarlifeChannel.VR -> if (audioPackets.get() < 6) {
                 AppLog.i("RX", f.describe() + " body=" + hex(f.body, 0, 32))
+            }
+
+            CarlifeChannel.CMD -> {
+                val id = f.messageId
+                if (!handshakeDone || (id != 0x10026 && id != 0x10035 && id != 0x10036)) {
+                    AppLog.i("RX", f.describe() + " body=" + hex(f.body, 0, 96))
+                }
             }
 
             else -> AppLog.i("RX", f.describe() + " body=" + hex(f.body, 0, 96))
@@ -1533,6 +1669,46 @@ class CarlifePlusLink {
                    else " (default)"))
     }
 
+    /**
+     * 暂停/恢复：三路一起发，兼容不同手机 CarLife 的实现差异。
+     * 1) 0x18028 MODULE_CONTROL（指南 8.4.2）：music moduleID=3，statusID=1/0；
+     * 2) 0x1800e PAUSE_MEDIA（上游常量里的备用暂停命令）；
+     * 3) 0x68008 硬键 31/32（实机上一部分手机只认这条）。
+     * 任何一路生效即可；本地状态先记账，0x10026 回来再校准。
+     */
+    fun setMusicPlaying(on: Boolean): Boolean {
+        if (!handshakeDone) {
+            AppLog.w("CMD", "music " + (if (on) "RESUME" else "PAUSE")
+                    + " ignored: handshake not done")
+            return false
+        }
+        reply(MSG_MODULE_CONTROL, Pb.moduleControl(listOf(3), if (on) 1 else 0),
+                "music module " + (if (on) "RESUME(status=1)" else "PAUSE(status=0)"))
+        if (!on) {
+            reply(MSG_PAUSE_MEDIA, ByteArray(0), "pause media (0x1800e)")
+        }
+        val key = if (on) CarlifeTouch.KEY_MEDIA_PLAY else CarlifeTouch.KEY_MEDIA_PAUSE
+        sendHardKey(key)
+        mdMusicRunning = on
+        musicCmdTarget = on
+        musicCmdAt = android.os.SystemClock.elapsedRealtime()
+        listener?.onMediaPlaybackState(on)
+        return true
+    }
+
+    /** 进度拖动：0x30005 MEDIA_SEEK_TO，body `{1:毫秒}`；浏览器 seekbar 调这里。 */
+    fun seekTo(ms: Int): Boolean {
+        val body = Pb.mediaSeek(ms.coerceAtLeast(0))
+        var payload = body
+        if (encrypted && aesKey != null) {
+            payload = Aes.encrypt(aesKey, body) ?: body
+        }
+        val ok = send(CarlifeChannel.MEDIA, MSG_MEDIA_SEEK_TO, payload)
+        AppLog.i("MEDIA", (if (ok) "TX" else "TX failed") + " 0x30005 seek to "
+                + ms + "ms (" + payload.size + "B)")
+        return ok
+    }
+
     /** 往 0x68008 发硬按键（body `{1:keycode}`）；绕过可能被模态框吃掉的触摸路径。 */
     fun sendHardKey(code: Int): Boolean {
         val body = CarlifeTouch.hardKeyBody(code)
@@ -1546,6 +1722,9 @@ class CarlifePlusLink {
                 + " (0x68008, " + payload.size + "B " + (if (touchEncrypted()) "encrypted" else "plain") + ")")
         return ok
     }
+
+    /** 0x10026 报告的音乐模块是否 RUNNING；网页按播放键时据此改发暂停键。 */
+    fun mdMusicRunning(): Boolean = mdMusicRunning
 
     /** 当前会不会真的加密（会话没加密时，这个开关没有意义）。 */
     fun touchEncrypted(): Boolean = touchEncrypt && encrypted && aesKey != null
@@ -1876,6 +2055,12 @@ class CarlifePlusLink {
 
         /** 模块开启（0x18028），回 0x10026 的 MD_MODULE_STATUS。 */
         const val MSG_MODULE_CONTROL = 0x18028
+
+        /** 上游常量里的「暂停媒体」备用命令；和 0x18028、硬键 32 一起发提高兼容。 */
+        const val MSG_PAUSE_MEDIA = 0x1800e
+
+        /** 上游常量里的媒体快进（0x30005），body `{1:进度毫秒}`。 */
+        const val MSG_MEDIA_SEEK_TO = 0x30005
 
         /** 我方 RSA 公钥。 */
         const val MSG_RSA_KEY = 0x1806b
