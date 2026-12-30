@@ -63,9 +63,10 @@ LOGIC=(
   CarlifeChannel CarlifeFrame Pb Aes RsaKey CarlifePlusLink CarPlusLauncher CarlifeTouch TouchMap
   LanPeers LanAddresses VendorDetect
   EncodeSize FpsHint AudioRouteHint AudioOutFormat ResDisplay RtcRelink Stun StunCandidate IceFallback TeslaVpnGate CastGate CapturePolicyGate AudioUsageGate AudioRouteGate
-  LogPack
+  LogPack ClusterProfile ClusterBrands ClusterProtocol ClusterKcp ClusterYunmoFrames ClusterShouquFrames ClusterKoveFrames ClusterZxmotoFrames ClusterEasyConnFrames ClusterThinkerRide ClusterApPick ClusterPreview DropdownLayout BrowserMediaKey CarlifeMediaInfo
   AvcStream H264Sps CodecPicker CarlifeAudio LiveLoadControl PtsClock SpeedTrim
   PcmProbe Resample NavMix TtsStat WatchGate WebFrames
+  PublicNameConfig AcmeCrypto PublicNameHttp DnsProviders DnsTxtQuery AcmeClient PublicNamePolicy
 )
 KT_SRC=()
 for n in "${LOGIC[@]}"; do

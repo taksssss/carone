@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CarOne（独立应用）构建：Kotlin + 手写 Android UI，零 Gradle、零第三方 UI 库。
-# 产物：dist/CarOne-<版本>.apk
+# 产物：dist/CarOne-<版本>(<构建号>).apk，dist 只保留最近五个版本
 #
 # 步骤：kotlinc 编译 → d8 转 dex → aapt2 打资源与清单 → R8 混淆 → 对齐 → 签名。
 # 不依赖 Gradle：所有输入（kotlinc、media3 的 jar、android.jar）都在固定位置。
@@ -45,9 +45,9 @@ PY="${PYTHON:-python}"
 # 日常出包 VCODE 与 VBASE 同步 +1，末段保持不变；版本换档时调整前两段并把
 # VBASE 抬到当前 VCODE。构建时刻写入 Ver.STAMP，启动日志第一行可见。
 VMAJOR=1
-VMINOR=0
-VBASE=322
-VCODE=322
+VMINOR=5
+VBASE=449
+VCODE=449
 VNAME="$VMAJOR.$VMINOR.$((VCODE - VBASE))"
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 
@@ -224,13 +224,25 @@ fi
 # aapt2 link 只处理 res/manifest，**不认 lib/**，得自己把 .so 塞进 zip。
 # 用 jar 而不是 zip：Windows 上 git-bash 未必带 zip，JDK 一定有。
 # 路径必须是 lib/<abi>/xxx.so，打包器只认这个位置。
-if [ -d "$ROOT/libs/jni/lib" ]; then
-  echo "    + 原生库"
-  "$JDK_WIN/bin/jar.exe" uf "$ROOT_WIN/build/unsigned.apk" -C "$ROOT_WIN/libs/jni" lib || {
-    echo "    !! 塞 .so 失败：浏览器画面那条 WebRTC 轨道会起不来" >&2
-  }
-else
-  echo "    !! libs/jni/lib 不存在：先跑 ./build-rtc.sh，否则没有 WebRTC 轨道" >&2
+# Windows 上杀毒/索引偶尔锁住 unsigned.apk，jar 收尾的 Files.move 会失败；
+# 重试几次，仍失败则中止构建，避免静默产出缺 .so 的残缺包。
+if [ ! -d "$ROOT/libs/jni/lib" ]; then
+  echo "    [错误] libs/jni/lib 不存在：先跑 ./build-rtc.sh，否则没有 WebRTC 轨道" >&2
+  exit 1
+fi
+echo "    + 原生库"
+so_ok=0
+for attempt in 1 2 3; do
+  if "$JDK_WIN/bin/jar.exe" uf "$ROOT_WIN/build/unsigned.apk" -C "$ROOT_WIN/libs/jni" lib 2>/dev/null; then
+    so_ok=1
+    break
+  fi
+  echo "    塞 .so 第 $attempt 次失败（文件可能被占用），重试..." >&2
+  sleep 1
+done
+if [ "$so_ok" -ne 1 ]; then
+  echo "    [错误] 塞 .so 失败：浏览器画面那条 WebRTC 轨道会起不来，中止构建" >&2
+  exit 1
 fi
 
 "$BT_WIN/zipalign.exe" -p -f 4 "$ROOT_WIN/build/unsigned.apk" "$ROOT_WIN/build/aligned.apk"
@@ -239,10 +251,41 @@ fi
   --min-sdk-version 32 --out "$OUT" "$ROOT_WIN/build/aligned.apk"
 
 "$JDK_WIN/bin/java.exe" -jar "$BT_WIN/lib/apksigner.jar" verify --print-certs "$OUT" | head -3
+# 最终校验：确认原生库真的进了签名包，否则不往 dist 复制残缺包。
+"$PY" - "$OUT" <<'PY'
+import sys, zipfile
+apk = sys.argv[1]
+need = "lib/arm64-v8a/libwheelplay-rtc.so"
+with zipfile.ZipFile(apk) as z:
+    info = z.getinfo(need) if need in z.namelist() else None
+if info is None:
+    print("    [错误] 签名包缺少 " + need + "，中止交付", file=sys.stderr)
+    sys.exit(1)
+print("    + 原生库校验通过：" + need + " (" + str(info.file_size) + " 字节)")
+PY
 "$BT_WIN/aapt2.exe" dump badging "$OUT" 2>/dev/null \
   | grep -E "^package|launchable-activity|application-label:" | head -4
 ls -la "$OUT"
 
-DIST="$ROOT_WIN/dist/CarOne-$VNAME.apk"
+DIST="$ROOT_WIN/dist/CarOne-$VNAME($VCODE).apk"
 mkdir -p "$ROOT/dist"
 cp -f "$OUT" "$DIST" && echo "==> 已复制：$DIST"
+
+# dist 只保留最近五个 CarOne 版本包（按文件名里的构建号排序），旧的删掉。
+"$PY" - "$ROOT/dist" 5 <<'PY'
+import os, re, sys
+dist, keep = sys.argv[1], int(sys.argv[2])
+pat = re.compile(r'^CarOne-\d+\.\d+\.\d+\((\d+)\)\.apk$')
+builds = []
+for name in os.listdir(dist):
+    m = pat.match(name)
+    if m:
+        builds.append((int(m.group(1)), name))
+builds.sort(reverse=True)
+for _, name in builds[keep:]:
+    try:
+        os.remove(os.path.join(dist, name))
+        print("==> 已清理旧包：" + name)
+    except OSError:
+        pass
+PY
