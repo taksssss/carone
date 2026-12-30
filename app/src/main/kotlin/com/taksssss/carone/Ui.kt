@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.ceil
 import kotlin.math.max
@@ -1037,7 +1038,7 @@ internal object Ui {
 
     /**
      * 下拉菜单（M3 exposed dropdown）：单选设置用，点开即换、选完即收。
-     * 宽度与锚点行等宽、16dp 圆角 + elevation 3、行高 48dp、下方放不下翻到上方。
+     * 宽度与锚点行等宽、20dp 圆角 + elevation 3dp 柔和阴影、行高 52dp、下方放不下翻到上方。
      * @param anchor 触发下拉的那一行
      * @param select 当前值，-1 表示无选中
      */
@@ -1049,9 +1050,13 @@ internal object Ui {
             return null
         }
         val pw = PopupWindow(a)
-        val box = LinearLayout(a)
-        box.orientation = LinearLayout.VERTICAL
-        box.setPadding(0, dp(a, 6f), 0, dp(a, 6f))
+        // card 恒为 contentView，行放内层 rows；长列表时 rows 外面套 ScrollView，
+        // 保持 popup 的 contentView 为 LinearLayout。
+        val card = LinearLayout(a)
+        card.orientation = LinearLayout.VERTICAL
+        card.setPadding(0, dp(a, 6f), 0, dp(a, 6f))
+        val rows = LinearLayout(a)
+        rows.orientation = LinearLayout.VERTICAL
 
         for (i in items.indices) {
             val on = i == select
@@ -1072,38 +1077,225 @@ internal object Ui {
                 pw.dismiss()
                 pick?.on(i)
             }
-            box.addView(r)
+            rows.addView(r)
         }
 
-        // 背景非 null 才能判断「点在菜单外」并画 elevation 阴影。
+        // 圆角背景 + 3dp elevation 阴影；背景非 null 才能判断「点在菜单外」。
         pw.setBackgroundDrawable(bg(CONTAINER, 20f, a))
-        pw.contentView = box
         pw.isOutsideTouchable = true
         pw.isFocusable = true
-        pw.elevation = dp(a, 10f).toFloat()
+        pw.elevation = dp(a, 3f).toFloat()
         pw.animationStyle = android.R.style.Animation_Dialog
         pw.inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
 
         val width = max(anchor.width, dp(a, 220f))
-        box.measure(
+        rows.measure(
             View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        val height = box.measuredHeight
+        val measured = rows.measuredHeight
+        val screenH = a.resources.displayMetrics.heightPixels
+        // 长列表实测高度超屏时限高，并把 rows 包进 ScrollView 作为 card 的内层子 View。
+        var scroll: ScrollView? = null
+        var contentH = measured
+        if (DropdownLayout.needsScroll(measured, screenH)) {
+            val h = DropdownLayout.resolveHeight(measured, screenH)
+            val sv = ScrollView(a)
+            sv.overScrollMode = View.OVER_SCROLL_NEVER
+            sv.isVerticalScrollBarEnabled = false
+            sv.setBackgroundColor(Color.TRANSPARENT)
+            sv.addView(rows, ViewGroup.LayoutParams(MATCH, WRAP))
+            card.addView(sv, LinearLayout.LayoutParams(MATCH, h))
+            scroll = sv
+            contentH = h
+            // 选中项滚到可视中部，进菜单就能看到当前型号，不用手动翻。
+            val cur = select.coerceIn(0, items.size - 1)
+            sv.post {
+                val row = rows.getChildAt(cur)
+                if (row != null) {
+                    sv.scrollTo(0, (row.top + row.height / 2 - h / 2).coerceAtLeast(0))
+                }
+            }
+        } else {
+            card.addView(rows, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+        pw.contentView = card
         pw.width = width
         pw.height = WRAP
 
-        val screenH = a.resources.displayMetrics.heightPixels
         val rect = android.graphics.Rect()
         anchor.getGlobalVisibleRect(rect)
         val below = screenH - rect.bottom - dp(a, 8f)
         val above = rect.top - dp(a, 8f)
-        if (height > below && above > below) {
+        if (DropdownLayout.showAbove(contentH, below, above)) {
             // 下方放不下就翻到锚点上方。
-            pw.showAsDropDown(anchor, 0, -(height + rect.height() + dp(a, 4f)))
+            pw.showAsDropDown(anchor, 0, -(contentH + rect.height() + dp(a, 4f)))
         } else {
             pw.showAsDropDown(anchor, 0, dp(a, 4f))
         }
+        return pw
+    }
+
+    /**
+     * 品牌-车型二级下拉（手风琴）：一级为品牌，点品牌展开/收起该品牌车型，点车型即选中。
+     * 顺序与 CarWithin 的 instrumentBrands 一致；选中回调返回车型的持久化序号（ordinal）。
+     * 默认展开当前型号所属品牌，并把该型号滚到可视中部。
+     */
+    @JvmStatic
+    fun dropdownBrands(
+        a: Activity?,
+        anchor: View?,
+        brands: List<ClusterBrands.Brand>,
+        selected: ClusterModel,
+        pick: Pick?
+    ): PopupWindow? {
+        if (a == null || anchor == null || brands.isEmpty()) return null
+        val pw = PopupWindow(a)
+        // 宽度基准与 Ui.dropdown 保持一致（220f）。
+        val width = max(anchor.width, dp(a, 220f))
+        val screenH = a.resources.displayMetrics.heightPixels
+        var expanded = ClusterBrands.initialBrandIndex(selected)
+        var shown = false
+
+        // 与 Ui.dropdown 相同的容器结构：card(LinearLayout, 承载 padding) 恒为 contentView，
+        // 行放内层 rows，长列表时 ScrollView 只是 card 的子 View。
+        val card = LinearLayout(a)
+        card.orientation = LinearLayout.VERTICAL
+        card.setPadding(0, dp(a, 6f), 0, dp(a, 6f))
+        val rows = LinearLayout(a)
+        rows.orientation = LinearLayout.VERTICAL
+        val scroll = ScrollView(a)
+        scroll.overScrollMode = View.OVER_SCROLL_NEVER
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.setBackgroundColor(Color.TRANSPARENT)
+
+        fun contentHeight(): Int {
+            rows.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            return rows.measuredHeight
+        }
+
+        /** 依据当前内容重排 card 内层，返回用于定位的内容高度。 */
+        fun applyContent(): Int {
+            val measured = contentHeight()
+            card.removeAllViews()
+            if (DropdownLayout.needsScroll(measured, screenH)) {
+                val h = DropdownLayout.resolveHeight(measured, screenH)
+                (rows.parent as? ViewGroup)?.removeView(rows)
+                scroll.removeAllViews()
+                scroll.addView(rows, ViewGroup.LayoutParams(MATCH, WRAP))
+                card.addView(scroll, LinearLayout.LayoutParams(MATCH, h))
+                pw.contentView = card
+                pw.width = width
+                pw.height = WRAP
+                return h
+            }
+            (rows.parent as? ViewGroup)?.removeView(rows)
+            card.addView(rows, LinearLayout.LayoutParams(MATCH, WRAP))
+            pw.contentView = card
+            pw.width = width
+            pw.height = WRAP
+            return measured
+        }
+
+        // 车型行：缩进一级，选中打勾。
+        fun modelRow(model: ClusterModel): View {
+            val on = model == selected
+            val r = LinearLayout(a)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            r.minimumHeight = dp(a, 52f)
+            r.setPadding(dp(a, 36f), dp(a, 10f), dp(a, 12f), dp(a, 10f))
+            r.background = ripple(0, 0f, if (on) STATE_PRIMARY_12 else STATE_12, a)
+            r.addView(
+                label(a, model.title, SP_BODY_MEDIUM, if (on) PRIMARY else TEXT, on),
+                LinearLayout.LayoutParams(0, WRAP, 1f)
+            )
+            if (on) r.addView(label(a, "\u2713", SP_BODY_MEDIUM, PRIMARY, true))
+            r.setOnClickListener {
+                pw.dismiss()
+                pick?.on(model.ordinal)
+            }
+            return r
+        }
+
+        // 品牌行点击 → 展开/收起 → 重建 rows → update 高度。
+        var refilter: (() -> Unit)? = null
+        fun brandRow(index: Int): View {
+            val b = brands[index]
+            val on = expanded == index
+            val contains = selected in b.models
+            val r = LinearLayout(a)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            r.minimumHeight = dp(a, 52f)
+            r.setPadding(dp(a, PAGE_MARGIN.toFloat()), dp(a, 12f), dp(a, 12f), dp(a, 12f))
+            r.background = ripple(0, 0f, if (on) STATE_PRIMARY_12 else STATE_12, a)
+            r.addView(
+                label(a, b.name, SP_BODY_LARGE, if (contains || on) PRIMARY else TEXT, on),
+                LinearLayout.LayoutParams(0, WRAP, 1f)
+            )
+            // 展开指示器与选项行保持一致：同一枚 UNFOLD 矢量图标，展开态主色、收起态次要色。
+            val iconLp = LinearLayout.LayoutParams(dp(a, 20f), dp(a, 20f))
+            iconLp.leftMargin = dp(a, 8f)
+            r.addView(M3Icon(a, M3Icon.UNFOLD, false, if (on || contains) PRIMARY else DIM), iconLp)
+            r.setOnClickListener {
+                expanded = if (expanded == index) -1 else index
+                refilter?.invoke()
+                applyContent()
+                if (shown) pw.update(width, pw.height)
+            }
+            return r
+        }
+
+        refilter = {
+            rows.removeAllViews()
+            for (i in brands.indices) {
+                rows.addView(brandRow(i))
+                if (expanded == i) {
+                    for (m in brands[i].models) rows.addView(modelRow(m))
+                }
+            }
+        }
+        refilter!!.invoke()
+
+        // 与 Ui.dropdown 相同：圆角背景 + elevation 3dp 柔和阴影，长短列表完全一致。
+        pw.setBackgroundDrawable(bg(CONTAINER, 20f, a))
+        pw.isOutsideTouchable = true
+        pw.isFocusable = true
+        pw.elevation = dp(a, 3f).toFloat()
+        pw.animationStyle = android.R.style.Animation_Dialog
+        pw.inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+        // 定位要用实际内容高度，不能用 pw.height（WRAP 时为 -2）。
+        val initialH = applyContent()
+
+        // 当前车型滚到可视中部（仅长列表、ScrollView 生效）。
+        if (scroll.parent === card) {
+            val bi = expanded.coerceIn(0, brands.size - 1)
+            val mi = ClusterBrands.modelIndexOf(bi, selected)
+            if (mi >= 0) {
+                scroll.post {
+                    val target = rows.getChildAt(bi + 1 + mi)
+                    if (target != null) {
+                        scroll.scrollTo(0, (target.top + target.height / 2 - initialH / 2).coerceAtLeast(0))
+                    }
+                }
+            }
+        }
+
+        val rect = android.graphics.Rect()
+        anchor.getGlobalVisibleRect(rect)
+        val below = screenH - rect.bottom - dp(a, 8f)
+        val above = rect.top - dp(a, 8f)
+        val ph = initialH
+        if (DropdownLayout.showAbove(ph, below, above)) {
+            pw.showAsDropDown(anchor, 0, -(ph + rect.height() + dp(a, 4f)))
+        } else {
+            pw.showAsDropDown(anchor, 0, dp(a, 4f))
+        }
+        shown = true
         return pw
     }
 
@@ -1171,13 +1363,18 @@ internal object Ui {
     @JvmStatic
     fun alert(
         a: Activity, title: String, body: CharSequence,
-        labels: Array<String>, runs: Array<Runnable?>?, primaryIndex: Int
+        labels: Array<String>, runs: Array<Runnable?>?, primaryIndex: Int,
+        maxDp: Int = 400, fillCardWidth: Boolean = false,
+        /** 正文 TextView 建好后的回调，用于让弹窗正文随外部状态实时更新。 */
+        onBody: ((android.widget.TextView) -> Unit)? = null
     ): Dialog {
         val d = Dialog(a)
         val wrap = LinearLayout(a)
         wrap.orientation = LinearLayout.VERTICAL
         val pad = dp(a, 22f)
-        wrap.setPadding(pad, pad, pad, pad)
+        // fillCardWidth：去掉外层左右留白、白框撑满 window，这样白框宽度 = 设置页卡片宽度。
+        val sidePad = if (fillCardWidth) 0 else pad
+        wrap.setPadding(sidePad, pad, sidePad, pad)
 
         val box = LinearLayout(a)
         box.orientation = LinearLayout.VERTICAL
@@ -1195,15 +1392,20 @@ internal object Ui {
         b.linksClickable = true
         b.setLineSpacing(dp(a, 5f).toFloat(), 1f)
         b.setPadding(0, dp(a, 12f), 0, 0)
+        onBody?.invoke(b)
         box.addView(b)
 
-        box.addView(actionBar(a, d, labels, runs, primaryIndex))
+        box.addView(actionBar(a, d, labels, runs, primaryIndex, maxDp))
 
-        wrap.addView(box)
+        wrap.addView(box, if (fillCardWidth) {
+            LinearLayout.LayoutParams(MATCH, WRAP)
+        } else {
+            LinearLayout.LayoutParams(WRAP, WRAP)
+        })
         d.setContentView(wrap)
         tuneWindow(d, Gravity.CENTER)
         d.show()
-        d.window?.setLayout(dialogWidth(a, 400), WRAP)
+        d.window?.setLayout(dialogWidth(a, maxDp), WRAP)
         return d
     }
 
@@ -1213,7 +1415,7 @@ internal object Ui {
      */
     private fun actionBar(
         a: Activity, d: Dialog, labels: Array<String>,
-        runs: Array<Runnable?>?, primaryIndex: Int
+        runs: Array<Runnable?>?, primaryIndex: Int, maxDp: Int = 400
     ): View {
         val gap = dp(a, 8f)
         val btns = ArrayList<TextView>(labels.size)
@@ -1238,7 +1440,7 @@ internal object Ui {
             need += b.measuredWidth
         }
         // 弹层内容宽度 = 窗宽 - wrap 的 22dp 边距 ×2 - box 的 24dp 内边距 ×2
-        val avail = dialogWidth(a, 400) - dp(a, 44f) - dp(a, 48f)
+        val avail = dialogWidth(a, maxDp) - dp(a, 44f) - dp(a, 48f)
 
         val bar = LinearLayout(a)
         bar.setPadding(0, dp(a, 20f), 0, 0)

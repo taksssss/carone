@@ -1,14 +1,10 @@
 package com.taksssss.carone
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -45,6 +41,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         /** 点「输出方式」行：投屏画面 / 浏览器。 */
         fun onPickOutput(anchor: View)
 
+        /** 点「仪表型号」行（仅仪表投屏档显示）：选型号后按对应分辨率重连。 */
+        fun onPickInstrument(anchor: View)
+
         fun onAutoConnect(v: Boolean)
     }
 
@@ -61,12 +60,16 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
     private val reconBtn: TextView
     private val quit: TextView
 
-    /** 「断开/退出」行的高度动画，切换时先取消上一个。 */
-    private var endRowAnimator: ValueAnimator? = null
     private val orientRow: Ui.Row
     private val outputRow: Ui.Row
     private val castResRow: Ui.Row
     private val autoRow: Ui.Row
+
+    /** 「投屏画面 / 屏幕方向」上面的两条分隔线，随两行一起收起，别留空线。 */
+    private var resDivider: View? = null
+    private var orientDivider: View? = null
+    private val instrumentRow: Ui.Row
+    private var instrumentDivider: View? = null
     private val notice: TextView
 
     /** 通道进度条：连上一条亮一段。 */
@@ -209,7 +212,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
 
         // 主按钮永远在，只收起另外三颗；第一行必须 GONE（INVISIBLE 会分掉一半宽度）。
         reconBtn.visibility = View.GONE
-        // 第二行 GONE 不占位；展开用高度动画，避免瞬间多一行把下面顶下去。
+        // 第二行 GONE 不占位，直接显隐（无高度动画）。
         rowEnd.visibility = View.GONE
         endRow = rowEnd
 
@@ -248,12 +251,25 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         outputRow = Ui.row(
             c, "输出方式", null,
             // 默认是本地投屏；「投屏画面」是窗口标题名，不是输出方式名。
-            if (p.browserMode()) "浏览器" else "本地投屏",
+            when (p.outputMode()) {
+                Prefs.OUTPUT_BROWSER -> "浏览器"
+                Prefs.OUTPUT_CLUSTER -> "仪表投屏"
+                else -> "本地投屏"
+            },
             true, picker = true
         ) { v -> a.onPickOutput(v) }
         outputRow.value?.setTextColor(Ui.PRIMARY)
         res.addView(outputRow.view)
         Ui.divider(res, c)
+        resDivider = res.getChildAt(res.childCount - 1)
+        // 仪表型号：选择输出方式后多一行，首页可直接切换型号。
+        instrumentRow = Ui.row(
+            c, "仪表型号", null, ClusterModel.at(p.clusterModel()).title, true, picker = true
+        ) { v -> a.onPickInstrument(v) }
+        instrumentRow.value?.setTextColor(Ui.PRIMARY)
+        res.addView(instrumentRow.view)
+        Ui.divider(res, c)
+        instrumentDivider = res.getChildAt(res.childCount - 1)
         // 标题恒定「投屏画面」：两种输出方式共用这一行，说的是画面多大。
         castResRow = Ui.row(c, "投屏画面", null, "—", true, picker = true) { v -> a.onPickResolution(v) }
         // 可点的行，值用强调色。
@@ -262,6 +278,7 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         // 屏幕方向与屏幕信息同一组：都决定报给对端的宽高怎么算。
         orientRow = Ui.row(c, "屏幕方向", null, Prefs.orientationName(p.orientation()), true, picker = true) { v -> a.onPickOrientation(v) }
         Ui.divider(res, c)
+        orientDivider = res.getChildAt(res.childCount - 1)
         res.addView(orientRow.view)
         val rlp = LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP)
         rlp.topMargin = Ui.dp(c, 2f)
@@ -275,7 +292,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
      * 更新首页状态；按值变化写，避免状态回调刷屏。
      * @param tone 0 灰（未连接）/ 1 黄（在等）/ 2 绿（已连）/ 3 红（出错）
      */
-    fun setState(title: String, detail: String, tone: Int, action: String, actionEnabled: Boolean) {
+    fun setState(
+        title: String, detail: String, tone: Int, action: String, actionEnabled: Boolean
+    ) {
         if (title != lastTitle) {
             lastTitle = title
             stateTitle.text = title
@@ -307,7 +326,9 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         }
         if (action != lastAction) {
             lastAction = action
+            // 主按钮文案直接切换：形变动画在部分车机上偶发卡顿，取消。
             primary.text = action
+            primary.scaleX = 1f
         }
         if (actionEnabled != lastEnabled) {
             lastEnabled = actionEnabled
@@ -321,58 +342,15 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         if (reconBtn.visibility != showFirst) {
             reconBtn.visibility = showFirst
         }
-        animateEndRow(wantRow)
-    }
-
-    /** 展开 / 收起「断开 / 退出」行：用 180ms 高度动画避免瞬间多一行造成闪烁，结束时归位到 WRAP / 8dp。 */
-    private fun animateEndRow(show: Boolean) {
-        val target = if (show) View.VISIBLE else View.GONE
-        if (endRow.visibility == target && endRowAnimator == null) {
-            return
+        // 「断开/退出」行直接显隐：高度动画在部分车机上偶发卡顿，取消。
+        // 复位 layoutParams（动画若残留过中间态），保证直接显隐时高度正常。
+        val endLp = endRow.layoutParams as LinearLayout.LayoutParams
+        if (endLp.height != Ui.WRAP || endLp.topMargin != Ui.dp(endRow.context, 8f)) {
+            endLp.height = Ui.WRAP
+            endLp.topMargin = Ui.dp(endRow.context, 8f)
+            endRow.layoutParams = endLp
         }
-        endRowAnimator?.cancel()
-        endRowAnimator = null
-
-        val lp = endRow.layoutParams as LinearLayout.LayoutParams
-        val fullH = Ui.dp(endRow.context, 54f)
-        val fullTop = Ui.dp(endRow.context, 8f)
-        if (show) {
-            // 展开：先 VISIBLE 且高度 0，再长到 fullH。
-            lp.height = 0
-            lp.topMargin = 0
-            endRow.visibility = View.VISIBLE
-        }
-        val fromH = if (show) 0 else maxOf(1, endRow.height)
-        val fromTop = if (show) 0 else lp.topMargin
-        val toH = if (show) fullH else 0
-        val toTop = if (show) fullTop else 0
-
-        val anim = ValueAnimator.ofFloat(0f, 1f)
-        anim.addUpdateListener { a ->
-            val f = a.animatedFraction
-            val h = (fromH + (toH - fromH) * f).toInt()
-            val top = (fromTop + (toTop - fromTop) * f).toInt()
-            val cur = endRow.layoutParams as LinearLayout.LayoutParams
-            if (cur.height != h || cur.topMargin != top) {
-                cur.height = h
-                cur.topMargin = top
-                endRow.layoutParams = cur
-            }
-        }
-        anim.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationEnd(a: Animator) {
-                val cur = endRow.layoutParams as LinearLayout.LayoutParams
-                cur.height = Ui.WRAP
-                cur.topMargin = fullTop
-                endRow.layoutParams = cur
-                endRow.visibility = target
-                endRowAnimator = null
-            }
-        })
-        anim.duration = 180
-        anim.interpolator = DecelerateInterpolator()
-        anim.start()
-        endRowAnimator = anim
+        endRow.visibility = showFirst
     }
 
     /** 「投屏画面」行的标题；浏览器模式下换成「浏览器画面」（改的是另一套尺寸）。 */
@@ -428,11 +406,29 @@ internal class HomeScreen(c: Context, p: Prefs, private val a: Actions) : Scroll
         }
     }
 
+    /** 投屏画面/屏幕方向只在本地投屏有意义；仪表投屏改看「仪表型号」那一行。 */
+    fun setScreenRowsVisible(show: Boolean, instrument: Boolean = false) {
+        val v = if (show) View.VISIBLE else View.GONE
+        castResRow.view?.visibility = v
+        orientRow.view?.visibility = v
+        resDivider?.visibility = v
+        orientDivider?.visibility = v
+        val iv = if (instrument) View.VISIBLE else View.GONE
+        instrumentRow.view?.visibility = iv
+        instrumentDivider?.visibility = iv
+    }
+
+    /** 首页「仪表型号」行的值。 */
+    fun setInstrument(name: String) {
+        instrumentRow.value?.text = name
+    }
+
     fun setNotice(text: String?) {
         if (text == lastNotice) {
             return
         }
         lastNotice = text
+        // 文字提示显隐直接切换：首页所有动画（文案形变 / 行高度）都已取消。
         if (text.isNullOrEmpty()) {
             notice.visibility = View.GONE
         } else {

@@ -39,6 +39,9 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
 
         /** 投屏退出按钮是否显示。 */
         fun onShowCastExit(v: Boolean)
+
+        /** 投屏时屏幕是否保持常亮。 */
+        fun onCastKeepAwake(v: Boolean)
     }
 
     private val decoderRow: Ui.Row
@@ -51,6 +54,7 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
     private val hintRow: Ui.Row
     private val fpsRow: Ui.Row
     private val audioHintRow: Ui.Row
+    private val castKeepAwakeRow: Ui.Row
     private val castExitRow: Ui.Row
 
     /** 回填时屏蔽回调，避免 refresh 反向写入设置。 */
@@ -89,6 +93,12 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         ) { v -> a.onConnMode(v) }
         decoderRow = Ui.row(c, "解码方式", null, Prefs.decoderName(p.decoder()), true, picker = true) { v -> a.onDecoder(v) }
         fitRow = Ui.row(c, "画面适配", null, Prefs.fitName(p.fit()), true, picker = true) { v -> a.onPickFit(v) }
+        // 投屏保持常亮（默认开）：关掉只让系统按超时息屏，不影响会话的 CPU/WiFi 锁。
+        castKeepAwakeRow = Ui.switchRow(c, "投屏保持常亮", null, p.castKeepAwake()) { _, checked ->
+            if (!binding) {
+                a.onCastKeepAwake(checked)
+            }
+        }
         castExitRow = Ui.switchRow(c, "投屏退出按钮", null, p.showCastExit()) { _, checked ->
             if (!binding) {
                 a.onShowCastExit(checked)
@@ -105,6 +115,8 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
         cast.addView(decoderRow.view)
         Ui.divider(cast, c)
         cast.addView(fitRow.view)
+        Ui.divider(cast, c)
+        cast.addView(castKeepAwakeRow.view)
         Ui.divider(cast, c)
         cast.addView(castExitRow.view)
         Ui.divider(cast, c)
@@ -163,6 +175,7 @@ internal class SettingsScreen(c: Context, p: Prefs, private val a: Actions) : Sc
             fitRow.value?.text = Prefs.fitName(p.fit())
             connRow.value?.text = Prefs.connModeName(p.connMode())
             themeRow.value?.text = Prefs.themeName(p.themeMode())
+            setToggle(castKeepAwakeRow.toggle, p.castKeepAwake())
             setToggle(castExitRow.toggle, p.showCastExit())
             setToggle(debugRow.toggle, p.debug())
             setToggle(pipRow.toggle, p.pip())
