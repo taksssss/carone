@@ -169,6 +169,17 @@ public final class SelfTest {
 
         System.out.println("[33] 连接档位：新增小米/vivo 不挪老值，按厂商识别且只认这三家");
         testVendorDetect();
+        System.out.println("[25] 兼容仪表封包");
+        testClusterProfiles();
+        testDropdownLayout();
+        testBrowserMediaKey();
+        testCarlifeMediaInfo();
+        testClusterRtp();
+        testClusterHeartbeat();
+        testClusterPxc();
+
+        System.out.println("[34] 可信 HTTPS：域名校验 / 配置解析 / DER 编解码 / 调度规则");
+        testPublicName();
 
         System.out.println("== 结果：" + pass + " 通过 / " + fail + " 失败 ==");
         if (fail > 0) {
@@ -1001,23 +1012,15 @@ public final class SelfTest {
         e = ro.encodeSize();
         check("选回之后 0x18007 报的也是 1920x1080", e[0] == 1920 && e[1] == 1080);
 
-        // 学到 ≠ 跟随：对端报上来的尺寸只记下来（给下拉框看），不接管用户的档位。
+        // SPS 里同方向新分辨率 = 用户在车联里改了分辨率：认作对端档位，
+        // 让 0x18007 报新尺寸、回调 onPeerProfile 重握一次，重连后画面正常。
         CarlifePlusLink learn = new CarlifePlusLink();
         learn.setCarScreen(2772, 1272);
         learn.notePeerSize(1600, 720);               // 同方向，但与我们请求的 1920x880 不同
         e = learn.peerProfile();
-        check("学到对端档位不会自动接管（用户选的还是缩放）", e[0] == 0 && e[1] == 0);
+        check("SPS 里同方向的新分辨率认作对端档位", e[0] == 1600 && e[1] == 720);
         e = learn.encodeSize();
-        check("不跟随时仍按缩放报 1920x880", e[0] == 1920 && e[1] == 880);
-
-        learn.setPeerProfile(1600, 720);             // 用户显式选「随车联设置」
-        learn.notePeerSize(1280, 720);               // 对端又换了一档
-        e = learn.peerProfile();
-        check("已在跟随时，学到的新尺寸会跟上", e[0] == 1280 && e[1] == 720);
-
-        learn.notePeerSize(1280, 720);               // 同一对再来一次
-        e = learn.peerProfile();
-        check("重复学到同一对不会清掉跟随", e[0] == 1280 && e[1] == 720);
+        check("认作档位后 0x18007 报新档 1600x720", e[0] == 1600 && e[1] == 720);
 
         CarlifePlusLink port = new CarlifePlusLink();
         port.setCarScreen(2772, 1272);
@@ -1561,10 +1564,13 @@ public final class SelfTest {
 
         // 硬按键：Car+ 的模态提示挡触摸时的另一条路（0x68008，body {1: keycode}）
         check("HARD_KEY = 0x68008", CarlifeTouch.MSG_HARD_KEY == 0x68008);
-        check("硬按键 BACK body = 0804", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_BACK))
-                .equals("0804"));
-        check("硬按键 HOME body = 0803", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_HOME))
-                .equals("0803"));
+        // CarLife 表 10.6-1：HOME=1、BACK=14，不是 Android KeyEvent 的 3/4
+        check("硬按键 BACK body = 080e", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_BACK))
+                .equals("080e"));
+        check("硬按键 HOME body = 0801", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_HOME))
+                .equals("0801"));
+        check("硬按键 MEDIA body = 0809", hex(CarlifeTouch.hardKeyBody(CarlifeTouch.KEY_MEDIA))
+                .equals("0809"));
 
         // ---- 多指：复合动作 0x68001，负载 {1: action, 2: x, 3: y}
         //
@@ -3074,6 +3080,909 @@ public final class SelfTest {
         check("只填 brand 也能认荣耀", VendorDetect.detect("", "honor") == VendorDetect.MODE_HONOR);
         check("三星不识别（返回 null）", VendorDetect.detect("samsung", "samsung") == null);
         check("两个字段都空返回 null", VendorDetect.detect(null, null) == null);
+    }
+
+
+    private static void testClusterProfiles() {
+        ClusterProfile p = ClusterProfile.defaults();
+        check("九号5寸档位 848x480@20", p.getWidth() == 848 && p.getHeight() == 480 && p.getFps() == 20);
+        check("九号5寸走 UDP 直连", p.getTransport() == ClusterTransport.DIRECT);
+        check("七寸走 KCP", ClusterProfile.sevenInch().getTransport() == ClusterTransport.KCP);
+        check("台铃走 PXC JPEG", ClusterProfile.tailing43().getTransport() == ClusterTransport.TAILING_TCP
+                && ClusterProfile.tailing43().getCodec() == ClusterCodec.JPEG);
+        check("极核走 PXC H264", ClusterProfile.zeeho62().getTransport() == ClusterTransport.ZEEHO_TCP);
+        float[] fit = ClusterProfile.defaults().rect(1600, 900);
+        check("FIT 不越界", fit[0] >= 0 && fit[1] >= 0 && fit[2] <= 848 && fit[3] <= 480);
+
+        // CarWithin android-v1.0.10 全量同步：车型 / 协议档 / 匹配规则
+        check("车型数 72（原59+CarWithin1.2.1新增13，不含浏览器）", ClusterModel.values().length == 72);
+
+        // 品牌-车型二级目录：顺序对齐 CarWithin android 1.2.1 instrumentBrands，16 品牌 / 72 型号全覆盖
+        check("品牌分组共16个", ClusterBrands.getBrands().size() == 16);
+        java.util.Set<ClusterModel> grouped = new java.util.HashSet<>();
+        for (ClusterBrands.Brand b : ClusterBrands.getBrands()) {
+            for (ClusterModel m : b.getModels()) {
+                check("分组型号不重复-" + m.name(), grouped.add(m));
+            }
+        }
+        check("品牌分组覆盖全部72型号", grouped.size() == ClusterModel.values().length);
+        check("九号品牌3款且首款为4.3寸",
+                ClusterBrands.getBrands().get(0).getName().equals("九号")
+                && ClusterBrands.getBrands().get(0).getModels().size() == 3
+                && ClusterBrands.getBrands().get(0).getModels().get(0) == ClusterModel.NINEBOT_JPEG43);
+        check("高金品牌插入贝纳利之后", ClusterBrands.getBrands().get(7).getName().equals("高金")
+                && ClusterBrands.getBrands().get(7).getModels().size() == 1
+                && ClusterBrands.getBrands().get(7).getModels().get(0) == ClusterModel.GAOKIN_STORR500);
+        check("春风品牌11款", ClusterBrands.getBrands().get(3).getModels().size() == 11);
+        check("凯越品牌10款", ClusterBrands.getBrands().get(14).getName().equals("凯越")
+                && ClusterBrands.getBrands().get(14).getModels().size() == 10);
+        check("摩托莫里尼收尾1款", ClusterBrands.getBrands().get(15).getName().equals("摩托莫里尼")
+                && ClusterBrands.getBrands().get(15).getModels().size() == 1);
+        check("型号反查所属品牌", ClusterBrands.brandIndexOf(ClusterModel.ZXMOTO_500RR_2026) == 13
+                && ClusterBrands.modelIndexOf(13, ClusterModel.ZXMOTO_500RR_2026) == 2);
+        check("默认展开品牌定位", ClusterBrands.initialBrandIndex(ClusterModel.TAILING) == 1
+                && ClusterBrands.initialBrandIndex(ClusterModel.NINEBOT_FIVE) == 0);
+        // CarWithin 1.2.1 新实验档分组定位
+        check("新实验档分组定位", ClusterBrands.brandIndexOf(ClusterModel.BENELLI_552X_2026) == 6
+                && ClusterBrands.brandIndexOf(ClusterModel.VOGE_250RR) == 8
+                && ClusterBrands.brandIndexOf(ClusterModel.QJ_XIAO_600_2024) == 11
+                && ClusterBrands.brandIndexOf(ClusterModel.HONDA_NWZ150) == 4);
+        // CarWithin main 同步：本田 NWG150 7 寸 + 极核 CFDL 内部名兼容
+        check("NWG150 档位 1024x608@30 走本田协议", ClusterModel.HONDA_NWG150.getProfile().getWidth() == 1024
+                && ClusterModel.HONDA_NWG150.getProfile().getHeight() == 608
+                && ClusterModel.HONDA_NWG150.getProfile().getFps() == 30
+                && ClusterModel.HONDA_NWG150.getProfile().getTransport() == ClusterTransport.NS150LA_TCP);
+        check("NWG150 支持 AP 且设备名匹配", ClusterModel.HONDA_NWG150.getSupportsAp()
+                && ClusterModel.HONDA_NWG150.matches("NWG150-A1B2C3")
+                && ClusterModel.HONDA_NWG150.matches("DIRECT-go-NWG150-A1B2C3"));
+        check("极核 CFDL 内部名也算同一仪表", ClusterModel.matchesZeehoHuName("ZEEHO-A1B2C3", "ZEEHO-A1B2C3")
+                && ClusterModel.matchesZeehoHuName("ZEEHO-A1B2C3", "CFDL01-A1B2"));
+        check("极核改名不认陌生名", !ClusterModel.matchesZeehoHuName("ZEEHO-A1B2C3", "ZEEHO-FFFFFF")
+                && !ClusterModel.matchesZeehoHuName("ZEEHO-A1B2C3", "TL-DASH-ABCDEF")
+                && !ClusterModel.matchesZeehoHuName(null, "CFDL01-A1B2"));
+        check("原五档编号不变", ClusterModel.at(0) == ClusterModel.NINEBOT_FIVE
+                && ClusterModel.at(4) == ClusterModel.ZEEHO);
+        check("越界编号兜底九号5寸", ClusterModel.at(999) == ClusterModel.NINEBOT_FIVE);
+        check("云摩 625X 档位", ClusterProfile.kove625x().getWidth() == 640
+                && ClusterProfile.kove625x().getHeight() == 480
+                && ClusterProfile.kove625x().getFps() == 10
+                && ClusterProfile.kove625x().getCodec() == ClusterCodec.JPEG
+                && ClusterProfile.kove625x().getTransport() == ClusterTransport.YUNMO_TCP);
+        check("摩托莫里尼同云摩族", ClusterProfile.moriniXCape1200().getWidth() == 1024
+                && ClusterProfile.moriniXCape1200().getTransport() == ClusterTransport.YUNMO_TCP);
+        check("首驱 4.3 档位", ClusterProfile.shouqu43().getWidth() == 480
+                && ClusterProfile.shouqu43().getHeight() == 208
+                && ClusterProfile.shouqu43().getTransport() == ClusterTransport.SHOUQU_JPEG_TCP);
+        check("首驱 6.2 码率 2M", ClusterProfile.shouquSq(1024, 512).getBitrate() == 2000000);
+        check("凯越 450RR 档位", ClusterProfile.kove450RR().getFps() == 30
+                && ClusterProfile.kove450RR().getTransport() == ClusterTransport.KOVE_450RR_TCP);
+        check("凯越 800X 竖屏档位", ClusterProfile.kove800XHard().getWidth() == 592
+                && ClusterProfile.kove800XHard().getHeight() == 800);
+        check("极核 SE+ 独立协议", ClusterProfile.zeehoSePlus().getTransport() == ClusterTransport.ZEEHO_SE_PLUS_TCP);
+        check("极核 AE2 独立协议", ClusterProfile.zeehoAe2().getTransport() == ClusterTransport.ZEEHO_AE2_TCP);
+        check("极核 AE5i/AE4i 走老极核 TCP", ClusterProfile.zeehoAe5i().getTransport() == ClusterTransport.ZEEHO_TCP
+                && ClusterProfile.zeehoAe4i().getWidth() == 2048);
+        check("EasyConn 族识别", ClusterTransport.EASYCONN_TCP.isEasyConn()
+                && ClusterTransport.NS150LA_TCP.isEasyConn()
+                && ClusterTransport.RT150E_TCP.isEasyConn()
+                && !ClusterTransport.ZEEHO_TCP.isEasyConn());
+        check("PXC 族含极核新协议", ClusterTransport.ZEEHO_SE_PLUS_TCP.isPxc()
+                && ClusterTransport.TAILING_TCP.isPxc() && !ClusterTransport.YUNMO_TCP.isPxc());
+        check("EasyConn 包名：赛科龙", ClusterTransport.RT150E_TCP.pxcPackage("x").equals("net.easyconn.carman.easyride"));
+        check("EasyConn 包名：本田", ClusterTransport.NS150GX_TCP.pxcPackage("x").equals("com.sundirohonda.app"));
+        check("SE+ 尺寸协商限制横屏偶数", ClusterProfile.zeehoSePlus().acceptsMediaSize(1600, 768)
+                && !ClusterProfile.zeehoSePlus().acceptsMediaSize(800, 481));
+        check("AE2 尺寸协商有界", ClusterProfile.zeehoAe2().acceptsMediaSize(1024, 480)
+                && !ClusterProfile.zeehoAe2().acceptsMediaSize(100, 100));
+        check("台铃尺寸须精确匹配", ClusterProfile.tailing43().acceptsMediaSize(480, 272)
+                && !ClusterProfile.tailing43().acceptsMediaSize(480, 273));
+        check("首驱用 AP 网关", ClusterModel.SHOUQU_43.getUsesNamedAp() && ClusterModel.SHOUQU_43.getApGateway() == null);
+        check("凯越 AP 网关 192.168.13.1", "192.168.13.1".equals(ClusterModel.KOVE_450RR.getApGateway()));
+        check("云摩 AP 网关 192.168.4.1", "192.168.4.1".equals(ClusterModel.KOVE_625X.getApGateway()));
+        check("首驱设备名匹配", ClusterModel.SHOUQU_43.matches("WJMT_ABCD1234")
+                && ClusterModel.SHOUQU_43.matches("DIRECT-WJMT_X") && !ClusterModel.SHOUQU_43.matches("ZEEHO-ABCDEF"));
+        check("凯越625X 设备名匹配", ClusterModel.KOVE_625X.matches("KY_ADV_1234")
+                && !ClusterModel.KOVE_625X.matches("TL-DASH-ABCDEF"));
+        check("本田设备名匹配", ClusterModel.HONDA_NS150LA.matches("DIRECT-go-SDH-001")
+                && ClusterModel.HONDA_NS125LA.matches("DIRECT-LA-ABC"));
+        check("赛科龙设备名匹配", ClusterModel.ZONGSHEN_RT150E.matches("ZS_12345"));
+        check("春风设备名匹配", ClusterModel.CFMOTO_5.matches("CFMOTO-1234")
+                && ClusterModel.CFMOTO_62.matches("DIRECT-CFMOTO_AB"));
+        check("台铃/极核老匹配不回退", ClusterModel.TAILING.matches("TL-DASH-ABCDEF")
+                && ClusterModel.ZEEHO.matches("ZEEHO-ABCDEF"));
+
+        // CarWithin 1.1.0 对齐：编号只在末尾追加，新 transport ordinal 与上游 StreamProfile 一致
+        check("新档位 ordinal 与上游一致", ClusterTransport.THINKERRIDE_TCP.ordinal() == 16
+                && ClusterTransport.EASYCONN_BLE_TCP.ordinal() == 17
+                && ClusterTransport.CFMOTO_800MTX_TCP.ordinal() == 18
+                && ClusterTransport.ZONTES_150D_TCP.ordinal() == 19);
+        check("新档位编号在老档之后", ClusterModel.values().length == 72
+                && ClusterModel.HONDA_NWG150.ordinal() == 35
+                && ClusterModel.ZONTES_150D.ordinal() == 45
+                && ClusterModel.HONDA_NWF150.ordinal() == 46
+                && ClusterModel.ZXMOTO_500RR_2026.ordinal() == 58
+                && ClusterModel.VOGE_250RR.ordinal() == 59
+                && ClusterModel.BENELLI_552X_2026.ordinal() == 71);
+        check("CarWithin1.2.1 新 transport 编号", ClusterTransport.PXC_HEARTBEAT_TCP.ordinal() == 28
+                && ClusterTransport.STORR500_TCP.ordinal() == 29
+                && ClusterTransport.PXC_LEGACY.ordinal() == 30
+                && ClusterTransport.PXC_NK_ADVANCED.ordinal() == 31
+                && ClusterTransport.PXC_552X_25.ordinal() == 32
+                && ClusterTransport.VOGE_PXC.ordinal() == 33
+                && ClusterTransport.TAILING_SEVEN.ordinal() == 34);
+        check("极核 AE3 按 1600x770 协商", ClusterProfile.zeehoAe3().getWidth() == 1600
+                && ClusterProfile.zeehoAe3().getHeight() == 770
+                && ClusterProfile.zeehoAe3().getUsesNewZeehoMedia()
+                && ClusterProfile.zeehoAe3().acceptsMediaSize(1600, 770));
+        check("ThinkerRide 档参数与热点", ClusterProfile.thinkerRide(1280, 640).getBitrate() == 1280 * 640 * 3
+                && ClusterProfile.thinkerRide(1280, 640).getTransport() == ClusterTransport.THINKERRIDE_TCP
+                && ClusterModel.KOVE_450R.getSupportsAp()
+                && ClusterModel.KOVE_800X.getApGateway() == null);
+        check("新 EasyConn 变体归族", ClusterTransport.EASYCONN_BLE_TCP.isEasyConn()
+                && ClusterTransport.CFMOTO_800MTX_TCP.isEasyConn()
+                && ClusterTransport.ZONTES_150D_TCP.isEasyConn()
+                && "net.easyconn.carman.easyride".equals(ClusterTransport.ZONTES_150D_TCP.pxcPackage("x")));
+        check("升仕 150D 走凯越热点网关", "192.168.13.1".equals(ClusterModel.ZONTES_150D.getApGateway()));
+        // ThinkerRide 封包纯布局守护
+        byte[] trCtl = ClusterThinkerFrames.INSTANCE.controlJson("{}");
+        check("ThinkerRide 控制帧头尾", trCtl.length == 9 && trCtl[0] == (byte) 0xfd && trCtl[1] == (byte) 0xee
+                && trCtl[trCtl.length - 1] == (byte) 0xff);
+        check("ThinkerRide 握手/视频头长度", ClusterThinkerFrames.INSTANCE.handshake().length == 290
+                && ClusterThinkerFrames.INSTANCE.videoHeader(1280, 640).length == 69);
+        byte[] trHead = ClusterThinkerFrames.INSTANCE.videoHeader(1280, 640);
+        check("ThinkerRide 视频头尺寸在末尾", ((trHead[65] & 0xff) << 8 | (trHead[66] & 0xff)) == 1280
+                && ((trHead[67] & 0xff) << 8 | (trHead[68] & 0xff)) == 640);
+        try {
+            java.io.DataInputStream trIn = new java.io.DataInputStream(
+                    new java.io.ByteArrayInputStream(new byte[]{2, 1, 0, 0, 0, 0}));
+            check("ThinkerRide 心跳帧要回应", ClusterThinkerFrames.INSTANCE.readControl(trIn)
+                    && ClusterThinkerFrames.INSTANCE.getKeepalive().length == 6);
+        } catch (Throwable ignored) {
+            check("ThinkerRide 心跳帧要回应", false);
+        }
+
+        // CarWithin android-v1.1.5 增量：8 个新 transport / 13 个新档 / ZXMOTO 协议
+        check("1.1.5 新 transport ordinal 对齐上游", ClusterTransport.NWT150_PRO_2025_TCP.ordinal() == 20
+                && ClusterTransport.ZXMOTO_820R_TCP.ordinal() == 21
+                && ClusterTransport.UFR150VVL_TCP.ordinal() == 22
+                && ClusterTransport.QJ600RS_TCP.ordinal() == 23
+                && ClusterTransport.KOVE800X_TRAVEL23_TCP.ordinal() == 24
+                && ClusterTransport.RC401_TCP.ordinal() == 25
+                && ClusterTransport.VOGE_SR250GT_TCP.ordinal() == 26
+                && ClusterTransport.ZXMOTO_500RR_TCP.ordinal() == 27);
+        check("1.1.5 新 EasyConn 变体归族", ClusterTransport.NWT150_PRO_2025_TCP.isEasyConn()
+                && ClusterTransport.UFR150VVL_TCP.isEasyConn()
+                && ClusterTransport.QJ600RS_TCP.isEasyConn()
+                && ClusterTransport.KOVE800X_TRAVEL23_TCP.isEasyConn()
+                && ClusterTransport.RC401_TCP.isEasyConn()
+                && ClusterTransport.VOGE_SR250GT_TCP.isEasyConn()
+                && !ClusterTransport.ZXMOTO_820R_TCP.isEasyConn()
+                && !ClusterTransport.ZXMOTO_500RR_TCP.isEasyConn());
+        check("新变体 mDNS 包名", "net.easyconn.carman.neutral".equals(ClusterTransport.RC401_TCP.pxcPackage("x"))
+                && "com.steelmate.hjcnmoto".equals(ClusterTransport.UFR150VVL_TCP.pxcPackage("x"))
+                && ClusterTransport.VOGE_SR250GT_TCP.getUsesMtxHandshake());
+        check("1.1.5 新档参数", ClusterModel.HONDA_NWF150.getProfile().getHeight() == 726
+                && ClusterModel.ZXMOTO_820R.getProfile().getWidth() == 1600
+                && ClusterModel.ZXMOTO_500RR_2025.getProfile().getWidth() == 800
+                && ClusterModel.ZONGSHEN_RT250.getProfile().getScale() == ClusterScale.STRETCH);
+        check("500RR 双年款分别记网关", "192.168.13.1".equals(ClusterModel.ZXMOTO_500RR_2025.getApGateway())
+                && "192.168.21.1".equals(ClusterModel.ZXMOTO_500RR_2026.getApGateway())
+                && "192.168.49.1".equals(ClusterModel.WUYANG_NWT150_PRO_2025.getApGateway())
+                && "192.168.0.1".equals(ClusterModel.HONDA_NWF150.getApGateway())
+                && ClusterModel.ZXMOTO_500RR_2026.getSupportsAp());
+        check("550ES 供应商代号身份校验", ClusterModel.matchesQj550EsHuName("qj_moto_P2P_4410", "GZLH03-DC0D")
+                && ClusterModel.matchesQj550EsHuName("qj_moto_P2P_4410", "qj_moto_p2p_4410")
+                && !ClusterModel.matchesQj550EsHuName("qj_moto_P2P_4410", "ZEEHO-ABCDEF"));
+        // 极核 SE+/AE2 与 550ES 走 PXC 会话（分发前提），550ES 用专用 HUName 校验而非极核规则
+        check("极核族 PXC 分发前提", ClusterTransport.ZEEHO_SE_PLUS_TCP.isZeeho()
+                && ClusterTransport.ZEEHO_AE2_TCP.isZeeho()
+                && ClusterTransport.ZEEHO_TCP.isZeeho()
+                && !ClusterTransport.TAILING_TCP.isZeeho()
+                && ClusterModel.QJ_SAISA_550_ES.getProfile().getTransport() == ClusterTransport.ZEEHO_SE_PLUS_TCP
+                && !ClusterModel.matchesZeehoHuName("qj_moto_P2P_4410", "GZLH03-DC0D"));
+        // ZXMOTO EYLink 纯封包：11 字节画面参数小端解析 + 对时/激活帧 + 心跳
+        byte[] zxGeo = new byte[]{0x40, 0x03, (byte) 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 30, (byte) 0x80, 0x1e};
+        ClusterZxmotoFrames.Geometry zxg = ClusterZxmotoFrames.INSTANCE.parseGeometry(zxGeo, 60, 4000000);
+        check("ZXMOTO 画面参数解析（竖屏兜底/小端读取）", zxg.getWidth() == 832 && zxg.getHeight() == 464
+                && zxg.getFps() == 30 && zxg.getBitrate() == 7808000);
+        check("ZXMOTO 对时/激活帧", ClusterZxmotoFrames.INSTANCE.messageFrame("{}").length == 12
+                && ClusterZxmotoFrames.INSTANCE.messageFrame("{}")[0] == 0x45
+                && ClusterZxmotoFrames.INSTANCE.messageFrame("{}")[1] == 0x59
+                && ClusterZxmotoFrames.INSTANCE.ACTIVATE_JSON.contains("activate"));
+        check("ZXMOTO 心跳识别", ClusterZxmotoFrames.INSTANCE.isHeartbeat("{\"ver\":1}".getBytes())
+                && !ClusterZxmotoFrames.INSTANCE.isHeartbeat("{\"ok\":1}".getBytes()));
+        byte[] zxDim = ClusterZxmotoFrames.INSTANCE.dimensions(4, 800, 400);
+        check("ZXMOTO 尺寸帧 12 字节头+4", zxDim.length == 16 && zxDim[3] == 4);
+        byte[] zxVid = ClusterZxmotoFrames.INSTANCE.video(new byte[]{0, 0, 0, 1, 0x65, 1, 2}, 7L);
+        check("ZXMOTO 500RR 视频封包", zxVid.length > 0 && zxVid[0] == (byte) 0xaa && zxVid[3] == 0);
+
+        // 云摩封包（AGPL 移植，字节布局守护）
+        byte[] fh = ClusterYunmoFrames.INSTANCE.header(0xa0, 6, 40);
+        check("云摩头 4×FE", (fh[0] & 0xff) == 0xfe && (fh[3] & 0xff) == 0xfe);
+        check("云摩头类型/长度", (fh[4] & 0xff) == 0xa0 && fh[6] == 6);
+        check("云摩头长度校验位", (fh[7] & 0xff) == ((fh[5] & 0xff) + (fh[6] & 0xff)));
+        check("云摩帧同步识别", ClusterYunmoFrames.INSTANCE.magic(fh) && !ClusterYunmoFrames.INSTANCE.magic(new byte[]{1, 2, 3, 4, 5}));
+        byte[] cmd = ClusterYunmoFrames.INSTANCE.simple(0xa0, 6);
+        check("云摩短命令长度", cmd.length == 10);
+        int cs = 0;
+        for (int i = 4; i < cmd.length - 1; i++) cs += cmd[i] & 0xff;
+        check("云摩短命令尾校验", (cmd[cmd.length - 1] & 0xff) == (cs & 0xff));
+        byte[] le = new byte[8];
+        ClusterYunmoFrames.INSTANCE.little(le, 0, 0x12345678L, 4);
+        check("云摩小端写入", (le[0] & 0xff) == 0x78 && (le[3] & 0xff) == 0x12);
+        check("云摩 JPEG 32 对齐帧长", ClusterYunmoFrames.INSTANCE.jpegFrameBytes(100) == 40 + 128);
+
+        // 首驱控制帧（AGPL 移植，字节布局守护）
+        check("首驱普通帧 tag=command^size", ClusterShouquFrames.INSTANCE.sqTag(0x20000, 16) == (0x20000 ^ 16));
+        check("首驱特殊命令 tag 固定", ClusterShouquFrames.INSTANCE.sqTag(0x10011, 16) == 0x10516
+                && ClusterShouquFrames.INSTANCE.sqTag(0x200e0, 16) == 0x200c0);
+        check("首驱特殊命令 id 归零", ClusterShouquFrames.INSTANCE.forceZeroId(0x10011)
+                && ClusterShouquFrames.INSTANCE.forceZeroId(0x20001)
+                && !ClusterShouquFrames.INSTANCE.forceZeroId(0x70000000));
+        byte[] sc = ClusterShouquFrames.INSTANCE.control(0x20000, 7, "hi", false);
+        check("首驱控制帧长", sc.length == 18);
+        java.nio.ByteBuffer sb = java.nio.ByteBuffer.wrap(sc).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check("首驱控制帧字段", sb.getInt() == 0x20000 && sb.getInt() == 18
+                && sb.getInt() == (0x20000 ^ 18) && sb.getInt() == 7);
+        byte[] scSq = ClusterShouquFrames.INSTANCE.control(0x10011, 9, null, true);
+        java.nio.ByteBuffer sbSq = java.nio.ByteBuffer.wrap(scSq).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        sbSq.getInt(); sbSq.getInt();
+        check("首驱 SQ 特殊 tag/id", sbSq.getInt() == 0x10516 && sbSq.getInt() == 0);
+        byte[] media = new byte[12];
+        java.nio.ByteBuffer mw = java.nio.ByteBuffer.wrap(media).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        mw.putShort((short) 1024); mw.putShort((short) 479); mw.putInt(8, 0);
+        byte[] reply = ClusterShouquFrames.INSTANCE.pushMediaReply(media);
+        check("首驱媒体协商回复", reply != null && reply.length == 9
+                && java.nio.ByteBuffer.wrap(reply).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt() == 2);
+        media[0] = 2; media[1] = 4;
+        check("首驱媒体尺寸非1024拒绝", ClusterShouquFrames.INSTANCE.pushMediaReply(media) == null);
+
+        // 凯越封包（AGPL 移植）
+        byte[] kp = ClusterKoveFrames.INSTANCE.packet(6, 4).array();
+        check("凯越包头 AA BB CC", (kp[0] & 0xff) == 0xaa && (kp[1] & 0xff) == 0xbb && (kp[2] & 0xff) == 0xcc);
+        check("凯越包长字段", kp.length == 16 && java.nio.ByteBuffer.wrap(kp).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(8) == 4);
+        byte[] kd = ClusterKoveFrames.INSTANCE.dimensions(4, 592, 800);
+        check("凯越尺寸命令", kd.length == 16
+                && java.nio.ByteBuffer.wrap(kd).order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort(12) == 592);
+        byte[] nal = new byte[]{0, 0, 0, 1, 0x65, 0x11, 0x22};
+        byte[] kstream = ClusterKoveFrames.INSTANCE.packetize(nal, 99);
+        check("凯越 NAL 封包", kstream.length == 12 + 8 + 3);
+        check("凯越起始码识别", ClusterKoveFrames.INSTANCE.startLength(nal, 0) == 4
+                && ClusterKoveFrames.INSTANCE.startLength(new byte[]{1, 2, 3}, 0) == 0);
+        byte[] hard = ClusterKoveFrames.INSTANCE.hardVideoPacket(nal, 7);
+        check("凯越 800X 硬汉整帧", hard.length == 12 + 4 + nal.length);
+
+        // 通用 EasyConn 媒体协商
+        byte[] ec = new byte[12];
+        java.nio.ByteBuffer ecw = java.nio.ByteBuffer.wrap(ec).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        ecw.putShort((short) 1025); ecw.putShort((short) 769); ecw.putInt(8, 0);
+        byte[] ecr = ClusterEasyConnFrames.INSTANCE.captureReply(ec);
+        check("EasyConn 协商回复", ecr != null && ecr.length == 9);
+        java.nio.ByteBuffer ecrb = java.nio.ByteBuffer.wrap(ecr).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check("EasyConn 编码器默认值", ecrb.getInt() == 2);
+        check("EasyConn 宽向下偶/高向上偶", java.lang.Short.toUnsignedInt(ecrb.getShort()) == 1024
+                && java.lang.Short.toUnsignedInt(ecrb.getShort()) == 770);
+        ec[0] = 100; ec[1] = 0;
+        check("EasyConn 尺寸过小拒绝", ClusterEasyConnFrames.INSTANCE.captureReply(ec) == null);
+
+        // v1.1.5：MTX 族 16 对齐协商
+        byte[] ec16 = new byte[12];
+        java.nio.ByteBuffer ec16w = java.nio.ByteBuffer.wrap(ec16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        ec16w.putShort((short) 1603); ec16w.putShort((short) 737); ec16w.putInt(8, 0);
+        byte[] a16 = ClusterEasyConnFrames.INSTANCE.captureReply(ec16, true);
+        check("EasyConn align16 协商回复长度", a16 != null && a16.length == 9);
+        java.nio.ByteBuffer a16b = java.nio.ByteBuffer.wrap(a16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check("EasyConn align16 宽向下取16", java.lang.Short.toUnsignedInt(a16b.getShort(4)) == 1600);
+        check("EasyConn align16 高向下取16", java.lang.Short.toUnsignedInt(a16b.getShort(6)) == 736);
+        // align16 允许高 >1080（≤1920 且总像素不超 1920×1080）
+        byte[] ec16b = new byte[12];
+        java.nio.ByteBuffer ec16bw = java.nio.ByteBuffer.wrap(ec16b).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        ec16bw.putShort((short) 1024); ec16bw.putShort((short) 1500); ec16bw.putInt(8, 0);
+        check("EasyConn align16 允许高1500", ClusterEasyConnFrames.INSTANCE.captureReply(ec16b, true) != null);
+        check("EasyConn 非align16 拒绝高1500", ClusterEasyConnFrames.INSTANCE.captureReply(ec16b, false) == null);
+        // align16 总像素上限：1920×1500 超限
+        java.nio.ByteBuffer.wrap(ec16b).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(0, (short) 1920);
+        check("EasyConn align16 总像素超限拒绝", ClusterEasyConnFrames.INSTANCE.captureReply(ec16b, true) == null);
+
+        // v1.1.5：800X 旅行版 travel23 协商（8 字节，尺寸写回 16 对齐原值）
+        byte[] tr = new byte[12];
+        java.nio.ByteBuffer trw = java.nio.ByteBuffer.wrap(tr).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        trw.putShort((short) 1023); trw.putShort((short) 607); trw.putInt(8, 0);
+        byte[] trr = ClusterEasyConnFrames.INSTANCE.travel23CaptureReply(tr);
+        check("EasyConn travel23 回复8字节", trr != null && trr.length == 8);
+        java.nio.ByteBuffer trrb = java.nio.ByteBuffer.wrap(trr).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check("EasyConn travel23 编码器位清零", trrb.getInt(0) == 0);
+        check("EasyConn travel23 宽16对齐回显", java.lang.Short.toUnsignedInt(trrb.getShort(4)) == 1008);
+        check("EasyConn travel23 高16对齐回显", java.lang.Short.toUnsignedInt(trrb.getShort(6)) == 592);
+
+        // v1.1.5：NWT150 0x10040 ACK 判定
+        check("NWT150 0x10040 需回ACK", ClusterEasyConnFrames.INSTANCE.isNwtClientInfoAck(true, 0x10040));
+        check("NWT150 其他命令不回ACK", !ClusterEasyConnFrames.INSTANCE.isNwtClientInfoAck(true, 0x10041));
+        check("非NWT150 0x10040 不回ACK", !ClusterEasyConnFrames.INSTANCE.isNwtClientInfoAck(false, 0x10040));
+
+        // v1.1.5：800MT-X 时间同步回包（注入时钟避免时区依赖）
+        byte[] tsReq = new byte[45];
+        System.arraycopy("2030-01-02 03:04:05.000".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0, tsReq, 16, 23);
+        byte[] tsEcho = ClusterEasyConnFrames.INSTANCE.timeSyncReply(tsReq, 0L, t -> "1970-01-01 00:00:00.000");
+        check("时间同步回包至少45字节", tsEcho.length >= 45);
+        check("时间同步非测试年份原样回显", new String(tsEcho, 16, 10, java.nio.charset.StandardCharsets.UTF_8).equals("2030-01-02"));
+        byte[] tsFixed = new byte[45];
+        System.arraycopy("1970-01-01 00:00:00.000".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0, tsFixed, 16, 23);
+        byte[] tsNow = ClusterEasyConnFrames.INSTANCE.timeSyncReply(tsFixed, 0L, t -> "2026-12-16 01:00:00.000");
+        check("时间同步1970年份用本地覆盖", new String(tsNow, 16, 10, java.nio.charset.StandardCharsets.UTF_8).equals("2026-12-16"));
+
+        // v1.1.5：SR250GT 断线重连判定 + 命令汇总 key
+        check("SR250GT 已送帧网络错可重连", ClusterEasyConnFrames.INSTANCE.shouldReopen(true, 1, true));
+        check("SR250GT 未送帧不可重连", !ClusterEasyConnFrames.INSTANCE.shouldReopen(true, 0, true));
+        check("SR250GT 非网络错不可重连", !ClusterEasyConnFrames.INSTANCE.shouldReopen(true, 1, false));
+        check("非SR250GT 不可重连", !ClusterEasyConnFrames.INSTANCE.shouldReopen(false, 1, true));
+        check("命令汇总 key 十六进制", ClusterEasyConnFrames.INSTANCE.commandKey(0x10040).equals("0x10040"));
+
+        // 仪表热点 AP 网关挑选
+        java.util.List<ClusterApPick.Candidate> aps = java.util.Arrays.asList(
+                new ClusterApPick.Candidate("n1", "wlan0", "192.168.4.2", "192.168.4.1", "KY_ADV_1"),
+                new ClusterApPick.Candidate("n2", "wlan1", "192.168.1.5", "192.168.1.1", "HomeWiFi"));
+        check("AP 按固定网关选中",
+                ClusterApPick.INSTANCE.pick(aps, "192.168.4.1", s -> true).getGateway().equals("192.168.4.1"));
+        check("AP 网关不匹配选不到", ClusterApPick.INSTANCE.pick(aps, "192.168.13.1", s -> true) == null);
+        check("AP 按 SSID 匹配", ClusterApPick.INSTANCE.pick(aps, null,
+                s -> s.equals("KY_ADV_1")).getLocal().equals("192.168.4.2"));
+        check("AP SSID 不匹配选不到", ClusterApPick.INSTANCE.pick(aps, null, s -> false) == null);
+        java.util.List<ClusterApPick.Candidate> two = java.util.Arrays.asList(
+                new ClusterApPick.Candidate("n1", "wlan0", "192.168.4.2", "192.168.4.1", "A"),
+                new ClusterApPick.Candidate("n2", "wlan1", "192.168.4.3", "192.168.4.1", "A"));
+        check("AP 多候选不猜", ClusterApPick.INSTANCE.pick(two, "192.168.4.1", s -> true) == null);
+        // 设备区显隐：无设备但支持 AP 仍要显示（AP 行在此区块），两回调先后顺序不影响
+        check("无设备但支持 AP 显示设备区", ClusterApPick.INSTANCE.sectionVisible(false, true));
+        check("有设备显示设备区", ClusterApPick.INSTANCE.sectionVisible(true, false));
+        check("无设备不支持 AP 收起设备区", !ClusterApPick.INSTANCE.sectionVisible(false, false));
+
+        // 仪表预览框高度：横屏按宽度比例，竖屏必须被屏高上限夹住，否则撑爆设备列表
+        check("预览框横屏按宽度比例", ClusterPreview.INSTANCE.boxHeight(1200, 1024, 600, 1272) == 703);
+        check("预览框竖屏被屏高上限夹住", ClusterPreview.INSTANCE.boxHeight(1200, 480, 800, 1272)
+                == (int) (1272 * ClusterPreview.MAX_BOX_HEIGHT_RATIO));
+        check("预览框无尺寸兜底", ClusterPreview.INSTANCE.boxHeight(1200, 0, 0, 1272) == 1);
+        // Surface 等比内接：横屏撑满宽、竖屏撑满高且宽度收缩，都不超过框
+        int[] land = ClusterPreview.INSTANCE.layerSize(1200, 703, 1024, 600);
+        check("预览Surface横屏撑满宽", land[0] >= 1199 && land[0] <= 1200 && land[1] >= 702 && land[1] <= 703);
+        int[] port = ClusterPreview.INSTANCE.layerSize(1200, 534, 480, 800);
+        check("预览Surface竖屏撑满高不超框", port[1] >= 532 && port[1] <= 534
+                && port[0] >= 318 && port[0] <= 320 && port[0] <= 1200);
+    }
+
+    private static void testDropdownLayout() {
+        // 长列表（36 型号 × 52dp ≈ 1900px）必须被限到屏高比例内并判定可滚动
+        int cap = (int) (1272 * DropdownLayout.MAX_SCREEN_RATIO);
+        check("下拉超长内容限高", DropdownLayout.INSTANCE.resolveHeight(1900, 1272) == cap);
+        check("下拉超长内容需滚动", DropdownLayout.INSTANCE.needsScroll(1900, 1272));
+        check("下拉短内容保持原高", DropdownLayout.INSTANCE.resolveHeight(300, 1272) == 300);
+        check("下拉短内容不需滚动", !DropdownLayout.INSTANCE.needsScroll(300, 1272));
+        check("下拉无尺寸兜底", DropdownLayout.INSTANCE.resolveHeight(0, 1272) == 1
+                && !DropdownLayout.INSTANCE.needsScroll(300, 0));
+        // 翻转：下方放不下且上方更大才翻
+        check("下拉下方放不下翻到上方", DropdownLayout.INSTANCE.showAbove(600, 200, 800));
+        check("下拉下方够不翻", !DropdownLayout.INSTANCE.showAbove(600, 900, 300));
+        check("下拉上方也不够仍留下方", !DropdownLayout.INSTANCE.showAbove(600, 200, 150));
+    }
+
+    private static void testBrowserMediaKey() {
+        // 网页 mediaSession 动作 → CarLife 硬键码（表 10.6-1，与 CarlifeTouch.KEY_MEDIA_* 一致）
+        check("mediaSession play → 31", BrowserMediaKey.INSTANCE.actionToKey("play") == 31);
+        check("mediaSession pause → 32", BrowserMediaKey.INSTANCE.actionToKey("pause") == 32);
+        check("mediaSession next → 16", BrowserMediaKey.INSTANCE.actionToKey("nexttrack") == 16);
+        check("mediaSession prev → 15", BrowserMediaKey.INSTANCE.actionToKey("previoustrack") == 15);
+        check("mediaSession stop → 32", BrowserMediaKey.INSTANCE.actionToKey("stop") == 32);
+        check("mediaSession playpause → 33（车机按 0x10026 判方向）",
+                BrowserMediaKey.INSTANCE.actionToKey("playpause") == 33);
+        check("未知 action → -1", BrowserMediaKey.INSTANCE.actionToKey("seekto") == -1);
+        // MK 命令解析：只认已知键码，穿透防护
+        check("解析 MK 31", BrowserMediaKey.INSTANCE.parse("MK 31") == 31);
+        check("解析 MK 16", BrowserMediaKey.INSTANCE.parse("MK 16") == 16);
+        check("解析 MK 33", BrowserMediaKey.INSTANCE.parse("MK 33") == 33);
+        check("解析 SK 5000", BrowserMediaKey.INSTANCE.parseSeek("SK 5000") == 5000);
+        check("SK 非本命令拒绝", BrowserMediaKey.INSTANCE.parseSeek("MK 5000") == -1);
+        check("SK 负数拒绝", BrowserMediaKey.INSTANCE.parseSeek("SK -1") == -1);
+        // 旧网页缓存发 Android KeyEvent 码，车机端翻译成 CarLife 硬键码
+        check("旧缓存 MK 126 → 31", BrowserMediaKey.INSTANCE.parse("MK 126") == 31);
+        check("旧缓存 MK 127 → 32", BrowserMediaKey.INSTANCE.parse("MK 127") == 32);
+        check("旧缓存 MK 87 → 16", BrowserMediaKey.INSTANCE.parse("MK 87") == 16);
+        check("旧缓存 MK 88 → 15", BrowserMediaKey.INSTANCE.parse("MK 88") == 15);
+        check("旧缓存 MK 85 → 33", BrowserMediaKey.INSTANCE.parse("MK 85") == 33);
+        check("解析非法键码拒绝", BrowserMediaKey.INSTANCE.parse("MK 999") == -1);
+        check("硬键通道任意码拒绝", BrowserMediaKey.INSTANCE.parse("MK 14") == -1);
+        check("解析非本命令拒绝", BrowserMediaKey.INSTANCE.parse("T 0 0.5 0.5") == -1);
+        check("解析非数字拒绝", BrowserMediaKey.INSTANCE.parse("MK abc") == -1);
+        check("校验合法键码", BrowserMediaKey.INSTANCE.valid(31)
+                && BrowserMediaKey.INSTANCE.valid(33)
+                && BrowserMediaKey.INSTANCE.valid(126)
+                && !BrowserMediaKey.INSTANCE.valid(999));
+        // 多页面媒体会话仲裁命令：与新页面握手/断连接管严格配对，避免拼错导致卡片/方控全丢。
+        check("让出/接管命令不重复且非 MK/SK",
+                !BrowserMediaKey.MEDIA_YIELD.equals(BrowserMediaKey.MEDIA_RECLAIM)
+                && !BrowserMediaKey.MEDIA_YIELD.startsWith(BrowserMediaKey.CMD)
+                && !BrowserMediaKey.MEDIA_RECLAIM.startsWith(BrowserMediaKey.SEEK_CMD)
+                && !BrowserMediaKey.MEDIA_YIELD.equals("BYE")
+                && !BrowserMediaKey.MEDIA_YIELD.equals("GO"));
+        // 静音锚点重试退避须递增、首补足够快（无手势被 autoplay 拒时尽快补上）、末次不过长。
+        int[] delays = BrowserMediaKey.INSTANCE.getAnchorRetryDelaysMs();
+        check("锚点退避递增且首补 <1s、末次 <=4s", delays.length == 4
+                && delays[0] > 0 && delays[0] < 1000
+                && delays[1] > delays[0] && delays[2] > delays[1] && delays[3] > delays[2]
+                && delays[3] <= 4000);
+    }
+
+    private static void pbStr(java.io.ByteArrayOutputStream out, int field, String s) {
+        byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Pb.writeVarint(out, ((field << 3) | 2L));
+        Pb.writeVarint(out, b.length);
+        out.write(b, 0, b.length);
+    }
+
+    private static void pbInt(java.io.ByteArrayOutputStream out, int field, int v) {
+        Pb.writeVarint(out, ((field << 3)));
+        Pb.writeVarint(out, v);
+    }
+
+    private static void testCarlifeMediaInfo() {
+        // 0x10035 CarlifeMediaInfo：歌名/歌手/专辑/封面/时长/播放模式
+        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+        pbStr(o, 1, "netease");
+        pbStr(o, 2, "Hong Kong (feat. 王菲)");
+        pbStr(o, 3, "The Weeknd");
+        pbStr(o, 4, "Starboy");
+        pbStr(o, 5, new String(new byte[]{1, 2, 3}, java.nio.charset.StandardCharsets.ISO_8859_1));
+        pbInt(o, 6, 233);
+        pbInt(o, 7, 12);
+        pbStr(o, 8, "song-1");
+        pbInt(o, 9, 2);
+        CarlifeMediaInfo info = CarlifeMediaInfo.parse(o.toByteArray());
+        check("0x10035 媒体信息可解析", info != null);
+        check("0x10035 歌名", info != null && "Hong Kong (feat. 王菲)".equals(info.getSong()));
+        check("0x10035 歌手", info != null && "The Weeknd".equals(info.getArtist()));
+        check("0x10035 专辑", info != null && "Starboy".equals(info.getAlbum()));
+        check("0x10035 来源", info != null && "netease".equals(info.getSource()));
+        check("0x10035 歌曲 ID", info != null && "song-1".equals(info.getSongId()));
+        check("0x10035 时长秒", info != null && info.getDurationSec() == 233);
+        check("0x10035 列表数", info != null && info.getPlaylistNum() == 12);
+        check("0x10035 播放模式", info != null && info.getMode() == 2);
+        check("0x10035 封面字节", info != null && info.getArt() != null
+                && info.getArt().length == 3 && info.getArt()[2] == 3);
+        check("0x10035 半截包拒绝", CarlifeMediaInfo.parse(new byte[]{0x0a, 0x05, 0x01}) == null);
+        check("0x10035 空包拒绝", CarlifeMediaInfo.parse(new byte[0]) == null);
+
+        // 0x10036 CarlifeMediaProgressBar：progressBar(ms)
+        java.io.ByteArrayOutputStream p = new java.io.ByteArrayOutputStream();
+        pbInt(p, 1, 12345);
+        check("0x10036 进度毫秒", CarlifeMediaInfo.parseProgress(p.toByteArray()) == 12345);
+        check("0x10036 半截 varint 拒绝", CarlifeMediaInfo.parseProgress(new byte[]{0x08}) == -1);
+        check("0x10036 空包拒绝", CarlifeMediaInfo.parseProgress(new byte[0]) == -1);
+
+        // 0x18028 音乐模块控制：moduleID=3，statusID=1 恢复 / 0 暂停
+        check("0x18028 恢复播放 body = 0801120408031001",
+                hex(Pb.moduleControl(java.util.Collections.singletonList(3), 1))
+                        .equals("0801120408031001"));
+        check("0x18028 暂停播放 body = 0801120408031000",
+                hex(Pb.moduleControl(java.util.Collections.singletonList(3), 0))
+                        .equals("0801120408031000"));
+        check("0x30005 快进 body = 08b960",
+                hex(Pb.mediaSeek(12345)).equals("08b960"));
+    }
+
+    private static void testClusterRtp() {
+        final java.util.List<byte[]> out = new java.util.ArrayList<>();
+        int[] seq = {0};
+        byte[] frame = new byte[3000];
+        for (int i = 0; i < frame.length; i++) frame[i] = (byte) (i & 0xff);
+        ClusterProtocol.sendH264(frame, 1234, true, true, seq,
+                p -> out.add(p.clone()));
+        // 3000B / 1380 = 3 片，关键帧重复一遍 = 6 包
+        check("H264 RTP 分片含关键帧重发", out.size() == 6);
+        check("RTP 头 20B + 分片", out.get(0).length == 20 + 1380);
+        check("RTP 首字节 0x90", (out.get(0)[0] & 0xff) == 0x90);
+        check("RTP 末包标记 M 位", (out.get(2)[1] & 0x80) != 0);
+        check("关键帧类型位", (out.get(0)[17] & 0x1f) == 0x11);
+        check("序号连续", ((out.get(1)[2] & 0xff) << 8 | (out.get(1)[3] & 0xff)) == 1);
+
+        ClusterProtocol.JpegRtp jpeg = new ClusterProtocol.JpegRtp(0x1234);
+        java.util.List<byte[]> jo = new java.util.ArrayList<>();
+        byte[] jf = new byte[3000];
+        jf[0] = (byte) 0xff; jf[1] = (byte) 0xd8;
+        jf[jf.length - 2] = (byte) 0xff; jf[jf.length - 1] = (byte) 0xd9;
+        jpeg.sendFrame(jf, 99, p -> jo.add(p.clone()));
+        check("JPEG RTP 分片", jo.size() == 3);
+        check("JPEG 类型位 =1", jo.get(0)[17] == 1);
+        boolean bad = false;
+        try {
+            jpeg.sendFrame(new byte[]{1, 2, 3}, 0, p -> {});
+        } catch (Throwable t) {
+            bad = true;
+        }
+        check("非 JPEG 被拒", bad);
+    }
+
+    private static void testClusterHeartbeat() {
+        // 合法回包：0x85 0xcc / subtype 4 / p[7]=1 / p[16]=2 / counter 在 12..15
+        byte[] reply = new byte[20];
+        reply[0] = (byte) 0x85; reply[1] = (byte) 0xcc; reply[3] = 4;
+        reply[7] = 1; reply[16] = 2;
+        ClusterProtocol.put32Le(reply, 12, 7);
+        check("心跳回包识别", ClusterProtocol.heartbeatReply(reply) == 7);
+        byte[] bad = reply.clone();
+        bad[1] = 0;
+        check("伪回包被拒", ClusterProtocol.heartbeatReply(bad) < 0);
+
+        byte[] convResp = new byte[24];
+        System.arraycopy(reply, 0, convResp, 0, 20);
+        convResp[3] = 5;
+        ClusterProtocol.put32Le(convResp, 20, 3);
+        check("七寸 conv 提取", ClusterProtocol.kcpConversation(convResp) == 3);
+    }
+
+    private static void testClusterPxc() {
+        byte[] m = ClusterProtocol.pxcMessage(0x70000010, "{}");
+        check("PXC 控制帧 16B+载荷", m.length == 18);
+        java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(m);
+        ClusterProtocol.PxcMessage got = ClusterProtocol.pxcRead(in);
+        check("PXC 命令往返", got.getCommand() == 0x70000010);
+        // payload 是 Kotlin data class 的 ByteArray 属性，Java 侧用反射按 getter 取。
+        check("PXC 载荷往返", pxcPayload(got).equals("{}"));
+
+        byte[] a = ClusterProtocol.aux(16, 42, new byte[]{1, 2});
+        ClusterProtocol.PxcAux aux = ClusterProtocol.readAux(new java.io.ByteArrayInputStream(a));
+        check("配套帧 token 往返", aux.getToken() == 42 && pxcPayload(aux).length() == 2);
+        // 头里 size 字段用 ByteBuffer 小端读第二 short：0x2001 = 8193 > 8192 必须拒。
+        byte[] badHead = new byte[8];
+        badHead[2] = 1; badHead[3] = (byte) 0x20;
+        boolean bad = false;
+        try {
+            ClusterProtocol.readAux(new java.io.ByteArrayInputStream(badHead));
+        } catch (Throwable t) {
+            bad = true;
+        }
+        check("坏头部被拒", bad);
+
+        byte[] h264 = {0, 0, 0, 1, 0x65, 1, 2};
+        check("Annex-B 原样保留", ClusterProtocol.annexB(h264).length == h264.length);
+        byte[] avcc = {0, 0, 0, 3, 0x65, 1, 2};
+        check("长度前缀转 Annex-B", ClusterProtocol.annexB(avcc).length == 7);
+    }
+
+    /** Kotlin 的 val ByteArray 在 Java 里生成 payload()，反射按名字调，避免签名差异。 */
+    private static String pxcPayload(Object obj) {
+        try {
+            byte[] b = (byte[]) obj.getClass().getMethod("payload").invoke(obj);
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            try {
+                byte[] b = (byte[]) obj.getClass().getMethod("getPayload").invoke(obj);
+                return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (Throwable ignored) {
+                return "<none>";
+            }
+        }
+    }
+
+
+
+    /** 可信 HTTPS 的纯逻辑：不碰网络/证书存储，只测校验、解析、DER 与调度规则。 */
+    private static void testPublicName() {
+        // 证书分服务商保存：各用各的文件名，切换时不互相覆盖
+        check("证书文件名 DuckDNS", PublicNamePolicy.INSTANCE.certKey(DnsProviderId.DUCKDNS).equals("duckdns"));
+        check("证书文件名 dynv6", PublicNamePolicy.INSTANCE.certKey(DnsProviderId.DYNV6).equals("dynv6"));
+        check("证书文件名无服务商兜底", PublicNamePolicy.INSTANCE.certKey(null).equals("default"));
+        // IP 未变不重新登记
+        check("首次登记（无历史 IP）", PublicNamePolicy.INSTANCE.needRepublish("", "192.168.1.5", false, 0L, 1000L));
+        check("IP 变了要重登记", PublicNamePolicy.INSTANCE.needRepublish("192.168.1.4", "192.168.1.5", false, 1000L, 2000L));
+        check("IP 没变不重登记", !PublicNamePolicy.INSTANCE.needRepublish("192.168.1.5", "192.168.1.5", false, 1000L, 2000L));
+        check("强制重登记", PublicNamePolicy.INSTANCE.needRepublish("192.168.1.5", "192.168.1.5", true, 1000L, 2000L));
+        check("定期重登记", PublicNamePolicy.INSTANCE.needRepublish("192.168.1.5", "192.168.1.5", false, 1000L,
+                1000L + PublicNamePolicy.REPUBLISH_AFTER));
+        check("无可用 IP 不登记", !PublicNamePolicy.INSTANCE.needRepublish("", "", true, 0L, 2000L));
+        // 域名校验
+        check("DuckDNS 完整域名合法", PublicNameRules.INSTANCE.nameValid(DnsProviderId.DUCKDNS, "myrelay.duckdns.org"));
+        check("DuckDNS 只填名字不合法", !PublicNameRules.INSTANCE.nameValid(DnsProviderId.DUCKDNS, "myrelay"));
+        check("DuckDNS 后缀错不合法", !PublicNameRules.INSTANCE.nameValid(DnsProviderId.DUCKDNS, "myrelay.dynv6.com"));
+        check("dynv6 域名合法", PublicNameRules.INSTANCE.nameValid(DnsProviderId.DYNV6, "myrelay.dynv6.net"));
+        check("域名带尾点不合法", !PublicNameRules.INSTANCE.nameValid(DnsProviderId.DYNV6, "myrelay.dynv6.net."));
+        check("域名大写归一化为小写", PublicNameRules.INSTANCE.normalizeName("MyRelay.DuckDNS.ORG").equals("myrelay.duckdns.org"));
+        // 两家服务商完全独立：各自官网地址正确，域名/Token 不再互相改写。
+        check("DuckDNS 官网地址", DnsProviderId.DUCKDNS.getSite().equals("https://www.duckdns.org/"));
+        check("dynv6 官网地址", DnsProviderId.DYNV6.getSite().equals("https://dynv6.com/"));
+        check("DuckDNS 后缀", DnsProviderId.DUCKDNS.getSuffix().equals(".duckdns.org"));
+        check("dynv6 后缀", DnsProviderId.DYNV6.getSuffix().equals(".dynv6.net"));
+        check("dynv6 默认域名", ("carone" + DnsProviderId.DYNV6.getSuffix()).equals("carone.dynv6.net"));
+        // Token 校验
+        check("DuckDNS UUID Token 合法", PublicNameRules.INSTANCE.tokenValid(DnsProviderId.DUCKDNS, "a1b2c3d4-0000-0000-0000-000000000000"));
+        check("DuckDNS 非 UUID Token 不合法", !PublicNameRules.INSTANCE.tokenValid(DnsProviderId.DUCKDNS, "not-a-uuid"));
+        check("dynv6 Token 任意可打印字符合法", PublicNameRules.INSTANCE.tokenValid(DnsProviderId.DYNV6, "abc123_-.xyz"));
+        check("Token 含空格不合法", !PublicNameRules.INSTANCE.tokenValid(DnsProviderId.DYNV6, "abc def"));
+
+        // 配置完整性：只测不依赖 org.json 的部分（JDK 上 org.json 是 Android stub）。
+        PublicNameConfig cfg = new PublicNameConfig(true, DnsProviderId.DUCKDNS,
+                "myrelay.duckdns.org", "a1b2c3d4-0000-0000-0000-000000000000", true, AcmeEnvironment.PRODUCTION);
+        check("完整配置 complete 为真", cfg.getComplete());
+        PublicNameConfig noTerms = new PublicNameConfig(true, DnsProviderId.DUCKDNS,
+                "myrelay.duckdns.org", "a1b2c3d4-0000-0000-0000-000000000000", false, AcmeEnvironment.PRODUCTION);
+        check("未同意协议 complete 为假", !noTerms.getComplete());
+        PublicNameConfig badName = new PublicNameConfig(true, DnsProviderId.DUCKDNS,
+                "myrelay", "a1b2c3d4-0000-0000-0000-000000000000", true, AcmeEnvironment.PRODUCTION);
+        check("域名不全 complete 为假", !badName.getComplete());
+        check("Token 不出现在 toString", !cfg.toString().contains("a1b2c3d4"));
+
+        // DER 编解码（base64url / 定长无符号）
+        AcmeCrypto ac = AcmeCrypto.INSTANCE;
+        check("base64url 无填充", !ac.base64Url("hello").contains("="));
+        check("unsigned 定长 32 字节", ac.unsigned(java.math.BigInteger.ONE, 32).length == 32);
+        check("unsigned 高位正确", ac.unsigned(java.math.BigInteger.ONE, 32)[31] == 1);
+        check("base64url 可往返", java.util.Arrays.equals(
+                java.util.Base64.getUrlDecoder().decode(ac.base64Url("abc")),
+                "abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+
+        // CSR 结构：extensionRequest 的 SET 下必须套两层 SEQUENCE
+        // （Extensions = SEQUENCE OF Extension）。少了外层 SEQUENCE，Let's Encrypt
+        // 的 Go x509 会在 SET 里读到 OID 标签，报 "sequence tag mismatch" 拒签。
+        try {
+            java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("EC");
+            g.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+            byte[] csr = ac.csr("carone.duckdns.org", g.generateKeyPair());
+            // extensionRequest OID 1.2.840.113549.1.9.14 的 DER 是 06 09 2A 86 48 86 F7 0D 01 09 0E；
+            // 它后面紧跟的 SET(0x31) 必须再跟 SEQUENCE(0x30)>SEQUENCE(0x30)>OID(SAN)。
+            check("CSR 非空", csr.length > 100);
+            check("CSR 外层是 SEQUENCE", (csr[0] & 0xFF) == 0x30);
+            int oidAt = indexOfSeq(csr, new int[]{0x06, 0x09, 0x2A, 0x86, 0x48, (0x86), (0xF7), 0x0D, 0x01, 0x09, 0x0E}, 0);
+            check("CSR 含 extensionRequest OID", oidAt >= 0);
+            if (oidAt >= 0) {
+                int p = tlvEnd(csr, oidAt);          // OID 之后
+                check("extensionRequest 值是 SET", (csr[p] & 0xFF) == 0x31);
+                int q = tlvData(csr, p);             // SET 的内容起点
+                check("SET 下是 SEQUENCE(Extensions)", (csr[q] & 0xFF) == 0x30);
+                int r = tlvData(csr, q);             // Extensions 的内容起点
+                check("Extensions 下是 SEQUENCE(Extension)", (csr[r] & 0xFF) == 0x30);
+            }
+        } catch (Throwable t) {
+            check("CSR 生成成功", false);
+        }
+
+        // 地址卡入口优先级（Tesla > 可信 HTTPS 域名 > 局域网 IP）
+        BrowserAddrPick.Pick p1 = BrowserAddrPick.INSTANCE.pick(
+                true, "6.6.6.6", true, "carone.duckdns.org", "192.168.1.5", 5678, 5679);
+        check("Tesla 开关优先于域名", p1.getUrl().equals("http://6.6.6.6:5678"));
+        BrowserAddrPick.Pick p2 = BrowserAddrPick.INSTANCE.pick(
+                false, "6.6.6.6", true, "carone.duckdns.org", "192.168.1.5", 5678, 5679);
+        check("域名就绪显示 https", p2.getUrl().equals("https://carone.duckdns.org:5679"));
+        BrowserAddrPick.Pick p3 = BrowserAddrPick.INSTANCE.pick(
+                false, "6.6.6.6", false, "", "192.168.1.5", 5678, 5679);
+        check("未就绪回落局域网 http", p3.getUrl().equals("http://192.168.1.5:5678"));
+        BrowserAddrPick.Pick p4 = BrowserAddrPick.INSTANCE.pick(
+                false, "6.6.6.6", true, "", "192.168.1.5", 5678, 5679);
+        check("域名为空不显示 https", p4.getUrl().equals("http://192.168.1.5:5678"));
+        // 登记 IP：显示与真实登记共用同一判据
+        check("自动且 Tesla 开着登记 Tesla 地址", "6.6.6.6".equals(
+                BrowserAddrPick.INSTANCE.registrationAddress(0, true, "6.6.6.6", "192.168.1.5")));
+        check("自动且 Tesla 关着登记候选地址", "192.168.1.5".equals(
+                BrowserAddrPick.INSTANCE.registrationAddress(0, false, "6.6.6.6", "192.168.1.5")));
+        check("跟随 Tesla 无条件用 Tesla 地址", "6.6.6.6".equals(
+                BrowserAddrPick.INSTANCE.registrationAddress(1, false, "6.6.6.6", "192.168.1.5")));
+        // 「查看全部 N 个地址」：域名和 Tesla 地址各算一条
+        check("纯局域网按候选数", BrowserAddrPick.INSTANCE.addressCount(2, false, false) == 2);
+        check("域名就绪多算一条", BrowserAddrPick.INSTANCE.addressCount(2, true, false) == 3);
+        check("Tesla 开着多算一条", BrowserAddrPick.INSTANCE.addressCount(2, false, true) == 3);
+        check("域名加 Tesla 各算一条", BrowserAddrPick.INSTANCE.addressCount(1, true, true) == 3);
+
+        // 调度规则
+        check("私有地址 192.168 认出", PublicNamePolicy.INSTANCE.isPrivateIpv4("192.168.1.20"));
+        check("私有地址 10.x 认出", PublicNamePolicy.INSTANCE.isPrivateIpv4("10.0.0.1"));
+        check("公网地址不算", !PublicNamePolicy.INSTANCE.isPrivateIpv4("8.8.8.8"));
+        check("热点地址优先", "10.0.0.1".equals(PublicNamePolicy.INSTANCE.chooseAddress(java.util.Arrays.asList(
+                new AddressCandidate("192.168.1.2", false),
+                new AddressCandidate("10.0.0.1", true)))));
+        check("无热点取第一个候选而非字典序最小", "192.168.1.50".equals(PublicNamePolicy.INSTANCE.chooseAddress(java.util.Arrays.asList(
+                new AddressCandidate("192.168.1.50", false),
+                new AddressCandidate("192.168.1.2", false)))));
+        // DDNS 只登记车机可见地址：VPN/P2P/移动网络不能混进来。
+        java.util.List<LanAddresses.Entry> scanned = java.util.Arrays.asList(
+                new LanAddresses.Entry("tun0", "172.19.0.1", LanAddresses.Kind.VPN, false),
+                new LanAddresses.Entry("wlan0", "192.168.5.205", LanAddresses.Kind.WIFI, true),
+                new LanAddresses.Entry("p2p0", "192.168.49.1", LanAddresses.Kind.P2P, false),
+                new LanAddresses.Entry("rmnet0", "10.0.0.1", LanAddresses.Kind.CELLULAR, false),
+                new LanAddresses.Entry("swlan0", "192.168.43.1", LanAddresses.Kind.HOTSPOT, false));
+        java.util.List<AddressCandidate> carCands = PublicNamePolicy.INSTANCE.carCandidates(scanned);
+        check("车机候选排除 VPN/P2P/移动网络", carCands.size() == 2);
+        check("车机候选热点优先", "192.168.43.1".equals(PublicNamePolicy.INSTANCE.chooseAddress(carCands)));
+        check("车机候选无热点取活跃 Wi-Fi", "192.168.5.205".equals(PublicNamePolicy.INSTANCE.chooseAddress(
+                PublicNamePolicy.INSTANCE.carCandidates(java.util.Arrays.asList(
+                        new LanAddresses.Entry("tun0", "172.19.0.1", LanAddresses.Kind.VPN, false),
+                        new LanAddresses.Entry("wlan0", "192.168.5.205", LanAddresses.Kind.WIFI, true))))));
+        check("退避 1/5/30 分钟", PublicNamePolicy.INSTANCE.backoff(1) == 60000L
+                && PublicNamePolicy.INSTANCE.backoff(2) == 300000L && PublicNamePolicy.INSTANCE.backoff(3) == 1800000L);
+        check("证书剩 8 天不必重申请", PublicNamePolicy.INSTANCE.orderDecision(
+                java.util.Collections.emptyList(), System.currentTimeMillis() + 8 * 86400000L,
+                false, System.currentTimeMillis()) instanceof PublicNamePolicy.OrderDecision.KeepCurrent);
+        check("每天 3 单上限", PublicNamePolicy.INSTANCE.orderDecision(
+                java.util.Arrays.asList(1L, 2L, 3L), null, true, 4L)
+                instanceof PublicNamePolicy.OrderDecision.Wait);
+
+        // DNS 报文构造 / 解析（自问自答）
+        byte[] dnsQuery = DnsMessage.INSTANCE.query(0x1234, "_acme-challenge.myrelay.duckdns.org");
+        check("DNS 查询包不超 512", dnsQuery.length > 12 && dnsQuery.length <= 512);
+        check("DNS 查询头 ID 正确", ((dnsQuery[0] & 0xFF) << 8 | (dnsQuery[1] & 0xFF)) == 0x1234);
+        check("乱报文解析返回 null", DnsMessage.INSTANCE.parse(new byte[4], 0x1234) == null);
+
+        // DoH JSON 解析：data 里的 TXT 是带引号串，多段要拼接；非 data 键不能误取。
+        java.util.List<String> doh = DohTxtAnswer.INSTANCE.parse(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"x\",\"type\":16,\"data\":\"\\\"abc123\\\"\"},"
+                        + "{\"name\":\"x\",\"type\":16,\"data\":\"\\\"ab\\\" \\\"cd\\\"\"}]}");
+        check("DoH 解析单段 TXT", doh.size() == 2 && doh.get(0).equals("abc123"));
+        check("DoH 解析多段 TXT 拼接", doh.get(1).equals("abcd"));
+        check("DoH 空 Answer", DohTxtAnswer.INSTANCE.parse("{\"Status\":3,\"Answer\":[]}").isEmpty());
+        check("DoH 只认 data 键", DohTxtAnswer.INSTANCE.parse(
+                "{\"name\":\"not-data\",\"data2\":\"\\\"wrong\\\"\"}").isEmpty());
+
+        // 级联查询：权威查到值就不再走 DoH；权威无值则用 DoH 结果补上。
+        java.util.List<TxtResult> goodAuth = java.util.Arrays.asList(
+                new TxtResult.Answer(java.util.Arrays.asList("v1"), false));
+        CascadingTxtLookup cascadeHit = new CascadingTxtLookup(
+                (servers, name) -> goodAuth,
+                (servers, name) -> java.util.Arrays.asList(
+                        new TxtResult.Answer(java.util.Arrays.asList("fallback"), false)));
+        check("级联：权威查到不兜底", cascadeHit.query(java.util.Arrays.asList("ns1"), "x").size() == 1);
+        CascadingTxtLookup cascadeMiss = new CascadingTxtLookup(
+                (servers, name) -> java.util.Arrays.asList(TxtResult.Unreachable.INSTANCE),
+                (servers, name) -> java.util.Arrays.asList(
+                        new TxtResult.Answer(java.util.Arrays.asList("fallback"), false)));
+        java.util.List<TxtResult> cascaded = cascadeMiss.query(java.util.Arrays.asList("ns1"), "x");
+        check("级联：权威不可达用 DoH 兜底", cascaded.size() == 2
+                && ((TxtResult.Answer) cascaded.get(1)).getValues().contains("fallback"));
+
+        // 关键回归：权威返回空 TXT（values=[""]，列表非空但内容是空串）也必须触发 DoH 兜底，
+        // 否则「打开 VPN 才跑通」——空值挡住兜底，只有换了网络出口权威才回正确值。
+        CascadingTxtLookup cascadeEmpty = new CascadingTxtLookup(
+                (servers, name) -> java.util.Arrays.asList(
+                        new TxtResult.Answer(java.util.Arrays.asList(""), false)),
+                (servers, name) -> java.util.Arrays.asList(
+                        new TxtResult.Answer(java.util.Arrays.asList("realvalue"), false)));
+        java.util.List<TxtResult> emptied = cascadeEmpty.query(java.util.Arrays.asList("ns1"), "x");
+        check("级联：权威空 TXT 也用 DoH 兜底", emptied.size() == 2
+                && ((TxtResult.Answer) emptied.get(1)).getValues().contains("realvalue"));
+
+        // DoH 多端点轮换：第一个端点不可达要自动换下一个。
+        DohTxtLookup dohRotate = new DohTxtLookup(
+                (req) -> req.getUrl().contains("dns.google")
+                        ? new HttpResponse(500, java.util.Collections.emptyMap(), new byte[0])
+                        : new HttpResponse(200, java.util.Collections.emptyMap(),
+                                "{\"Answer\":[{\"type\":16,\"data\":\"\\\"ok\\\"\"}]}".getBytes("UTF-8")),
+                java.util.Arrays.asList("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"), 64 * 1024);
+        java.util.List<TxtResult> dohResults = dohRotate.query(java.util.Arrays.asList("ignored"), "x");
+        check("DoH 首端点失败轮换到第二个", dohResults.size() == 1
+                && dohResults.get(0) instanceof TxtResult.Answer
+                && ((TxtResult.Answer) dohResults.get(0)).getValues().contains("ok"));
+        // 国内必须优先：实测 dns.google 502、cloudflare 握手失败，
+        // 只有阿里/腾讯能查到 TXT。国内端点必须排在境外端点之前。
+        java.util.List<String> eps = DohTxtLookup.Companion.getDEFAULT_ENDPOINTS();
+        check("DoH 国内端点优先", !eps.isEmpty()
+                && eps.get(0).contains("alidns") && eps.get(1).contains("doh.pub")
+                && eps.stream().anyMatch(u -> u.contains("dns.google")));
+
+        // 设置页状态行短文案：长的压成关键词，短的/阶段原文原样留，绝不挤掉「状态」标题。
+        check("状态行短文案-未生效", PublicNameStatusText.INSTANCE.brief(
+                "DNS 未生效，暂用现有证书，稍后自动重试").equals("DNS 未生效"));
+        check("状态行短文案-阶段去括号", PublicNameStatusText.INSTANCE.brief(
+                "⑤ 正在等待 DNS 生效…（第 3 轮 / 20 秒 / 3 台有答复）")
+                .equals("⑤ 正在等待 DNS 生效…"));
+        check("状态行短文案-失败截断", PublicNameStatusText.INSTANCE.brief(
+                "失败：provider-unreachable: HTTP 502, body: maintenance")
+                .startsWith("失败 · "));
+        check("状态行短文案-待配置", PublicNameStatusText.INSTANCE.brief(
+                "未开启或设置不完整").equals("待配置"));
+        check("状态行短文案-短的不动", PublicNameStatusText.INSTANCE.brief("已就绪").equals("已就绪"));
+        // 切服务商域名迁移：dynv6 → DuckDNS 换后缀，来源不匹配/同服务商不乱改。
+        check("切服务商域名迁移", PublicNameDomainMigration.INSTANCE.convert(
+                "carone.dynv6.net", DnsProviderId.DYNV6, DnsProviderId.DUCKDNS)
+                .equals("carone.duckdns.org"));
+        check("切服务商域名迁移-同服务商不动", PublicNameDomainMigration.INSTANCE.convert(
+                "carone.dynv6.net", DnsProviderId.DYNV6, DnsProviderId.DYNV6).isEmpty());
+        check("切服务商域名迁移-来源不匹配不动", PublicNameDomainMigration.INSTANCE.convert(
+                "example.com", DnsProviderId.DYNV6, DnsProviderId.DUCKDNS).isEmpty());
+        // 登记域名失败重试：最多 3 次（第 1/2 次失败继续，第 3 次停）。
+        check("登记重试最多3次", DdnsRetryPolicy.MAX_ATTEMPTS == 3
+                && DdnsRetryPolicy.INSTANCE.shouldRetry(1) && DdnsRetryPolicy.INSTANCE.shouldRetry(2)
+                && !DdnsRetryPolicy.INSTANCE.shouldRetry(3));
+
+        // 第五步：超时判定必须在查询前完成，避免单轮 UDP(3s)+DoH(30s) 把上限顶穿。
+        // 用假 lookup 计数：clock 一越过上限就抛 DNS_NOT_UPDATED，且不再多查一轮。
+        final int[] queries = {0};
+        final long[] fakeNow = {0L};
+        TxtLookup counting = (servers, name) -> {
+            queries[0]++;
+            return java.util.Arrays.asList(new TxtResult.Answer(
+                    java.util.Arrays.asList("other-value"), false));
+        };
+        TxtPropagation timed = new TxtPropagation(counting, ms -> { return null; },
+                () -> { long v = fakeNow[0]; fakeNow[0] += TxtPropagation.LIMIT_MS; return v; },
+                text -> { return null; }, () -> false);
+        try {
+            // start=clock() 拿 0，下一轮 clock() 直接跨过上限；不应再发起查询。
+            fakeNow[0] = 0L;
+            timed.await(java.util.Arrays.asList("ns1"), "x", "expected");
+            check("第五步超时必须抛 dns-not-updated", false);
+        } catch (Throwable f) {
+            check("第五步超时必须抛 dns-not-updated",
+                    f instanceof PublicNameFailure
+                    && ((PublicNameFailure) f).getError() == PublicNameError.DNS_NOT_UPDATED
+                    && queries[0] == 0);
+        }
+        check("第五步上限不超过 90 秒", TxtPropagation.LIMIT_MS <= 90_000L);
+
+        // 取消：一进循环就检查，立刻抛 CANCELLED 且不发起任何 DNS 查询。
+        final int[] cancelQueries = {0};
+        TxtLookup noQuery = (servers, name) -> {
+            cancelQueries[0]++;
+            return java.util.Arrays.asList(TxtResult.NoAnswer.INSTANCE);
+        };
+        TxtPropagation canceled = new TxtPropagation(noQuery, ms -> { return null; }, () -> 0L,
+                text -> { return null; }, () -> true);
+        try {
+            canceled.await(java.util.Arrays.asList("ns1"), "x", "expected");
+            check("取消必须抛 cancelled", false);
+        } catch (Throwable f) {
+            check("取消必须抛 cancelled",
+                    f instanceof PublicNameFailure
+                    && ((PublicNameFailure) f).getError() == PublicNameError.CANCELLED
+                    && cancelQueries[0] == 0);
+        }
+
+        // 进度回调：每轮查询前推一次，文案带轮次，界面不再定格。
+        // lookup 第一次回空、第二次回期望值，await 正常结束（避免空 pause 造成死循环）。
+        final java.util.List<String> progress = new java.util.ArrayList<>();
+        final int[] progressRounds = {0};
+        TxtLookup thenHit = (servers, name) -> {
+            progressRounds[0]++;
+            String v = progressRounds[0] >= 2 ? "expected" : "";
+            return java.util.Arrays.asList(new TxtResult.Answer(
+                    java.util.Arrays.asList(v), false));
+        };
+        TxtPropagation reporting = new TxtPropagation(thenHit, ms -> { return null; }, () -> 0L,
+                text -> { progress.add(text); return null; }, () -> false);
+        reporting.await(java.util.Arrays.asList("ns1"), "_acme-challenge.x", "expected");
+        check("第五步每轮推进度且带轮次", progress.size() >= 2
+                && progress.get(0).contains("第 1 轮") && progress.get(0).contains("⑤"));
+    }
+
+    /** 在字节数组里找一段字节序列，返回起始下标（只用于 CSR 结构断言）。 */
+    private static int indexOfSeq(byte[] hay, int[] needle, int from) {
+        outer:
+        for (int i = from; i + needle.length <= hay.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if ((hay[i + j] & 0xFF) != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    /** DER TLV 的内容起点（跳过 tag + length）。 */
+    private static int tlvData(byte[] b, int at) {
+        int p = at + 1;
+        int first = b[p] & 0xFF;
+        if (first < 0x80) return p + 1;
+        int n = first & 0x7F;
+        return p + 1 + n;
+    }
+
+    /** DER TLV 的结束位置（tag + length + content 之后）。 */
+    private static int tlvEnd(byte[] b, int at) {
+        int d = tlvData(b, at);
+        int p = at + 1;
+        int first = b[p] & 0xFF;
+        int len;
+        if (first < 0x80) {
+            len = first;
+        } else {
+            int n = first & 0x7F;
+            len = 0;
+            for (int i = 0; i < n; i++) len = (len << 8) | (b[p + 1 + i] & 0xFF);
+        }
+        return d + len;
     }
 
     private static void check(String name, boolean ok) {        if (ok) {
