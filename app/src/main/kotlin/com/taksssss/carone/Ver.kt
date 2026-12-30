@@ -4,8 +4,8 @@ package com.taksssss.carone
 object Ver {
 
     /** 版本名，与 APK 文件名一致。 */
-    const val VERSION = "1.0.0"
+    const val VERSION = "1.5.0"
 
     /** 构建时间戳，精确到分钟。 */
-    const val STAMP = "2026-11-29 00:53"
+    const val STAMP = "2026-12-25 00:51"
 }
